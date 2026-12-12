@@ -1,4 +1,5 @@
 * { box-sizing: border-box; }
+:root { --topbar-h: 56px; }
 html, body {
   margin: 0;
   padding: 0;
@@ -25,6 +26,8 @@ html, body {
 }
 #map-canvas.dragging { cursor: grabbing; }
 
+.mobile-only { display: none; }
+
 .topbar {
   position: absolute;
   top: 10px;
@@ -35,7 +38,7 @@ html, body {
   align-items: center;
   gap: 8px;
   pointer-events: none;
-  z-index: 15;
+  z-index: 20;
 }
 .topbar > * { pointer-events: auto; }
 
@@ -48,7 +51,7 @@ html, body {
   padding: 7px 10px;
   border-radius: 8px;
   border: 1px solid rgba(255,255,255,0.18);
-  background: rgba(13,17,23,0.88);
+  background: rgba(13,17,23,0.90);
   color: #e6edf3;
   font-size: 13px;
   outline: none;
@@ -62,15 +65,15 @@ html, body {
   right: 0;
   max-height: 300px;
   overflow-y: auto;
-  background: rgba(13,17,23,0.96);
+  background: rgba(13,17,23,0.97);
   border: 1px solid rgba(255,255,255,0.18);
   border-radius: 8px;
-  box-shadow: 0 10px 28px rgba(0,0,0,0.5);
-  z-index: 30;
+  box-shadow: 0 10px 28px rgba(0,0,0,0.55);
+  z-index: 40;
 }
 .dropdown.hidden { display: none; }
 .dd-item {
-  padding: 7px 10px;
+  padding: 8px 10px;
   font-size: 12.5px;
   cursor: pointer;
   display: flex;
@@ -97,7 +100,7 @@ html, body {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  background: rgba(13,17,23,0.84);
+  background: rgba(13,17,23,0.88);
   border: 1px solid rgba(255,255,255,0.15);
   border-radius: 8px;
   padding: 4px 6px;
@@ -125,39 +128,41 @@ html, body {
   font-size: 11px;
   padding: 5px 8px;
   border-radius: 6px;
-  background: rgba(13,17,23,0.85);
+  background: rgba(13,17,23,0.88);
   border: 1px solid rgba(56,189,248,0.4);
   color: #7dd3fc;
 }
 .icon-btn {
   border: 1px solid rgba(255,255,255,0.18);
-  background: rgba(13,17,23,0.85);
+  background: rgba(13,17,23,0.88);
   color: #e6edf3;
   border-radius: 7px;
-  padding: 5px 10px;
+  padding: 6px 10px;
   font-size: 12px;
   text-decoration: none;
   cursor: pointer;
   backdrop-filter: blur(8px);
+  white-space: nowrap;
 }
 .icon-btn:hover { border-color: #38bdf8; }
-.icon-btn.primary { background: rgba(37,99,235,0.85); border-color: #60a5fa; }
+.icon-btn.primary { background: rgba(37,99,235,0.88); border-color: #60a5fa; }
+.icon-btn.active { background: rgba(56,189,248,0.22); border-color: #38bdf8; color: #7dd3fc; }
 
-/* Floating Side Panel (Station Info / Distance / Routes) */
+/* Floating Side Panel (Desktop: left sidebar below dynamic topbar) */
 .side-panel {
   position: absolute;
-  top: 56px;
+  top: var(--topbar-h);
   left: 10px;
   bottom: 52px;
-  width: min(340px, calc(100vw - 20px));
-  background: rgba(13,17,23,0.93);
+  width: min(350px, calc(100vw - 20px));
+  background: rgba(13,17,23,0.95);
   border: 1px solid rgba(255,255,255,0.16);
   border-radius: 10px;
   display: flex;
   flex-direction: column;
   backdrop-filter: blur(10px);
   box-shadow: 0 12px 32px rgba(0,0,0,0.55);
-  z-index: 12;
+  z-index: 25;
   overflow: hidden;
   user-select: text;
 }
@@ -169,6 +174,7 @@ html, body {
   border-bottom: 1px solid rgba(255,255,255,0.12);
   padding: 6px 8px;
   gap: 6px;
+  flex-shrink: 0;
 }
 .sp-tabs { display: flex; gap: 4px; }
 .sp-tab {
@@ -177,7 +183,7 @@ html, body {
   color: #8b949e;
   font-size: 12px;
   font-weight: 600;
-  padding: 5px 9px;
+  padding: 6px 10px;
   border-radius: 6px;
   cursor: pointer;
 }
@@ -187,9 +193,9 @@ html, body {
   border: none;
   background: transparent;
   color: #8b949e;
-  font-size: 18px;
+  font-size: 20px;
   line-height: 1;
-  padding: 2px 6px;
+  padding: 2px 8px;
   cursor: pointer;
   border-radius: 5px;
 }
@@ -197,6 +203,7 @@ html, body {
 .sp-body {
   flex: 1;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   padding: 10px 12px;
   font-size: 12.5px;
   line-height: 1.45;
@@ -206,7 +213,7 @@ html, body {
 .sp-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
 .sp-sub { font-family: ui-monospace, monospace; font-size: 11px; color: #8b949e; margin-bottom: 8px; }
 .sp-sec { margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.08); }
-.sp-sec-h { font-size: 11px; font-weight: 700; color: #9ca3af; margin-bottom: 6px; text-transform: uppercase; }
+.sp-sec-h { font-size: 11px; font-weight: 700; color: #9ca3af; margin-bottom: 6px; }
 .sp-btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
 
 .dist-row {
@@ -214,7 +221,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 7px;
+  padding: 6px 7px;
   border-radius: 6px;
   cursor: pointer;
 }
@@ -226,8 +233,8 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 8px;
-  margin-bottom: 4px;
+  padding: 7px 9px;
+  margin-bottom: 5px;
   border-radius: 6px;
   background: rgba(255,255,255,0.04);
   border-left: 4px solid #38bdf8;
@@ -235,13 +242,16 @@ html, body {
 }
 .route-pill:hover { background: rgba(255,255,255,0.10); }
 .route-pill.selected { background: rgba(56,189,248,0.18); }
+.route-main { min-width: 0; }
+.route-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.route-sub { font-size: 10.5px; color: #9ca3af; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .stop-row {
   display: grid;
   grid-template-columns: 18px 1fr auto;
   align-items: center;
   gap: 6px;
-  padding: 4px 4px;
+  padding: 5px 4px;
   border-radius: 5px;
   cursor: pointer;
   font-size: 12px;
@@ -253,7 +263,7 @@ html, body {
 .m-form { display: flex; flex-direction: column; gap: 8px; }
 .m-label { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: #9ca3af; }
 .m-label select {
-  padding: 6px 8px;
+  padding: 7px 8px;
   border-radius: 6px;
   border: 1px solid rgba(255,255,255,0.18);
   background: #161b22;
@@ -277,7 +287,7 @@ html, body {
 .zoom-controls {
   position: absolute;
   right: 12px;
-  bottom: 54px;
+  bottom: 58px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -305,7 +315,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
   pointer-events: none;
   z-index: 10;
@@ -319,7 +329,13 @@ html, body {
   font-size: 11.5px;
   backdrop-filter: blur(8px);
 }
-.hud-text { font-family: ui-monospace, monospace; }
+.hud-text {
+  font-family: ui-monospace, monospace;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .legend-inline { display: flex; gap: 10px; color: #c9d1d9; flex-wrap: wrap; }
 .leg { display: inline-flex; align-items: center; gap: 5px; }
 .l-surf { display: inline-block; width: 14px; height: 3px; background: #38bdf8; border-radius: 2px; }
@@ -332,7 +348,7 @@ html, body {
 .toast {
   position: absolute;
   left: 50%;
-  bottom: 56px;
+  bottom: 58px;
   transform: translateX(-50%);
   background: rgba(16,185,129,0.92);
   color: #052e16;
@@ -341,6 +357,90 @@ html, body {
   padding: 6px 14px;
   border-radius: 999px;
   pointer-events: none;
-  z-index: 25;
+  z-index: 35;
 }
 .toast.hidden { display: none; }
+
+/* Mobile / narrow layout: single-row topbar + collapsible layers popover + bottom-sheet panel */
+@media (max-width: 760px) {
+  .desktop-only { display: none !important; }
+  .mobile-only { display: inline-flex; }
+
+  .topbar {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .search-wrap {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+  }
+  #station-search {
+    padding: 7px 9px;
+    font-size: 13px;
+  }
+  .meta-right {
+    margin-left: 0;
+    flex-shrink: 0;
+  }
+  .toggles {
+    display: none;
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    right: 0;
+    padding: 8px;
+    gap: 6px;
+    background: rgba(13,17,23,0.96);
+    box-shadow: 0 10px 28px rgba(0,0,0,0.6);
+    z-index: 30;
+  }
+  .toggles.open { display: flex; }
+  .layers-mobile-actions {
+    width: 100%;
+    padding-top: 6px;
+    margin-top: 4px;
+    border-top: 1px solid rgba(255,255,255,0.10);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* Bottom sheet so map stays visible above and topbar is never overlapped */
+  .side-panel {
+    top: auto;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    width: auto;
+    max-height: 56vh;
+    max-height: 56dvh;
+    border-radius: 12px;
+    z-index: 28;
+  }
+
+  .hud-bar {
+    left: 8px;
+    right: 54px;
+    bottom: 8px;
+    gap: 4px;
+  }
+  .hud-text {
+    font-size: 10.5px;
+    padding: 4px 8px;
+  }
+  .legend-inline {
+    display: none;
+  }
+  .zoom-controls {
+    right: 8px;
+    bottom: 8px;
+  }
+  .zbtn {
+    width: 38px;
+    height: 38px;
+  }
+}

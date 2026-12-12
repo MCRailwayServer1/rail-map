@@ -579,6 +579,17 @@ function selectStation(st, panTo = false) {
   scheduleRender();
 }
 
+function routeTitleAndSub(rt) {
+  const parts = String(rt.name || '').split('|').map((s) => s.trim()).filter(Boolean);
+  const title = parts[0] || rt.name || '路線';
+  const rest = parts.slice(1);
+  if (rt.number) {
+    const numMain = String(rt.number).split('|')[0].trim();
+    if (numMain && !rest.includes(numMain)) rest.push(numMain);
+  }
+  return { title, sub: rest.join(' / ') };
+}
+
 function renderStationInfo(st) {
   const isMtr = st.kind === 'mtr';
   const tag = isMtr ? '<span class="tag-mtr">MTR</span>' : '<span class="tag-create">Create</span>';
@@ -620,10 +631,14 @@ function renderStationInfo(st) {
       html += `<div class="sp-empty">該当路線なし</div>`;
     } else {
       html += serving
-        .map((rt, i) => {
+        .map((rt) => {
           const rIdx = overlay.routes.indexOf(rt);
+          const { title, sub } = routeTitleAndSub(rt);
           return `<div class="route-pill" style="border-left-color:${rt.color}" data-ridx="${rIdx}">
-            <span>${escHtml(rt.name.split('|')[0])}</span>
+            <div class="route-main">
+              <div class="route-name">${escHtml(title)}</div>
+              ${sub ? `<div class="route-sub">${escHtml(sub)} (${rt.stops.length}駅)</div>` : `<div class="route-sub">${rt.stops.length}駅</div>`}
+            </div>
             <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
           </div>`;
         })
@@ -728,8 +743,12 @@ function renderRouteList() {
     .map((rt) => {
       const rIdx = overlay.routes.indexOf(rt);
       const isSel = highlightedRoute === rt;
+      const { title, sub } = routeTitleAndSub(rt);
       return `<div class="route-pill ${isSel ? 'selected' : ''}" style="border-left-color:${rt.color}" data-ridx="${rIdx}">
-        <span>${escHtml(rt.name.split('|')[0])} <span style="color:#8b949e;font-size:11px">(${rt.stops.length}駅)</span></span>
+        <div class="route-main">
+          <div class="route-name">${escHtml(title)}</div>
+          <div class="route-sub">${sub ? escHtml(sub) + ' / ' : ''}${rt.stops.length}駅</div>
+        </div>
         <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
       </div>`;
     })
@@ -822,6 +841,13 @@ function findStationAtScreen(mx, my) {
   return bestSt;
 }
 
+function syncTopbarHeight() {
+  const tb = document.getElementById('topbar');
+  if (tb) {
+    document.documentElement.style.setProperty('--topbar-h', `${Math.ceil(tb.getBoundingClientRect().height) + 18}px`);
+  }
+}
+
 function resize() {
   dpr = Math.min(window.devicePixelRatio || 1, 2);
   viewW = window.innerWidth;
@@ -829,6 +855,7 @@ function resize() {
   canvas.width = Math.round(viewW * dpr);
   canvas.height = Math.round(viewH * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  syncTopbarHeight();
   scheduleRender();
 }
 
@@ -960,10 +987,30 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 // Toolbar & Panel Controls
+const layersBar = document.getElementById('layers-bar');
+const btnLayersMobile = document.getElementById('btn-layers-mobile');
+if (btnLayersMobile && layersBar) {
+  btnLayersMobile.onclick = (e) => {
+    e.stopPropagation();
+    const isOpen = layersBar.classList.toggle('open');
+    btnLayersMobile.classList.toggle('active', isOpen);
+  };
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#layers-bar') && !e.target.closest('#btn-layers-mobile')) {
+      layersBar.classList.remove('open');
+      btnLayersMobile.classList.remove('active');
+    }
+  });
+}
+const btnFitM = document.getElementById('btn-fit-m');
+if (btnFitM) btnFitM.onclick = () => { layersBar?.classList.remove('open'); btnLayersMobile?.classList.remove('active'); fitWorld(); };
+
 document.getElementById('btn-zin').onclick = () => { scale = Math.min(8, scale * 1.45); updateHash(); scheduleRender(); };
 document.getElementById('btn-zout').onclick = () => { scale = Math.max(0.008, scale / 1.45); updateHash(); scheduleRender(); };
 document.getElementById('btn-fit').onclick = fitWorld;
 document.getElementById('btn-panel').onclick = () => {
+  layersBar?.classList.remove('open');
+  btnLayersMobile?.classList.remove('active');
   if (sidePanel.classList.contains('hidden')) openPanel(selectedStation ? 'info' : 'measure');
   else sidePanel.classList.add('hidden');
 };
@@ -1043,7 +1090,10 @@ async function bootstrap() {
   overlay = await oRes.json();
 
   tileExt = manifest.format === 'both' ? 'auto' : (manifest.primaryExt || 'jxl');
-  fmtBadge.textContent = `${manifest.format.toUpperCase()} q${manifest.quality}`;
+  const badgeText = `${manifest.format.toUpperCase()} q${manifest.quality}`;
+  fmtBadge.textContent = badgeText;
+  const fmtBadgeM = document.getElementById('fmt-badge-m');
+  if (fmtBadgeM) fmtBadgeM.textContent = badgeText;
 
   for (const [zStr, arr] of Object.entries(manifest.tileIndex || {})) {
     const s = new Set();

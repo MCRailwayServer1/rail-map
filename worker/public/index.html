@@ -10,13 +10,15 @@
   <div id="app">
     <canvas id="map-canvas"></canvas>
 
-    <header class="topbar">
+    <header class="topbar" id="topbar">
       <div class="search-wrap">
         <input id="station-search" type="search" placeholder="MTR / Create 駅を検索 (/)" autocomplete="off">
         <div id="search-results" class="dropdown hidden"></div>
       </div>
 
-      <div class="toggles">
+      <button id="btn-layers-mobile" class="icon-btn mobile-only" title="表示レイヤー">レイヤー</button>
+
+      <div class="toggles" id="layers-bar">
         <label class="chip"><input type="checkbox" id="t-terrain" checked>地形</label>
         <label class="chip"><input type="checkbox" id="t-mtr" checked>MTR</label>
         <label class="chip"><input type="checkbox" id="t-routes">路線色</label>
@@ -25,13 +27,18 @@
         <label class="chip"><input type="checkbox" id="t-ftb" checked>FTB保護</label>
         <label class="chip"><input type="checkbox" id="t-labels" checked>駅名</label>
         <label class="chip"><input type="checkbox" id="t-grid">グリッド</label>
+        <div class="layers-mobile-actions mobile-only">
+          <span id="fmt-badge-m" class="badge">...</span>
+          <button id="btn-fit-m" class="icon-btn">全体</button>
+          <a href="/auth/logout" class="icon-btn">退出</a>
+        </div>
       </div>
 
       <div class="meta-right">
         <button id="btn-panel" class="icon-btn" title="路線・駅間距離パネル">路線・距離</button>
-        <span id="fmt-badge" class="badge">...</span>
-        <button id="btn-fit" class="icon-btn" title="全体表示 (0)">全体</button>
-        <a href="/auth/logout" class="icon-btn" title="ログアウト">退出</a>
+        <span id="fmt-badge" class="badge desktop-only">...</span>
+        <button id="btn-fit" class="icon-btn desktop-only" title="全体表示 (0)">全体</button>
+        <a href="/auth/logout" class="icon-btn desktop-only" title="ログアウト">退出</a>
       </div>
     </header>
 
