@@ -1,5 +1,5 @@
 {
-  "worldPath": "/home/user/minecraft/rail/world",
+  "worldPath": "/path/to/minecraft/world",
   "dimension": "minecraft:overworld",
   "outputDir": "./dist",
   "cacheDir": "./.cache",
