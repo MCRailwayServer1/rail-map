@@ -3,7 +3,7 @@
   "dimension": "minecraft:overworld",
   "outputDir": "./dist",
   "cacheDir": "./.cache",
-  "tileFormat": "jxl",
+  "tileFormat": "both",
   "tileQuality": 85,
   "tileLossless": false,
   "jxlEffort": 5,

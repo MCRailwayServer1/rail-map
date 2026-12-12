@@ -83,16 +83,9 @@ class JxlPool {
       if (!slot.busy && this.queue.length > 0) {
         const job = this.queue.shift();
         slot.busy = true;
-        const canTransfer =
-          job.raw &&
-          job.raw.buffer instanceof ArrayBuffer &&
-          job.raw.byteOffset === 0 &&
-          job.raw.byteLength === job.raw.buffer.byteLength;
-        if (canTransfer) {
-          slot.w.postMessage(job, [job.raw.buffer]);
-        } else {
-          slot.w.postMessage(job);
-        }
+        // Note: sharp().raw().toBuffer() returns an externally backed ArrayBuffer
+        // which cannot be transferred via postMessage transferList (DataCloneError).
+        slot.w.postMessage(job);
       }
     }
   }

@@ -3616,18 +3616,49 @@ document.addEventListener('click', (e) => {
   if (!e.target.closest('.search-wrap')) searchResults.classList.add('hidden');
 });
 
+// Minimal 1x1 lossless JPEG XL codestream (28 bytes) to probe native createImageBitmap('image/jxl') support
+const JXL_PROBE_BYTES = Uint8Array.from(
+  atob('/woAELASCAgQAEAASxKlQoUk1sjx2w5Azr/zAQ=='),
+  (c) => c.charCodeAt(0)
+);
+
+async function detectJxlSupport() {
+  if (typeof createImageBitmap !== 'function') return false;
+  try {
+    const blob = new Blob([JXL_PROBE_BYTES], { type: 'image/jxl' });
+    const bmp = await createImageBitmap(blob);
+    const ok = Boolean(bmp && bmp.width === 1 && bmp.height === 1);
+    if (bmp && typeof bmp.close === 'function') bmp.close();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 async function bootstrap() {
   resize();
   window.addEventListener('resize', resize);
 
-  const [mRes, oRes] = await Promise.all([fetch('/manifest.json'), fetch('/data/overlay.json')]);
+  const [mRes, oRes, supportsJxl] = await Promise.all([
+    fetch('/manifest.json'),
+    fetch('/data/overlay.json'),
+    detectJxlSupport(),
+  ]);
   if (mRes.status === 401 || oRes.status === 401) { location.href = '/auth/login'; return; }
   manifest = await mRes.json();
   overlay = await oRes.json();
 
-  tileExt = manifest.format === 'both' ? 'auto' : (manifest.primaryExt || 'jxl');
+  const availableExts = Array.isArray(manifest.availableExts) && manifest.availableExts.length
+    ? manifest.availableExts
+    : (manifest.format === 'both' ? ['jxl', 'webp'] : [manifest.primaryExt || 'jxl']);
+  if (availableExts.includes('jxl') && availableExts.includes('webp')) {
+    tileExt = supportsJxl ? 'jxl' : 'webp';
+  } else {
+    tileExt = manifest.primaryExt || availableExts[0] || 'jxl';
+  }
   tileVer = String(Date.parse(manifest.generatedAt || '') || Date.now());
-  const badgeText = `${manifest.format.toUpperCase()} q${manifest.quality}`;
+  const badgeFmt = tileExt === 'webp' ? 'WebP' : tileExt.toUpperCase();
+  const badgeText = `${badgeFmt} q${manifest.quality}`;
   fmtBadge.textContent = badgeText;
   const fmtBadgeM = document.getElementById('fmt-badge-m');
   if (fmtBadgeM) fmtBadgeM.textContent = badgeText;

@@ -137,7 +137,7 @@ test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region 
       );
     };
 
-    const runBuild = () => {
+    const runBuild = (fmt = 'webp') => {
       const r = spawnSync(
         process.execPath,
         [
@@ -145,7 +145,7 @@ test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region 
           '--config', path.join(ROOT, 'config.example.json'),
           '--cache', cacheDir,
           '--output', outDir,
-          '--format', 'webp',
+          '--format', fmt,
           '--zoomMax', '2',
           '--workers', '2',
         ],
@@ -154,15 +154,18 @@ test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region 
       assert.equal(r.status, 0, `build_tiles failed: ${r.stderr}\n${r.stdout}`);
     };
 
-    // 1. Initial build with negative-coordinate regions
+    // 1. Initial build with negative-coordinate regions (both JXL + WebP exercises JxlPool)
     writeSummary([[-1, -1], [0, -1]], [[-1, -1], [0, -1]]);
-    runBuild();
+    runBuild('both');
 
     const manifest1 = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf8'));
     assert.equal(manifest1.stats.regions, 2);
+    assert.deepEqual(manifest1.availableExts, ['jxl', 'webp']);
     // Negative floor division: floor(-1/2) === -1, floor(0/2) === 0
+    assert.ok(fs.existsSync(path.join(outDir, 'tiles/0/-1/-1.jxl')));
     assert.ok(fs.existsSync(path.join(outDir, 'tiles/0/-1/-1.webp')));
     assert.ok(fs.existsSync(path.join(outDir, 'tiles/0/0/-1.webp')));
+    assert.ok(fs.existsSync(path.join(outDir, 'tiles/1/-1/-1.jxl')));
     assert.ok(fs.existsSync(path.join(outDir, 'tiles/1/-1/-1.webp')));
     assert.ok(fs.existsSync(path.join(outDir, 'tiles/1/0/-1.webp')));
     assert.ok(fs.existsSync(path.join(outDir, 'hm/-1/-1.bin')));
@@ -173,7 +176,7 @@ test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region 
     const future = new Date(Date.now() + 5000);
     fs.utimesSync(path.join(rawDir, 'r.-1.-1.png'), future, future);
     writeSummary([[-1, -1], [0, -1]], []); // changedRegions intentionally empty!
-    runBuild();
+    runBuild('both');
     const afterTile = fs.readFileSync(path.join(outDir, 'tiles/0/-1/-1.webp'));
     assert.notEqual(Buffer.compare(beforeTile, afterTile), 0, 'tile must be re-encoded even when changedRegions is empty');
 
@@ -181,11 +184,13 @@ test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region 
     fs.unlinkSync(path.join(rawDir, 'r.0.-1.png'));
     fs.unlinkSync(path.join(hmDir, 'r.0.-1.bin'));
     writeSummary([[-1, -1]], [], [[0, -1]]);
-    runBuild();
-    assert.equal(fs.existsSync(path.join(outDir, 'tiles/0/0/-1.webp')), false, 'deleted z0 tile removed');
+    runBuild('both');
+    assert.equal(fs.existsSync(path.join(outDir, 'tiles/0/0/-1.jxl')), false, 'deleted z0 jxl tile removed');
+    assert.equal(fs.existsSync(path.join(outDir, 'tiles/0/0/-1.webp')), false, 'deleted z0 webp tile removed');
     assert.equal(fs.existsSync(path.join(outDir, 'tiles/1/0/-1.webp')), false, 'empty deleted parent z1 tile removed');
     assert.equal(fs.existsSync(path.join(outDir, 'hm/0/-1.bin')), false, 'deleted heightmap removed');
-    assert.ok(fs.existsSync(path.join(outDir, 'tiles/0/-1/-1.webp')), 'remaining tile preserved');
+    assert.ok(fs.existsSync(path.join(outDir, 'tiles/0/-1/-1.jxl')), 'remaining jxl tile preserved');
+    assert.ok(fs.existsSync(path.join(outDir, 'tiles/0/-1/-1.webp')), 'remaining webp tile preserved');
 
     // 4. R2 pre-sync safety validation: rejects incomplete overlay/heightmap/tile, passes valid dist
     assert.throws(() => validateDistDir(outDir), /overlay\.json/, 'rejects missing overlay.json');
