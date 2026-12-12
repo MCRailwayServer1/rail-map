@@ -216,6 +216,7 @@ export class RailMap3D {
     this.maxTerrainRegions = 56;
     this._inflightSet = new Set();
     this._retryTimer = 0;
+    this._retryAt = Infinity;
     this.z0TileSet = new Set();
     this.tileExt = 'jxl';
     this.tileVer = '1';
@@ -371,16 +372,31 @@ export class RailMap3D {
   }
 
   _scheduleTerrainRetry() {
-    if (this._retryTimer) return;
+    let earliest = Infinity;
+    for (const [, v] of this.terrainCache) {
+      if (v.state === 'err' && Number.isFinite(v.retryAt) && v.retryAt < earliest) {
+        earliest = v.retryAt;
+      }
+    }
+    if (!Number.isFinite(earliest)) return;
+    if (this._retryTimer && this._retryAt <= earliest) return;
+    if (this._retryTimer) clearTimeout(this._retryTimer);
+    this._retryAt = earliest;
+    const delay = Math.max(250, Math.ceil(earliest - performance.now()) + 100);
     this._retryTimer = setTimeout(() => {
       this._retryTimer = 0;
-      if (this.active && !document.hidden) this.scheduleRender();
-    }, 15_200);
+      this._retryAt = Infinity;
+      if (this.active && !document.hidden) {
+        this.scheduleRender();
+        setTimeout(() => { if (this.active) this._scheduleTerrainRetry(); }, 150);
+      }
+    }, delay);
   }
 
   _clearTerrainCache() {
     clearTimeout(this._retryTimer);
     this._retryTimer = 0;
+    this._retryAt = Infinity;
     for (const [, entry] of this.terrainCache) {
       entry.abort?.abort();
       if (entry.vbo) this.gl.deleteBuffer(entry.vbo);

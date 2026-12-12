@@ -186,13 +186,21 @@ test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region 
     assert.equal(fs.existsSync(path.join(outDir, 'hm/0/-1.bin')), false, 'deleted heightmap removed');
     assert.ok(fs.existsSync(path.join(outDir, 'tiles/0/-1/-1.webp')), 'remaining tile preserved');
 
-    // 4. R2 pre-sync safety validation: rejects empty/incomplete dist, passes valid dist
+    // 4. R2 pre-sync safety validation: rejects incomplete overlay/heightmap/tile, passes valid dist
     assert.throws(() => validateDistDir(outDir), /overlay\.json/, 'rejects missing overlay.json');
     fs.mkdirSync(path.join(outDir, 'data'), { recursive: true });
     fs.writeFileSync(path.join(outDir, 'data/overlay.json'), '{}');
+    assert.throws(() => validateDistDir(outDir), /required array/, 'rejects overlay missing required fields');
+    fs.writeFileSync(
+      path.join(outDir, 'data/overlay.json'),
+      JSON.stringify({ stations: [], createStations: [], mtrRails: [], routes: [] })
+    );
     assert.ok(validateDistDir(outDir), 'accepts complete dist');
+    fs.writeFileSync(path.join(outDir, 'hm/-1/-1.bin'), Buffer.alloc(100));
+    assert.throws(() => validateDistDir(outDir), /missing or invalid/, 'rejects truncated heightmap');
+    fs.writeFileSync(path.join(outDir, 'hm/-1/-1.bin'), Buffer.alloc(8192));
     fs.unlinkSync(path.join(outDir, 'tiles/0/-1/-1.webp'));
-    assert.throws(() => validateDistDir(outDir), /missing/, 'rejects manifest with missing tile');
+    assert.throws(() => validateDistDir(outDir), /missing or invalid/, 'rejects manifest with missing tile');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

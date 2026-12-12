@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=26';
+import { RailMap3D } from './view3d.js?v=27';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
@@ -344,12 +344,26 @@ function evictOldTiles() {
 }
 
 let tileRetryTimer = 0;
+let tileRetryAt = Infinity;
 function scheduleTileRetry() {
-  if (tileRetryTimer) return;
+  let earliest = Infinity;
+  for (const [, v] of tileCache) {
+    if (v.state === 'err' && Number.isFinite(v.retryAt) && v.retryAt < earliest) {
+      earliest = v.retryAt;
+    }
+  }
+  if (!Number.isFinite(earliest)) return;
+  if (tileRetryTimer && tileRetryAt <= earliest) return;
+  if (tileRetryTimer) clearTimeout(tileRetryTimer);
+  tileRetryAt = earliest;
+  const delay = Math.max(250, Math.ceil(earliest - performance.now()) + 100);
   tileRetryTimer = setTimeout(() => {
     tileRetryTimer = 0;
+    tileRetryAt = Infinity;
     if (!document.hidden && (!view3d || !view3d.active)) scheduleRender();
-  }, 15_200);
+    // Re-arm for any remaining staggered failed tiles after render
+    setTimeout(scheduleTileRetry, 150);
+  }, delay);
 }
 
 function getTile(z, tx, ty) {

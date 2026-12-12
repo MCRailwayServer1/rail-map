@@ -83,17 +83,25 @@ export function validateDistDir(outDir) {
     throw new Error(`Aborting R2 sync: missing ${overlayPath}`);
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const overlay = JSON.parse(fs.readFileSync(overlayPath, 'utf8'));
+  for (const field of ['stations', 'createStations', 'mtrRails', 'routes']) {
+    if (!Array.isArray(overlay?.[field])) {
+      throw new Error(`Aborting R2 sync: overlay.json is missing required array "${field}"`);
+    }
+  }
   const z0 = manifest?.tileIndex?.['0'];
   const exts = Array.isArray(manifest?.availableExts) && manifest.availableExts.length > 0
     ? manifest.availableExts
     : [manifest?.primaryExt || 'jxl'];
-  if (!Array.isArray(z0) || z0.length < 2) {
-    throw new Error('Aborting R2 sync: manifest.json has empty z0 tileIndex');
+  if (!Array.isArray(z0) || z0.length < 2 || z0.length % 2 !== 0) {
+    throw new Error('Aborting R2 sync: manifest.json has invalid or empty z0 tileIndex');
   }
   let missingCount = 0;
   let firstMissing = '';
   for (const [zStr, arr] of Object.entries(manifest.tileIndex || {})) {
-    if (!Array.isArray(arr)) continue;
+    if (!Array.isArray(arr) || arr.length % 2 !== 0) {
+      throw new Error(`Aborting R2 sync: manifest.json tileIndex[${zStr}] must have even length`);
+    }
     for (let i = 0; i < arr.length; i += 2) {
       const tx = arr[i], ty = arr[i + 1];
       for (const ext of exts) {
@@ -103,10 +111,23 @@ export function validateDistDir(outDir) {
           if (!firstMissing) firstMissing = path.relative(outDir, tp);
         }
       }
+      if (zStr === '0') {
+        const hp = path.join(outDir, 'hm', String(tx), `${ty}.bin`);
+        let hmOk = false;
+        try {
+          hmOk = fs.statSync(hp).size === 8192;
+        } catch {
+          hmOk = false;
+        }
+        if (!hmOk) {
+          missingCount++;
+          if (!firstMissing) firstMissing = path.relative(outDir, hp);
+        }
+      }
     }
   }
   if (missingCount > 0) {
-    throw new Error(`Aborting R2 sync: ${missingCount} tiles referenced in manifest.json are missing (e.g. ${firstMissing})`);
+    throw new Error(`Aborting R2 sync: ${missingCount} tiles/heightmaps referenced in manifest.json are missing or invalid (e.g. ${firstMissing})`);
   }
   return manifest;
 }
@@ -185,6 +206,16 @@ async function main() {
 
   const liveKey = prefix ? `${prefix}/live.json` : 'live.json';
   const staleKeys = Object.keys(prevScope).filter((k) => !currentKeys.has(k) && k !== liveKey);
+  const prevTotal = Object.keys(prevScope).length;
+  const massThreshold = Math.max(50, Math.floor(prevTotal * 0.35));
+
+  // Safety check BEFORE touching R2 (protects both existing tiles and the currently published manifest!)
+  if (!allowMassDelete && staleKeys.length > massThreshold) {
+    throw new Error(
+      `Aborting R2 sync: ${staleKeys.length}/${prevTotal} previously synced objects are missing from ${outDir} ` +
+      `(exceeds safety threshold ${massThreshold}). Check for partial/broken build, or re-run with --allow-mass-delete if intentional.`
+    );
+  }
 
   const totalChanged = phase1.length + phase2.length;
   console.log(`[sync_r2] Target=${targetScope} | Uploading ${totalChanged}/${files.length} changed files (phase1=${phase1.length}, manifest=${phase2.length}, prune=${staleKeys.length})...`);
@@ -211,34 +242,25 @@ async function main() {
 
     // Phase 3: Prune deleted objects from R2 ONLY after manifest cutover has succeeded
     if (staleKeys.length > 0) {
-      const prevTotal = Object.keys(prevScope).length;
-      const massThreshold = Math.max(50, Math.floor(prevTotal * 0.35));
-      if (!allowMassDelete && staleKeys.length > massThreshold) {
-        console.warn(
-          `[sync_r2]   phase3 skipped: ${staleKeys.length}/${prevTotal} objects would be deleted (> threshold ${massThreshold}). ` +
-          `Re-run with --allow-mass-delete if intentional.`
-        );
-      } else {
-        let pruned = 0;
-        let failedTotal = 0;
-        for (let i = 0; i < staleKeys.length; i += 1000) {
-          const chunk = staleKeys.slice(i, i + 1000);
-          const result = await s3.send(new DeleteObjectsCommand({
-            Bucket: bucket,
-            Delete: { Objects: chunk.map((Key) => ({ Key })), Quiet: true },
-          }));
-          const failed = new Set((result?.Errors || []).map((e) => e.Key));
-          for (const k of chunk) {
-            if (!failed.has(k)) {
-              delete nextScope[k];
-              pruned++;
-            } else {
-              failedTotal++;
-            }
+      let pruned = 0;
+      let failedTotal = 0;
+      for (let i = 0; i < staleKeys.length; i += 1000) {
+        const chunk = staleKeys.slice(i, i + 1000);
+        const result = await s3.send(new DeleteObjectsCommand({
+          Bucket: bucket,
+          Delete: { Objects: chunk.map((Key) => ({ Key })), Quiet: true },
+        }));
+        const failed = new Set((result?.Errors || []).map((e) => e.Key));
+        for (const k of chunk) {
+          if (!failed.has(k)) {
+            delete nextScope[k];
+            pruned++;
+          } else {
+            failedTotal++;
           }
         }
-        console.log(`[sync_r2]   phase3 (prune): deleted ${pruned}/${staleKeys.length} stale objects${failedTotal ? ` (${failedTotal} failed, will retry next sync)` : ''}`);
       }
+      console.log(`[sync_r2]   phase3 (prune): deleted ${pruned}/${staleKeys.length} stale objects${failedTotal ? ` (${failedTotal} failed, will retry next sync)` : ''}`);
     }
   } finally {
     // Persist progress even if interrupted partway so retries resume cleanly
