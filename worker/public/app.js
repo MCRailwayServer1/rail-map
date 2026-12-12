@@ -8,7 +8,7 @@
  */
 
 const canvas = document.getElementById('map-canvas');
-const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const ctx = canvas.getContext('2d', { alpha: false });
 const hudCoords = document.getElementById('hud-coords');
 const fmtBadge = document.getElementById('fmt-badge');
 const searchInput = document.getElementById('station-search');
@@ -299,23 +299,201 @@ function shortestStationPath(adjMap, startId, goalId) {
   return null;
 }
 
-function strokeSpatialBuckets(bucketMap, gx0, gx1, gz0, gz1, strokeStyle, lineWidth, dash = null) {
-  ctx.beginPath();
+// Offscreen vector layer cache (1.8x viewport): turns 25,000+ rail strokes during drag into 1 GPU drawImage()!
+const vecCanvas = document.createElement('canvas');
+const vecCtx = vecCanvas.getContext('2d');
+const VEC_PAD = 0.4; // extra margin on each side -> 1.8x width & height
+let vecValid = false;
+let vecCamX = 0;
+let vecCamZ = 0;
+let vecScale = 0;
+let vecW = 0;
+let vecH = 0;
+let vecDpr = 1;
+let vecRebuildTimer = 0;
+
+function invalidateVectorLayer() {
+  vecValid = false;
+  scheduleRender();
+}
+
+function scheduleVectorRefresh(delayMs = 110) {
+  clearTimeout(vecRebuildTimer);
+  vecRebuildTimer = setTimeout(() => {
+    vecValid = false;
+    scheduleRender();
+  }, delayMs);
+}
+
+function strokeSpatialBucketsTo(targetCtx, bucketMap, gx0, gx1, gz0, gz1, toX, toZ, strokeStyle, lineWidth, dash = null) {
+  targetCtx.beginPath();
+  let lastX = NaN, lastZ = NaN;
+  const minSegSq = scale < 0.2 ? 0.6 : 0;
   for (let gx = gx0; gx <= gx1; gx++) {
     for (let gz = gz0; gz <= gz1; gz++) {
       const segs = bucketMap.get(`${gx},${gz}`);
       if (!segs) continue;
       for (let i = 0; i < segs.length; i += 4) {
-        ctx.moveTo(w2sX(segs[i]), w2sZ(segs[i + 1]));
-        ctx.lineTo(w2sX(segs[i + 2]), w2sZ(segs[i + 3]));
+        const x1 = toX(segs[i]), z1 = toZ(segs[i + 1]);
+        const x2 = toX(segs[i + 2]), z2 = toZ(segs[i + 3]);
+        if (minSegSq > 0) {
+          const dx = x2 - x1, dz = z2 - z1;
+          if (dx * dx + dz * dz < minSegSq) continue;
+        }
+        if (Math.abs(x1 - lastX) < 0.15 && Math.abs(z1 - lastZ) < 0.15) {
+          targetCtx.lineTo(x2, z2);
+        } else {
+          targetCtx.moveTo(x1, z1);
+          targetCtx.lineTo(x2, z2);
+        }
+        lastX = x2;
+        lastZ = z2;
       }
     }
   }
-  if (dash) ctx.setLineDash(dash);
-  ctx.strokeStyle = strokeStyle;
-  ctx.lineWidth = lineWidth;
-  ctx.stroke();
-  if (dash) ctx.setLineDash([]);
+  targetCtx.lineCap = dash ? 'butt' : 'round';
+  targetCtx.lineJoin = 'round';
+  if (dash) targetCtx.setLineDash(dash);
+  targetCtx.strokeStyle = strokeStyle;
+  targetCtx.lineWidth = lineWidth;
+  targetCtx.stroke();
+  if (dash) targetCtx.setLineDash([]);
+}
+
+function rebuildVectorLayer() {
+  if (!overlay) return;
+  const padX = Math.ceil(viewW * VEC_PAD);
+  const padY = Math.ceil(viewH * VEC_PAD);
+  const bw = viewW + padX * 2;
+  const bh = viewH + padY * 2;
+  const useDpr = Math.min(dpr, 1.5); // crisp yet light on mobile GPU memory
+
+  if (vecW !== bw || vecH !== bh || vecDpr !== useDpr) {
+    vecW = bw;
+    vecH = bh;
+    vecDpr = useDpr;
+    vecCanvas.width = Math.max(1, Math.round(bw * useDpr));
+    vecCanvas.height = Math.max(1, Math.round(bh * useDpr));
+  }
+
+  vecCamX = camX;
+  vecCamZ = camZ;
+  vecScale = scale;
+  vecValid = true;
+
+  vecCtx.setTransform(useDpr, 0, 0, useDpr, 0, 0);
+  vecCtx.clearRect(0, 0, bw, bh);
+
+  const halfW = bw * 0.5;
+  const halfH = bh * 0.5;
+  const toX = (wx) => (wx - vecCamX) * vecScale + halfW;
+  const toZ = (wz) => (wz - vecCamZ) * vecScale + halfH;
+
+  const vx0 = vecCamX - halfW / vecScale;
+  const vx1 = vecCamX + halfW / vecScale;
+  const vz0 = vecCamZ - halfH / vecScale;
+  const vz1 = vecCamZ + halfH / vecScale;
+
+  // FTB Chunks claims (batched into single fill + stroke path)
+  if (layers.ftb && overlay.ftbClaims.length > 0) {
+    const sz = Math.max(2, 16 * vecScale);
+    const drawBorder = sz >= 4.5;
+    vecCtx.beginPath();
+    for (let i = 0; i < overlay.ftbClaims.length; i++) {
+      const cx = overlay.ftbClaims[i][0] * 16;
+      const cz = overlay.ftbClaims[i][1] * 16;
+      if (cx + 16 < vx0 || cx > vx1 || cz + 16 < vz0 || cz > vz1) continue;
+      vecCtx.rect(toX(cx), toZ(cz), sz, sz);
+    }
+    vecCtx.fillStyle = 'rgba(239, 68, 68, 0.30)';
+    vecCtx.fill();
+    if (drawBorder) {
+      vecCtx.strokeStyle = 'rgba(239, 68, 68, 0.78)';
+      vecCtx.lineWidth = 0.8;
+      vecCtx.stroke();
+    }
+  }
+
+  // Optional MTR Route overview lines
+  if (layers.routes && overlay.routes.length > 0) {
+    vecCtx.lineCap = 'round';
+    vecCtx.lineJoin = 'round';
+    vecCtx.lineWidth = Math.max(2, Math.min(4, 6 * vecScale));
+    vecCtx.globalAlpha = 0.72;
+    for (const rt of overlay.routes) {
+      vecCtx.strokeStyle = rt.color;
+      vecCtx.beginPath();
+      const pts = rt.pts;
+      for (let i = 0; i < pts.length; i++) {
+        const sx = toX(pts[i][0]), sy = toZ(pts[i][1]);
+        if (i === 0) vecCtx.moveTo(sx, sy); else vecCtx.lineTo(sx, sy);
+      }
+      vecCtx.stroke();
+    }
+    vecCtx.globalAlpha = 1.0;
+  }
+
+  const gx0 = Math.floor(vx0 / CELL_SIZE), gx1 = Math.floor(vx1 / CELL_SIZE);
+  const gz0 = Math.floor(vz0 / CELL_SIZE), gz1 = Math.floor(vz1 / CELL_SIZE);
+
+  // Create Tracks
+  if (layers.create) {
+    const lw = Math.max(1.4, Math.min(3.4, 5 * vecScale));
+    strokeSpatialBucketsTo(vecCtx, createBuckets[1], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(192, 132, 252, 0.80)', lw, [6, 4]);
+    strokeSpatialBucketsTo(vecCtx, createBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(192, 132, 252, 0.94)', lw);
+    strokeSpatialBucketsTo(vecCtx, createBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, '#e879f9', lw + 0.5);
+  }
+
+  // MTR Rails
+  if (layers.mtr) {
+    const lw = Math.max(1.6, Math.min(4.2, 6 * vecScale));
+    const drawCasing = vecScale >= 0.30;
+    strokeSpatialBucketsTo(vecCtx, mtrBuckets[1], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(56, 189, 248, 0.85)', lw, [6, 4]);
+    if (drawCasing) strokeSpatialBucketsTo(vecCtx, mtrBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13, 17, 23, 0.72)', lw + 2);
+    strokeSpatialBucketsTo(vecCtx, mtrBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, '#38bdf8', lw);
+    if (drawCasing) strokeSpatialBucketsTo(vecCtx, mtrBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13, 17, 23, 0.82)', lw + 2.4);
+    strokeSpatialBucketsTo(vecCtx, mtrBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, '#facc15', lw + 0.5);
+  }
+}
+
+function drawCachedVectorLayer() {
+  if (!overlay) return;
+  const needAny = layers.ftb || layers.routes || layers.create || layers.mtr;
+  if (!needAny) return;
+
+  const isInteracting = pointers.size > 0;
+  const ratio = vecScale > 0 ? scale / vecScale : 0;
+
+  // Check if current viewport still sits inside cached vector buffer
+  const halfCachedW = (vecW * 0.5) * ratio;
+  const halfCachedH = (vecH * 0.5) * ratio;
+  const shiftX = (vecCamX - camX) * scale;
+  const shiftY = (vecCamZ - camZ) * scale;
+  const outOfBounds =
+    Math.abs(shiftX) + viewW * 0.5 > halfCachedW ||
+    Math.abs(shiftY) + viewH * 0.5 > halfCachedH;
+  const zoomChanged = Math.abs(ratio - 1) > 0.001;
+
+  if (!vecValid) {
+    rebuildVectorLayer();
+  } else if (outOfBounds) {
+    if (isInteracting && ratio > 0.35 && ratio < 2.8) {
+      scheduleVectorRefresh(80);
+    } else {
+      rebuildVectorLayer();
+    }
+  } else if (zoomChanged) {
+    scheduleVectorRefresh(isInteracting ? 90 : 110);
+  }
+
+  // Blit cached vector layer in ONE single GPU drawImage call!
+  const r = vecScale > 0 ? scale / vecScale : 1;
+  const dstW = vecW * r;
+  const dstH = vecH * r;
+  const dstX = viewW * 0.5 + (vecCamX - camX) * scale - dstW * 0.5;
+  const dstY = viewH * 0.5 + (vecCamZ - camZ) * scale - dstH * 0.5;
+  ctx.imageSmoothingEnabled = r !== 1;
+  ctx.drawImage(vecCanvas, dstX, dstY, dstW, dstH);
 }
 
 function frame() {
@@ -372,64 +550,8 @@ function frame() {
 
   if (!overlay) return;
 
-  // 3. FTB Chunks claims
-  if (layers.ftb && overlay.ftbClaims.length > 0) {
-    const sz = Math.max(2, 16 * scale);
-    ctx.fillStyle = 'rgba(239, 68, 68, 0.30)';
-    ctx.strokeStyle = 'rgba(239, 68, 68, 0.78)';
-    ctx.lineWidth = 0.8;
-    const drawBorder = sz >= 4.5;
-    for (let i = 0; i < overlay.ftbClaims.length; i++) {
-      const cx = overlay.ftbClaims[i][0] * 16;
-      const cz = overlay.ftbClaims[i][1] * 16;
-      if (cx + 16 < vx0 || cx > vx1 || cz + 16 < vz0 || cz > vz1) continue;
-      const sx = w2sX(cx), sy = w2sZ(cz);
-      ctx.fillRect(sx, sy, sz, sz);
-      if (drawBorder) ctx.strokeRect(sx, sy, sz, sz);
-    }
-  }
-
-  // 4. Optional MTR Route overview lines
-  if (layers.routes && overlay.routes.length > 0) {
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.lineWidth = Math.max(2, Math.min(4, 6 * scale));
-    ctx.globalAlpha = 0.72;
-    for (const rt of overlay.routes) {
-      ctx.strokeStyle = rt.color;
-      ctx.beginPath();
-      const pts = rt.pts;
-      for (let i = 0; i < pts.length; i++) {
-        const sx = w2sX(pts[i][0]), sy = w2sZ(pts[i][1]);
-        if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
-      }
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1.0;
-  }
-
-  const gx0 = Math.floor(vx0 / CELL_SIZE), gx1 = Math.floor(vx1 / CELL_SIZE);
-  const gz0 = Math.floor(vz0 / CELL_SIZE), gz1 = Math.floor(vz1 / CELL_SIZE);
-
-  // 5. Create Tracks (curved, spatial culled, depth-classified)
-  if (layers.create) {
-    ctx.lineCap = 'round';
-    const lw = Math.max(1.4, Math.min(3.4, 5 * scale));
-    strokeSpatialBuckets(createBuckets[1], gx0, gx1, gz0, gz1, 'rgba(192, 132, 252, 0.80)', lw, [6, 4]);
-    strokeSpatialBuckets(createBuckets[0], gx0, gx1, gz0, gz1, 'rgba(192, 132, 252, 0.94)', lw);
-    strokeSpatialBuckets(createBuckets[2], gx0, gx1, gz0, gz1, '#e879f9', lw + 0.5);
-  }
-
-  // 6. MTR Rails (curved, spatial culled, depth-classified)
-  if (layers.mtr) {
-    ctx.lineCap = 'round';
-    const lw = Math.max(1.6, Math.min(4.2, 6 * scale));
-    strokeSpatialBuckets(mtrBuckets[1], gx0, gx1, gz0, gz1, 'rgba(56, 189, 248, 0.85)', lw, [6, 4]);
-    if (scale >= 0.12) strokeSpatialBuckets(mtrBuckets[0], gx0, gx1, gz0, gz1, 'rgba(13, 17, 23, 0.72)', lw + 2);
-    strokeSpatialBuckets(mtrBuckets[0], gx0, gx1, gz0, gz1, '#38bdf8', lw);
-    if (scale >= 0.12) strokeSpatialBuckets(mtrBuckets[2], gx0, gx1, gz0, gz1, 'rgba(13, 17, 23, 0.82)', lw + 2.4);
-    strokeSpatialBuckets(mtrBuckets[2], gx0, gx1, gz0, gz1, '#facc15', lw + 0.5);
-  }
+  // 3-6. Cached Vector Layer (FTB + MTR Routes + Create Tracks + MTR Rails in 1 GPU drawImage!)
+  drawCachedVectorLayer();
 
   // 7. Highlighted Route overlay
   if (highlightedRoute && highlightedRoute.pts.length >= 2) {
@@ -856,7 +978,7 @@ function resize() {
   canvas.height = Math.round(viewH * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   syncTopbarHeight();
-  scheduleRender();
+  invalidateVectorLayer();
 }
 
 function fitWorld() {
@@ -962,6 +1084,7 @@ function endPointer(e) {
       if (st) selectStation(st, false);
     } else {
       updateHash();
+      scheduleVectorRefresh(50);
     }
   }
 }
@@ -1035,7 +1158,11 @@ for (const [id, key] of [
 ]) {
   document.getElementById(id).addEventListener('change', (e) => {
     layers[key] = e.target.checked;
-    scheduleRender();
+    if (key === 'mtr' || key === 'routes' || key === 'create' || key === 'ftb') {
+      invalidateVectorLayer();
+    } else {
+      scheduleRender();
+    }
   });
 }
 
