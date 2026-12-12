@@ -484,7 +484,10 @@ def main():
                     p1, p2 = d.get("position1", {}), d.get("position2", {})
                     x1, x2 = min(p1.get("x", 0), p2.get("x", 0)), max(p1.get("x", 0), p2.get("x", 0))
                     z1, z2 = min(p1.get("z", 0), p2.get("z", 0)), max(p1.get("z", 0), p2.get("z", 0))
+                    sid_raw = d.get("id", 0)
+                    sid_hex = format(int(sid_raw) & ((1 << 64) - 1), "016X") if isinstance(sid_raw, int) else str(sid_raw)
                     stations.append({
+                        "hexId": sid_hex,
                         "name": d.get("name", ""),
                         "cx": (x1 + x2) // 2,
                         "cz": (z1 + z2) // 2,
@@ -643,6 +646,50 @@ def main():
         mtr_adj, mtr_edge_pts, mtr_station_nodes, mtr_station_centers, lambda n: (n[0], n[2])
     )
 
+    # 3b. MTR Depots & Sidings -> exact train car counts & car lengths per route!
+    route_consist = {}  # routeIdHex -> (carCount, avgCarLen)
+    depots_list = []
+    dp_dir = os.path.join(mtr_base, "depots")
+    if os.path.isdir(dp_dir):
+        for r, _, fs in os.walk(dp_dir):
+            for fn in fs:
+                try:
+                    d = mp_decode(open(os.path.join(r, fn), "rb").read())
+                    p1, p2 = d.get("position1", {}), d.get("position2", {})
+                    depots_list.append({
+                        "x1": min(p1.get("x", 0), p2.get("x", 0)), "x2": max(p1.get("x", 0), p2.get("x", 0)),
+                        "z1": min(p1.get("z", 0), p2.get("z", 0)), "z2": max(p1.get("z", 0), p2.get("z", 0)),
+                        "routeIds": [format(int(rid) & ((1 << 64) - 1), "016X") for rid in d.get("routeIds", [])],
+                        "consists": [],
+                    })
+                except Exception:
+                    pass
+    sd_dir = os.path.join(mtr_base, "sidings")
+    if os.path.isdir(sd_dir) and depots_list:
+        for r, _, fs in os.walk(sd_dir):
+            for fn in fs:
+                try:
+                    d = mp_decode(open(os.path.join(r, fn), "rb").read())
+                    vcars = d.get("vehicleCars") or []
+                    if not vcars:
+                        continue
+                    p1, p2 = d.get("position1", {}), d.get("position2", {})
+                    mx = (p1.get("x", 0) + p2.get("x", 0)) * 0.5
+                    mz = (p1.get("z", 0) + p2.get("z", 0)) * 0.5
+                    avg_len = round(sum(float(c.get("length", 20.0)) for c in vcars) / len(vcars), 1)
+                    for dep in depots_list:
+                        if dep["x1"] - 2 <= mx <= dep["x2"] + 2 and dep["z1"] - 2 <= mz <= dep["z2"] + 2:
+                            dep["consists"].append((len(vcars), avg_len))
+                            break
+                except Exception:
+                    pass
+    for dep in depots_list:
+        if not dep["consists"]:
+            continue
+        best = max(dep["consists"], key=lambda x: (dep["consists"].count(x), x[0]))
+        for rid in dep["routeIds"]:
+            route_consist[rid] = best
+
     # 4. MTR Routes with per-hop inter-station distances (trackDist + straightDist + cumTrackDist!)
     routes = []
     rt_dir = os.path.join(mtr_base, "routes")
@@ -734,12 +781,16 @@ def main():
                             s["pi"] = s_idx
                     rid_raw = d.get("id", 0)
                     rid_hex = format(int(rid_raw) & ((1 << 64) - 1), "016X") if isinstance(rid_raw, int) else str(rid_raw)
+                    t_mode = classify_mtr_mode(d.get("transportMode"))
+                    cars_n, car_len = route_consist.get(rid_hex, (1 if t_mode != 0 else 4, 6.0 if t_mode != 0 else 20.0))
                     routes.append({
                         "id": rid_hex,
                         "name": d.get("name", ""),
                         "number": d.get("routeNumber", ""),
                         "color": f"#{(d.get('color', 0) & 0xFFFFFF):06x}",
-                        "mode": classify_mtr_mode(d.get("transportMode")),
+                        "mode": t_mode,
+                        "cars": cars_n,
+                        "carLen": car_len,
                         "totalDist": round(cum_track, 1),
                         "pts": route_pts,
                         "stops": stops,

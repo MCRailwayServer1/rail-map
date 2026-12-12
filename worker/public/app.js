@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=13';
+import { RailMap3D } from './view3d.js?v=14';
 
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
@@ -102,6 +102,7 @@ const layers = {
   terrain: true,
   mtr: true,
   trains: true,
+  trainCars: true,
   players: true,
   depth: false,
   routes: false,
@@ -308,36 +309,71 @@ function buildSpatialIndexes() {
     createAdj.get(b).push([a, d, pts ? pts.slice().reverse() : null]);
   }
 
-  // Precompute routeId lookup + cumulative arc lengths per hop for O(log N) 60fps live train interpolation!
+  // Precompute routeId lookup + continuous route arc-length & elevation table for articulated multi-car trains!
   routeById.clear();
   for (const rt of (overlay.routes || [])) {
     if (!rt.id) continue;
     const stops = rt.stops || [];
     const pts = rt.pts || [];
-    const hopArcs = [];
+    const fullPts = [];
+    const fullYs = [];
+    const stopDists = new Float64Array(stops.length);
+    let accDist = 0;
+
     for (let k = 0; k < stops.length - 1; k++) {
       const i0 = stops[k].pi ?? 0;
       const i1 = stops[k + 1].pi ?? (pts.length - 1);
-      const segPts = (i1 > i0 && i1 < pts.length) ? pts.slice(i0, i1 + 1) : [[stops[k].x, stops[k].z], [stops[k + 1].x, stops[k + 1].z]];
-      const cum = new Float32Array(segPts.length);
-      let acc = 0;
+      const segPts = (i1 > i0 && i1 < pts.length)
+        ? pts.slice(i0, i1 + 1)
+        : [[stops[k].x, stops[k].z], [stops[k + 1].x, stops[k + 1].z]];
+      const yA = mtrStations[stops[k].sid]?.cy ?? 70;
+      const yB = mtrStations[stops[k + 1].sid]?.cy ?? 70;
+
+      // Compute hop arc length for smooth Y interpolation
+      let hopLen = 0;
       for (let j = 1; j < segPts.length; j++) {
-        acc += Math.hypot(segPts[j][0] - segPts[j - 1][0], segPts[j][1] - segPts[j - 1][1]);
-        cum[j] = acc;
+        hopLen += Math.hypot(segPts[j][0] - segPts[j - 1][0], segPts[j][1] - segPts[j - 1][1]);
       }
-      hopArcs.push({ pts: segPts, cum, totalLen: acc });
+      if (k === 0) {
+        stopDists[0] = 0;
+        fullPts.push(segPts[0]);
+        fullYs.push(yA);
+      }
+      let localAcc = 0;
+      for (let j = 1; j < segPts.length; j++) {
+        const d = Math.hypot(segPts[j][0] - segPts[j - 1][0], segPts[j][1] - segPts[j - 1][1]);
+        localAcc += d;
+        accDist += d;
+        const t = hopLen > 1e-6 ? localAcc / hopLen : 1;
+        fullPts.push(segPts[j]);
+        fullYs.push(yA + (yB - yA) * t);
+      }
+      stopDists[k + 1] = accDist;
     }
-    rt._hopArcs = hopArcs;
+
+    const fullCum = new Float64Array(fullPts.length);
+    let cAcc = 0;
+    for (let j = 1; j < fullPts.length; j++) {
+      cAcc += Math.hypot(fullPts[j][0] - fullPts[j - 1][0], fullPts[j][1] - fullPts[j - 1][1]);
+      fullCum[j] = cAcc;
+    }
+    rt._fullPts = fullPts;
+    rt._fullCum = fullCum;
+    rt._fullYs = fullYs;
+    rt._stopDists = stopDists;
+    rt._totalArc = cAcc;
     rt._title = routeTitleAndSub(rt).title;
     routeById.set(rt.id, rt);
   }
 }
 
-function sampleHopPolyline(hop, frac) {
-  const { pts, cum, totalLen } = hop;
-  if (!pts || pts.length === 0) return { x: 0, z: 0, angle: 0 };
-  if (pts.length === 1 || totalLen <= 1e-6) return { x: pts[0][0], z: pts[0][1], angle: 0 };
-  const target = Math.max(0, Math.min(totalLen, frac * totalLen));
+function sampleRouteAtDist(rt, targetDist) {
+  const pts = rt._fullPts;
+  const cum = rt._fullCum;
+  const ys = rt._fullYs;
+  if (!pts || pts.length === 0) return { x: 0, y: 70, z: 0, angle: 0 };
+  if (pts.length === 1 || rt._totalArc <= 1e-6) return { x: pts[0][0], y: ys[0] ?? 70, z: pts[0][1], angle: 0 };
+  const target = Math.max(0, Math.min(rt._totalArc, targetDist));
   let lo = 0, hi = cum.length - 1;
   while (lo + 1 < hi) {
     const mid = (lo + hi) >> 1;
@@ -347,8 +383,9 @@ function sampleHopPolyline(hop, frac) {
   const t = (target - cum[lo]) / segLen;
   const x = pts[lo][0] + (pts[hi][0] - pts[lo][0]) * t;
   const z = pts[lo][1] + (pts[hi][1] - pts[lo][1]) * t;
+  const y = ys[lo] + (ys[hi] - ys[lo]) * t;
   const angle = Math.atan2(pts[hi][1] - pts[lo][1], pts[hi][0] - pts[lo][0]);
-  return { x, z, angle };
+  return { x, y, z, angle };
 }
 
 function computeLiveTrains(nowPerf = performance.now()) {
@@ -358,16 +395,19 @@ function computeLiveTrains(nowPerf = performance.now()) {
 
   for (const [rid, rLive] of Object.entries(liveSnapshot.routes)) {
     const rt = routeById.get(rid);
-    if (!rt || !rt._hopArcs || rt._hopArcs.length === 0) continue;
+    if (!rt || !rt._fullPts || rt._fullPts.length < 2) continue;
     const stops = rt.stops;
     const durs = rLive.durations || [];
     const dwells = rLive.dwells || [];
-    const nHops = Math.min(rt._hopArcs.length, durs.length);
+    const nHops = Math.min(stops.length - 1, durs.length);
     if (nHops <= 0) continue;
 
     let totalDur = 0;
     for (let k = 0; k < nHops; k++) totalDur += durs[k] + (dwells[k + 1] || 0);
     const dwell0 = dwells[0] || 0;
+    const carsN = Math.max(1, Number(rt.cars || 4));
+    const carLen = Math.max(4, Number(rt.carLen || 20));
+    const totalTrainLen = carsN * carLen;
 
     for (const grp of (rLive.departures || [])) {
       const dev = grp.dev || 0;
@@ -376,17 +416,14 @@ function computeLiveTrains(nowPerf = performance.now()) {
         const elapsed = dtSinceFetch - (rel + dev);
         if (elapsed < -dwell0 || elapsed > totalDur) continue;
 
-        let x = stops[0].x, z = stops[0].z, angle = 0;
-        let y = mtrStations[stops[0].sid]?.cy ?? 70;
+        let centerDist = 0;
         let stopped = false;
         let atStopName = '';
         let nextStopName = (stops[1]?.name || '').split('|')[0];
         let etaSec = 0;
 
         if (elapsed < 0) {
-          // Boarding at origin stop 0
-          const p0 = sampleHopPolyline(rt._hopArcs[0], 0);
-          x = p0.x; z = p0.z; angle = p0.angle;
+          centerDist = rt._stopDists[0];
           stopped = true;
           atStopName = (stops[0].name || '').split('|')[0];
           etaSec = Math.max(0, Math.round(-elapsed / 1000));
@@ -396,14 +433,11 @@ function computeLiveTrains(nowPerf = performance.now()) {
             const hopDur = Math.max(1, durs[k]);
             if (rem < hopDur) {
               const rawFrac = rem / hopDur;
-              // Gentle ease-in/out for station braking & acceleration while keeping exact ETA
               const smooth = rawFrac * rawFrac * (3 - 2 * rawFrac);
               const frac = 0.82 * rawFrac + 0.18 * smooth;
-              const pos = sampleHopPolyline(rt._hopArcs[k], frac);
-              x = pos.x; z = pos.z; angle = pos.angle;
-              const yA = mtrStations[stops[k].sid]?.cy ?? 70;
-              const yB = mtrStations[stops[k + 1].sid]?.cy ?? 70;
-              y = yA + (yB - yA) * frac;
+              const d0 = rt._stopDists[k];
+              const d1 = rt._stopDists[k + 1];
+              centerDist = d0 + (d1 - d0) * frac;
               stopped = false;
               nextStopName = (stops[k + 1]?.name || '').split('|')[0];
               etaSec = Math.max(0, Math.round((hopDur - rem) / 1000));
@@ -412,9 +446,7 @@ function computeLiveTrains(nowPerf = performance.now()) {
             rem -= hopDur;
             const dw = dwells[k + 1] || 0;
             if (rem <= dw || k === nHops - 1) {
-              const pos = sampleHopPolyline(rt._hopArcs[k], 1);
-              x = pos.x; z = pos.z; angle = pos.angle;
-              y = mtrStations[stops[k + 1].sid]?.cy ?? 70;
+              centerDist = rt._stopDists[k + 1];
               stopped = true;
               atStopName = (stops[k + 1]?.name || '').split('|')[0];
               nextStopName = (stops[k + 2]?.name || '終点').split('|')[0];
@@ -425,12 +457,31 @@ function computeLiveTrains(nowPerf = performance.now()) {
           }
         }
 
+        const headPos = sampleRouteAtDist(rt, centerDist);
+        // Build articulated per-car segments (front car 0 -> rear car carsN-1) along exact curves!
+        const carSegs = [];
+        const gap = Math.min(1.1, carLen * 0.12);
+        const frontMost = Math.min(rt._totalArc, Math.max(totalTrainLen, centerDist + totalTrainLen * 0.5));
+        for (let ci = 0; ci < carsN; ci++) {
+          const dFront = frontMost - ci * carLen;
+          const dBack = dFront - (carLen - gap);
+          const pF = sampleRouteAtDist(rt, dFront);
+          const pB = sampleRouteAtDist(rt, dBack);
+          carSegs.push({
+            x1: pF.x, y1: pF.y, z1: pF.z,
+            x2: pB.x, y2: pB.y, z2: pB.z,
+          });
+        }
+
         out.push({
           routeId: rid,
           route: rt,
           color: rt.color || '#38bdf8',
           name: rt._title || rt.name,
-          x, y, z, angle,
+          cars: carsN,
+          carLen,
+          carSegs,
+          x: headPos.x, y: headPos.y, z: headPos.z, angle: headPos.angle,
           stopped,
           atStopName,
           nextStopName,
@@ -1090,43 +1141,85 @@ function frame() {
       }
     }
 
-  // 10. Live MTR Trains (smoothly interpolated along exact curved tracks!)
+  // 10. Live MTR Trains (real-scale articulated multi-car consists OR directional icons!)
   if (layers.trains && liveSnapshot?.ok) {
     liveTrainsCache = computeLiveTrains(performance.now());
     const capLen = Math.max(5.5, Math.min(11, 8 * Math.sqrt(Math.max(0.15, scale))));
     const capW = Math.max(3.2, Math.min(5.5, capLen * 0.52));
+    const carBodyW = Math.max(3.8, Math.min(10, 3.4 * scale));
+
     for (let i = 0; i < liveTrainsCache.length; i++) {
       const tr = liveTrainsCache[i];
-      if (tr.x < vx0 - 80 || tr.x > vx1 + 80 || tr.z < vz0 - 80 || tr.z > vz1 + 80) continue;
-      const sx = w2sX(tr.x), sy = w2sZ(tr.z);
-      ctx.save();
-      ctx.translate(sx, sy);
-      ctx.rotate(tr.angle);
-      if (tr.stopped) {
+      if (tr.x < vx0 - 260 || tr.x > vx1 + 260 || tr.z < vz0 - 260 || tr.z > vz1 + 260) continue;
+
+      const totalPx = tr.cars * tr.carLen * scale;
+      if (layers.trainCars && tr.carSegs && tr.carSegs.length > 0 && totalPx >= 7) {
+        // Draw each individual articulated car along the exact curved track!
+        ctx.save();
+        ctx.lineCap = 'butt';
+        for (let ci = 0; ci < tr.carSegs.length; ci++) {
+          const seg = tr.carSegs[ci];
+          const sx1 = w2sX(seg.x1), sy1 = w2sZ(seg.z1);
+          const sx2 = w2sX(seg.x2), sy2 = w2sZ(seg.z2);
+          ctx.beginPath();
+          ctx.moveTo(sx1, sy1);
+          ctx.lineTo(sx2, sy2);
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = carBodyW + 2.4;
+          ctx.stroke();
+          ctx.strokeStyle = tr.color;
+          ctx.lineWidth = carBodyW;
+          ctx.stroke();
+          // Subtle inner window stripe on zoomed-in cars
+          if (carBodyW >= 5.5) {
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+            ctx.lineWidth = Math.max(1, carBodyW * 0.28);
+            ctx.stroke();
+          }
+          if (ci === 0) {
+            // Crisp white headlight on lead car nose (sx1, sy1)
+            ctx.beginPath();
+            ctx.arc(sx1, sy1, Math.max(1.4, carBodyW * 0.34), 0, Math.PI * 2);
+            ctx.fillStyle = '#ffffff';
+            ctx.fill();
+            ctx.lineWidth = 0.9;
+            ctx.strokeStyle = '#0f172a';
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      } else {
+        // Compact directional capsule (scaled gently by car count when trainCars is ON!)
+        const lenMul = layers.trainCars ? Math.max(0.85, Math.min(2.2, 0.65 + tr.cars * 0.14)) : 1.0;
+        const cL = capLen * lenMul;
+        const sx = w2sX(tr.x), sy = w2sZ(tr.z);
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.rotate(tr.angle);
+        if (tr.stopped) {
+          ctx.beginPath();
+          ctx.arc(0, 0, capLen * 0.95, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+          ctx.fill();
+        }
         ctx.beginPath();
-        ctx.arc(0, 0, capLen * 0.95, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+        ctx.moveTo(cL, 0);
+        ctx.lineTo(cL * 0.45, -capW);
+        ctx.lineTo(-cL * 0.85, -capW);
+        ctx.lineTo(-cL * 0.85, capW);
+        ctx.lineTo(cL * 0.45, capW);
+        ctx.closePath();
+        ctx.fillStyle = tr.color;
         ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = '#0f172a';
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(cL * 0.55, 0, Math.max(1.1, capW * 0.34), 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.restore();
       }
-      // Directional train capsule (pointed front at +X)
-      ctx.beginPath();
-      ctx.moveTo(capLen, 0);
-      ctx.lineTo(capLen * 0.35, -capW);
-      ctx.lineTo(-capLen * 0.85, -capW);
-      ctx.lineTo(-capLen * 0.85, capW);
-      ctx.lineTo(capLen * 0.35, capW);
-      ctx.closePath();
-      ctx.fillStyle = tr.color;
-      ctx.fill();
-      ctx.lineWidth = 1.6;
-      ctx.strokeStyle = '#0f172a';
-      ctx.stroke();
-      // Crisp white headlight dot at nose
-      ctx.beginPath();
-      ctx.arc(capLen * 0.45, 0, Math.max(1.1, capW * 0.34), 0, Math.PI * 2);
-      ctx.fillStyle = '#ffffff';
-      ctx.fill();
-      ctx.restore();
     }
   } else {
     liveTrainsCache = [];
@@ -1345,7 +1438,7 @@ function showRouteDetail(rIdx) {
     <div class="route-pill selected" style="border-left-color:${rt.color}">
       <div>
         <div style="font-weight:700">${routeModeBadgeHtml(rt)}${escHtml(rt.name)}</div>
-        <div style="font-size:11px;color:#9ca3af">${escHtml(rt.number || '')} / ${rt.stops.length}駅</div>
+        <div style="font-size:11px;color:#9ca3af">${escHtml(rt.number || '')} / ${rt.stops.length}駅${rt.cars ? ` / ${rt.cars}両編成 (${Math.round(rt.cars * (rt.carLen || 20))}m)` : ''}</div>
       </div>
       <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
     </div>
@@ -2380,7 +2473,7 @@ canvas.addEventListener('pointermove', (e) => {
   } else if (tr) {
     const stateTxt = tr.stopped ? `${tr.atStopName} 停車中 (発車まで${tr.etaSec}秒)` : `次: ${tr.nextStopName} (あと${tr.etaSec}秒)`;
     const devTxt = tr.devSec > 1 ? ` / +${tr.devSec}秒` : '';
-    near = ` | 🚆 ${tr.name} | ${stateTxt}${devTxt}`;
+    near = ` | 🚆 ${tr.name} (${tr.cars}両・${Math.round(tr.cars * tr.carLen)}m) | ${stateTxt}${devTxt}`;
   }
   canvas.style.cursor = (st || tr) ? 'pointer' : (mapPickTarget ? 'crosshair' : 'grab');
   hudCoords.textContent = `X=${bx}, Z=${bz} (r.${bx >> 9}.${bz >> 9}, z${pickZoomLevel()})${near}`;
@@ -2415,8 +2508,8 @@ function endPointer(e) {
           const rIdx = overlay.routes.indexOf(tr.route);
           if (rIdx >= 0) showRouteDetail(rIdx);
           const msg = tr.stopped
-            ? `🚆 ${tr.name} (${tr.atStopName} 停車中)`
-            : `🚆 ${tr.name} → 次:${tr.nextStopName} (あと${tr.etaSec}秒)`;
+            ? `🚆 ${tr.name} (${tr.cars}両・${tr.atStopName} 停車中)`
+            : `🚆 ${tr.name} (${tr.cars}両) → 次:${tr.nextStopName} (あと${tr.etaSec}秒)`;
           showToast(msg);
         }
       }
@@ -2524,6 +2617,13 @@ document.querySelectorAll('.exag-btn').forEach((btn) => {
     view3d?.setYExag(Number(btn.dataset.exag));
   };
 });
+const btn3dCars = document.getElementById('btn-3d-cars');
+if (btn3dCars) {
+  btn3dCars.onclick = () => {
+    const isOn = btn3dCars.classList.toggle('active');
+    view3d?.setShowTrainCars(isOn);
+  };
+}
 const btn3dLabels = document.getElementById('btn-3d-labels');
 if (btn3dLabels) {
   btn3dLabels.onclick = () => {
@@ -2567,7 +2667,7 @@ document.getElementById('btn-clear-measure').onclick = () => {
 routeFilter.addEventListener('input', renderRouteList);
 
 for (const [id, key] of [
-  ['t-terrain', 'terrain'], ['t-mtr', 'mtr'], ['t-trains', 'trains'], ['t-players', 'players'],
+  ['t-terrain', 'terrain'], ['t-mtr', 'mtr'], ['t-trains', 'trains'], ['t-train-cars', 'trainCars'], ['t-players', 'players'],
   ['t-depth', 'depth'], ['t-routes', 'routes'],
   ['t-create', 'create'], ['t-create-st', 'createSt'],
   ['t-ftb', 'ftb'], ['t-labels', 'labels'], ['t-grid', 'grid'],

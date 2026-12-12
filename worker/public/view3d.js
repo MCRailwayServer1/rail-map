@@ -177,6 +177,7 @@ export class RailMap3D {
     this.yExag = 2.0;
     this.terrainAlpha = 0.68;
     this.showLabels = true;
+    this.showTrainCars = true;
     this.liveProvider = null;
     this.liveTimer = 0;
 
@@ -237,6 +238,10 @@ export class RailMap3D {
       this.z0TileSet.add(`${z0[i]},${z0[i + 1]}`);
     }
     this.stations = [...mtrStations, ...createStations];
+    this.stationByHex = new Map();
+    for (const s of mtrStations) {
+      if (s.hexId) this.stationByHex.set(s.hexId, s);
+    }
     this._buildRailGeometry(overlay);
     this.scheduleRender();
   }
@@ -409,6 +414,7 @@ export class RailMap3D {
 
         entry.vbo = vbo;
         entry.tex = tex;
+        entry.hm = hm;
         entry.state = 'ready';
         entry.ts = performance.now();
         this.scheduleRender();
@@ -468,8 +474,34 @@ export class RailMap3D {
     this.scheduleRender();
   }
 
+  setShowTrainCars(val) {
+    this.showTrainCars = !!val;
+    this.scheduleRender();
+  }
+
   setLiveProvider(fn) {
     this.liveProvider = fn;
+  }
+
+  sampleTerrainY(wx, wz) {
+    const rx = Math.floor(wx / 512);
+    const rz = Math.floor(wz / 512);
+    const entry = this.terrainCache.get(`${rx},${rz}`);
+    if (!entry || entry.state !== 'ready' || !entry.hm) return null;
+    const fx = Math.max(0, Math.min(62.999, ((wx - rx * 512) / 512) * 63));
+    const fz = Math.max(0, Math.min(62.999, ((wz - rz * 512) / 512) * 63));
+    const x0 = Math.floor(fx), z0 = Math.floor(fz);
+    const tx = fx - x0, tz = fz - z0;
+    const hm = entry.hm;
+    const h = (ix, iz) => {
+      const v = hm[iz * 64 + ix];
+      return v <= -500 ? 62 : v;
+    };
+    const h00 = h(x0, z0), h10 = h(x0 + 1, z0);
+    const h01 = h(x0, z0 + 1), h11 = h(x0 + 1, z0 + 1);
+    const top = h00 + (h10 - h00) * tx;
+    const bot = h01 + (h11 - h01) * tx;
+    return top + (bot - top) * tz;
   }
 
   resize() {
@@ -634,23 +666,85 @@ export class RailMap3D {
     };
 
     for (const tr of (live.trains || [])) {
-      const p = project(tr.x, tr.y ?? 70, tr.z);
-      if (!p) continue;
-      c.beginPath();
-      c.arc(p.sx, p.sy, tr.stopped ? 5.5 : 4.8, 0, Math.PI * 2);
-      c.fillStyle = tr.color || '#38bdf8';
-      c.fill();
-      c.lineWidth = 2;
-      c.strokeStyle = '#ffffff';
-      c.stroke();
+      if (this.showTrainCars && tr.carSegs && tr.carSegs.length > 0) {
+        c.lineCap = 'butt';
+        for (let ci = 0; ci < tr.carSegs.length; ci++) {
+          const seg = tr.carSegs[ci];
+          const p1 = project(seg.x1, seg.y1, seg.z1);
+          const p2 = project(seg.x2, seg.y2, seg.z2);
+          if (!p1 || !p2) continue;
+          const dx = p2.sx - p1.sx;
+          const dy = p2.sy - p1.sy;
+          const pxLen = Math.hypot(dx, dy);
+          if (pxLen < 1.2) {
+            if (ci === 0) {
+              c.beginPath();
+              c.arc(p1.sx, p1.sy, 4.2, 0, Math.PI * 2);
+              c.fillStyle = tr.color || '#38bdf8';
+              c.fill();
+              c.lineWidth = 1.6;
+              c.strokeStyle = '#ffffff';
+              c.stroke();
+            }
+            continue;
+          }
+          const lw = Math.max(3.4, Math.min(8.5, pxLen * 0.42));
+          c.beginPath();
+          c.moveTo(p1.sx, p1.sy);
+          c.lineTo(p2.sx, p2.sy);
+          c.strokeStyle = '#0f172a';
+          c.lineWidth = lw + 2.4;
+          c.stroke();
+          c.strokeStyle = tr.color || '#38bdf8';
+          c.lineWidth = lw;
+          c.stroke();
+          if (ci === 0) {
+            // Bright white headlight at front car nose (p1)
+            c.beginPath();
+            c.arc(p1.sx, p1.sy, Math.max(1.8, lw * 0.36), 0, Math.PI * 2);
+            c.fillStyle = '#ffffff';
+            c.fill();
+          }
+        }
+      } else {
+        const p = project(tr.x, tr.y ?? 70, tr.z);
+        if (!p) continue;
+        c.beginPath();
+        c.arc(p.sx, p.sy, tr.stopped ? 5.5 : 4.8, 0, Math.PI * 2);
+        c.fillStyle = tr.color || '#38bdf8';
+        c.fill();
+        c.lineWidth = 2;
+        c.strokeStyle = '#ffffff';
+        c.stroke();
+      }
     }
 
     c.font = 'bold 11px system-ui, sans-serif';
     for (const pl of (live.players || [])) {
-      const p = project(pl.x, 76, pl.z);
-      if (!p) continue;
+      const groundY = this.sampleTerrainY(pl.x, pl.z);
+      const stObj = pl.stationId ? this.stationByHex.get(pl.stationId) : null;
+      let py = groundY !== null ? groundY : (stObj ? stObj.cy : 68);
+      // If inside an underground station, place player at station elevation instead of roof!
+      if (stObj && groundY !== null && stObj.cy < groundY - 6) {
+        py = stObj.cy;
+      }
+      const pGround = project(pl.x, py, pl.z);
+      const pTop = project(pl.x, py + 8, pl.z);
+      if (!pTop) continue;
+      if (pGround) {
+        c.beginPath();
+        c.moveTo(pGround.sx, pGround.sy);
+        c.lineTo(pTop.sx, pTop.sy);
+        c.strokeStyle = 'rgba(74, 222, 128, 0.85)';
+        c.lineWidth = 2;
+        c.stroke();
+        c.beginPath();
+        c.arc(pGround.sx, pGround.sy, 3, 0, Math.PI * 2);
+        c.fillStyle = 'rgba(74, 222, 128, 0.65)';
+        c.fill();
+      }
       c.beginPath();
-      c.arc(p.sx, p.sy, 5.5, 0, Math.PI * 2);
+      c.arc(pTop.sx, pTop.sy, 5.5, 0, Math.PI * 2);
       c.fillStyle = '#22c55e';
       c.fill();
       c.lineWidth = 2;
@@ -659,12 +753,12 @@ export class RailMap3D {
       const label = pl.name || 'Player';
       const lw = label.length * 7 + 12;
       c.fillStyle = 'rgba(5, 46, 22, 0.90)';
-      c.fillRect(p.sx + 7, p.sy - 8, lw, 16);
+      c.fillRect(pTop.sx + 7, pTop.sy - 8, lw, 16);
       c.strokeStyle = 'rgba(74, 222, 128, 0.7)';
       c.lineWidth = 1;
-      c.strokeRect(p.sx + 7, p.sy - 8, lw, 16);
+      c.strokeRect(pTop.sx + 7, pTop.sy - 8, lw, 16);
       c.fillStyle = '#dcfce7';
-      c.fillText(label, p.sx + 12, p.sy + 4);
+      c.fillText(label, pTop.sx + 12, pTop.sy + 4);
     }
   }
 
