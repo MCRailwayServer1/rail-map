@@ -537,6 +537,16 @@ def main():
     mtr_edge_pts = {}  # (u, v) -> [[x, z], ...] exact curved polyline
     depth_counts = {"surface": 0, "underground": 0, "elevated": 0}
     raw_mtr_count = 0
+    def classify_mtr_mode(tm) -> int:
+        s = str(tm or "TRAIN").upper()
+        if s == "CABLE_CAR":
+            return 1
+        if s == "BOAT":
+            return 2
+        if s == "AIRPLANE":
+            return 3
+        return 0
+
     rl_dir = os.path.join(mtr_base, "rails")
     if os.path.isdir(rl_dir):
         for r, _, fs in os.walk(rl_dir):
@@ -548,6 +558,7 @@ def main():
                     x2, y2, z2 = int(p2.get("x", 0)), int(p2.get("y", 0)), int(p2.get("z", 0))
                     ang1, ang2 = d.get("angle1", ""), d.get("angle2", "")
                     shape = d.get("shape", "QUADRATIC")
+                    tmode = classify_mtr_mode(d.get("transportMode"))
                     pts, arc_len = tessellate_mtr_rail(x1, y1, z1, ang1, x2, y2, z2, ang2, shape)
                     raw_mtr_count += 1
 
@@ -583,8 +594,8 @@ def main():
                         ax, ay, az = pts[k]
                         bx, by, bz = pts[k + 1]
                         cls = raw_cls[k]
-                        if segs and segs[-1][6] == cls:
-                            px1, py1, pz1, px2, py2, pz2, _ = segs[-1]
+                        if segs and segs[-1][6] == cls and segs[-1][7] == tmode:
+                            px1, py1, pz1, px2, py2, pz2, _, _ = segs[-1]
                             # 3D collinear check so slopes & curves stay exact while flat straights merge
                             vx1, vy1, vz1 = px2 - px1, py2 - py1, pz2 - pz1
                             vx2, vy2, vz2 = bx - ax, by - ay, bz - az
@@ -599,7 +610,7 @@ def main():
                                     segs[-1][4] = round(by, 1)
                                     segs[-1][5] = round(bz, 1)
                                     continue
-                        segs.append([round(ax, 1), round(ay, 1), round(az, 1), round(bx, 1), round(by, 1), round(bz, 1), cls])
+                        segs.append([round(ax, 1), round(ay, 1), round(az, 1), round(bx, 1), round(by, 1), round(bz, 1), cls, tmode])
                     for seg in segs:
                         cls = seg[6]
                         depth_counts["surface" if cls == 0 else ("underground" if cls == 1 else "elevated")] += 1
@@ -725,6 +736,7 @@ def main():
                         "name": d.get("name", ""),
                         "number": d.get("routeNumber", ""),
                         "color": f"#{(d.get('color', 0) & 0xFFFFFF):06x}",
+                        "mode": classify_mtr_mode(d.get("transportMode")),
                         "totalDist": round(cum_track, 1),
                         "pts": route_pts,
                         "stops": stops,

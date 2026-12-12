@@ -13,7 +13,13 @@ const GAUGE_RGB = [
   [0.290, 0.871, 0.502], // 2: Narrow (#4ade80)
   [0.957, 0.247, 0.369], // 3: Wide (#f43f5e)
 ];
-const MTR_RGB = [0.220, 0.741, 0.973]; // #38bdf8
+const MTR_RGB = [0.220, 0.741, 0.973]; // #38bdf8 (TRAIN)
+const MTR_MODE_RGB = [
+  MTR_RGB,                  // 0: TRAIN
+  [0.961, 0.620, 0.043],    // 1: CABLE_CAR (#f59e0b)
+  [0.176, 0.831, 0.749],    // 2: BOAT (#2dd4bf)
+  [0.910, 0.475, 0.976],    // 3: AIRPLANE (#e879f9)
+];
 
 // --- Minimal 4x4 Column-Major Matrix Helpers ---
 function mat4Perspective(fovRad, aspect, near, far) {
@@ -280,15 +286,19 @@ export class RailMap3D {
 
     for (let i = 0; i < mtr.length; i++) {
       const s = mtr[i];
-      const [x1, y1, z1, x2, y2, z2, depth] = s;
+      const [x1, y1, z1, x2, y2, z2, depth, mode = 0] = s;
+      const baseRgb = MTR_MODE_RGB[mode] || MTR_RGB;
       // Subtle brightness tint by Y height so stacked tracks stand out even more!
-      const yTint = Math.max(0.75, Math.min(1.18, 0.85 + ((y1 + y2) * 0.5 - 50) * 0.004));
-      const r = Math.min(1, MTR_RGB[0] * yTint);
-      const g = Math.min(1, MTR_RGB[1] * yTint);
-      const b = Math.min(1, MTR_RGB[2] * yTint);
-      pushRibbon(x1, y1, z1, x2, y2, z2, 1.55, r, g, b, 1.1);
-      if (depth === 2 && (i % 4 === 0)) {
+      const yTint = mode === 0 ? Math.max(0.75, Math.min(1.18, 0.85 + ((y1 + y2) * 0.5 - 50) * 0.004)) : 1.0;
+      const r = Math.min(1, baseRgb[0] * yTint);
+      const g = Math.min(1, baseRgb[1] * yTint);
+      const b = Math.min(1, baseRgb[2] * yTint);
+      const hw = mode === 1 ? 0.85 : (mode === 2 ? 1.2 : (mode === 3 ? 0.95 : 1.55));
+      pushRibbon(x1, y1, z1, x2, y2, z2, hw, r, g, b, mode === 2 ? 0.6 : 1.1);
+      if (mode === 0 && depth === 2 && (i % 4 === 0)) {
         pillars.push(x1, y1 + 0.5, z1, 0.35, 0.45, 0.55, x1, 63, z1, 0.15, 0.2, 0.26);
+      } else if (mode === 1 && (i % 3 === 0)) {
+        pillars.push(x1, y1 + 0.5, z1, 0.75, 0.50, 0.12, x1, 63, z1, 0.28, 0.20, 0.08);
       }
     }
 

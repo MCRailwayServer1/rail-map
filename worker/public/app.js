@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=11';
+import { RailMap3D } from './view3d.js?v=12';
 
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
@@ -47,8 +47,15 @@ let tileVer = '1';
 
 // Unified Y-aware spatial index for Painter's Algorithm grade-separated rendering
 // Each cell stores a Float32Array of 6-tuples: [x1, z1, x2, z2, yBand, styleCode]
-// styleCode: 0..2 = MTR (surface/underground/elevated), 10 + gauge*3 + depth = Create
+// styleCode: 0..2 = MTR Train (surface/underground/elevated), 3 = Cable Car, 4 = Boat, 5 = Airplane,
+//            10 + gauge*3 + depth = Create
 const railSpatialGrid = new Map();
+const MTR_MODE_META = [
+  null,
+  { label: 'ロープウェイ', tagCls: 'tag-cable', color: '#f59e0b', dash: [7, 5] },
+  { label: '航路', tagCls: 'tag-boat', color: '#2dd4bf', dash: [3, 5] },
+  { label: '航空', tagCls: 'tag-air', color: '#e879f9', dash: [10, 6] },
+];
 const CREATE_GAUGE_STYLE = [
   { color: '#c084fc', bg: 'rgba(30,16,44,0.86)', border: 'rgba(192,132,252,0.52)', fg: '#f5d0fe', lwMul: 1.0, tagCls: 'tag-create', tagLabel: 'Create' },
   { color: '#fb923c', bg: 'rgba(42,20,8,0.88)', border: 'rgba(251,146,60,0.58)', fg: '#ffedd5', lwMul: 1.15, tagCls: 'tag-mono', tagLabel: 'モノレール' },
@@ -218,12 +225,14 @@ function buildSpatialIndexes() {
   if (!overlay) return;
 
   for (const r of overlay.mtrRails) {
-    // 3D segment format: [x1, y1, z1, x2, y2, z2, depth]
+    // 3D segment format: [x1, y1, z1, x2, y2, z2, depth, mode?]
+    const mode = r.length >= 8 ? r[7] : 0;
     const cls = r[6] === 1 ? 1 : (r[6] === 2 ? 2 : 0);
+    const sc = mode === 1 ? 3 : (mode === 2 ? 4 : (mode === 3 ? 5 : cls));
     const y = (r[1] + r[4]) * 0.5;
     // 2-block elevation bands: same-level switches merge smoothly, overpasses (>=3 blocks higher) bridge cleanly!
     const yBand = Math.floor(y / 2);
-    insertRailSegment(r[0], r[2], r[3], r[5], yBand, cls);
+    insertRailSegment(r[0], r[2], r[3], r[5], yBand, sc);
   }
 
   for (const c of overlay.createRails) {
@@ -485,6 +494,11 @@ function rebuildVectorLayer() {
       if (drawCasing) {
         for (const [sc, coords] of bandMap.entries()) {
           if (sc < 10) {
+            if (sc === 4 || sc === 5) continue; // Boat & airplane routes don't draw dark viaduct casing
+            if (sc === 3) {
+              strokeFlatCoords(vecCtx, coords, toX, toZ, 'rgba(10, 14, 20, 0.85)', Math.max(2.2, mtrLw * 0.72 + 1.6), [7, 5]);
+              continue;
+            }
             const isUgDash = layers.depth && sc === 1;
             const lw = (layers.depth && sc === 2) ? mtrLw + 0.5 : mtrLw;
             strokeFlatCoords(
@@ -512,7 +526,13 @@ function rebuildVectorLayer() {
       // Pass 2: Colored rail fill for all tracks at this elevation band (same-level junctions merge cleanly!)
       for (const [sc, coords] of bandMap.entries()) {
         if (sc < 10) {
-          if (layers.depth) {
+          if (sc === 3) {
+            strokeFlatCoords(vecCtx, coords, toX, toZ, '#f59e0b', Math.max(1.4, mtrLw * 0.72), [7, 5]);
+          } else if (sc === 4) {
+            strokeFlatCoords(vecCtx, coords, toX, toZ, '#2dd4bf', Math.max(1.5, mtrLw * 0.75), [3, 5]);
+          } else if (sc === 5) {
+            strokeFlatCoords(vecCtx, coords, toX, toZ, '#e879f9', Math.max(1.4, mtrLw * 0.72), [10, 6]);
+          } else if (layers.depth) {
             if (sc === 1) strokeFlatCoords(vecCtx, coords, toX, toZ, 'rgba(56, 189, 248, 0.88)', mtrLw, [6, 4]);
             else if (sc === 2) strokeFlatCoords(vecCtx, coords, toX, toZ, '#facc15', mtrLw + 0.5);
             else strokeFlatCoords(vecCtx, coords, toX, toZ, '#38bdf8', mtrLw);
@@ -863,6 +883,16 @@ function routeTitleAndSub(rt) {
   return { title, sub: rest.join(' / ') };
 }
 
+function routeModeBadgeHtml(rt) {
+  const meta = MTR_MODE_META[rt?.mode || 0];
+  return meta ? `<span class="${meta.tagCls}">${meta.label}</span> ` : '';
+}
+
+function routeModePrefix(rt) {
+  const meta = MTR_MODE_META[rt?.mode || 0];
+  return meta ? `[${meta.label}] ` : '';
+}
+
 function stationTagHtml(st) {
   if (st.kind === 'mtr') return '<span class="tag-mtr">MTR</span>';
   const gs = CREATE_GAUGE_STYLE[st.gauge || 0] || CREATE_GAUGE_STYLE[0];
@@ -916,7 +946,7 @@ function renderStationInfo(st) {
           const { title, sub } = routeTitleAndSub(rt);
           return `<div class="route-pill" style="border-left-color:${rt.color}" data-ridx="${rIdx}">
             <div class="route-main">
-              <div class="route-name">${escHtml(title)}</div>
+              <div class="route-name">${routeModeBadgeHtml(rt)}${escHtml(title)}</div>
               ${sub ? `<div class="route-sub">${escHtml(sub)} (${rt.stops.length}駅)</div>` : `<div class="route-sub">${rt.stops.length}駅</div>`}
             </div>
             <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
@@ -979,7 +1009,7 @@ function showRouteDetail(rIdx) {
     </div>
     <div class="route-pill selected" style="border-left-color:${rt.color}">
       <div>
-        <div style="font-weight:700">${escHtml(rt.name)}</div>
+        <div style="font-weight:700">${routeModeBadgeHtml(rt)}${escHtml(rt.name)}</div>
         <div style="font-size:11px;color:#9ca3af">${escHtml(rt.number || '')} / ${rt.stops.length}駅</div>
       </div>
       <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
@@ -1037,7 +1067,7 @@ function renderRouteList() {
       const { title, sub } = routeTitleAndSub(rt);
       return `<div class="route-pill ${isSel ? 'selected' : ''}" style="border-left-color:${rt.color}" data-ridx="${rIdx}">
         <div class="route-main">
-          <div class="route-name">${escHtml(title)}</div>
+          <div class="route-name">${routeModeBadgeHtml(rt)}${escHtml(title)}</div>
           <div class="route-sub">${sub ? escHtml(sub) + ' / ' : ''}${rt.stops.length}駅</div>
         </div>
         <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
@@ -1247,7 +1277,7 @@ function populateMeasureRouteSelect(seqMtrIds = null) {
   items.sort((a, b) => (b.matches ? 1 : 0) - (a.matches ? 1 : 0) || a.title.localeCompare(b.title, 'ja'));
   const opts = ['<option value="">路線を選択...</option>'];
   for (const it of items) {
-    const prefix = it.matches ? '★ ' : '';
+    const prefix = (it.matches ? '★ ' : '') + routeModePrefix(rts[it.idx]);
     opts.push(`<option value="${it.idx}">${prefix}${escHtml(it.title)} (${it.stopsLen}駅)</option>`);
   }
   selRoute.innerHTML = opts.join('');
@@ -1687,7 +1717,7 @@ function recalcMeasure() {
           </div>`;
         }).join('');
         legsHtml += `<div class="m-leg-card" style="border-left-color:${leg.route.color}">
-          <div class="m-leg-head"><span>${escHtml(lt)}</span><span class="dist-val">${fmtDistShort(leg.dist)}</span></div>
+          <div class="m-leg-head"><span>${routeModeBadgeHtml(leg.route)}${escHtml(lt)}</span><span class="dist-val">${fmtDistShort(leg.dist)}</span></div>
           ${stopRows}
         </div>`;
         if (i < rp.transferList.length) {

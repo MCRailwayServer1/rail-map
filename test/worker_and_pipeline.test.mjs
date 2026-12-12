@@ -49,9 +49,10 @@ test('dist manifest, overlay, and JXL/WebP tiles are valid', () => {
   assert.ok(Number.isFinite(overlay.stations[0].cy), 'MTR stations include cy elevation');
   assert.ok(overlay.createStations.length > 0, 'Create stations extracted');
   assert.ok(overlay.mtrRails.length > 5000, 'Curved MTR rails tessellated');
-  assert.equal(overlay.mtrRails[0].length, 7, 'MTR rails use 3D 7-tuple [x1,y1,z1,x2,y2,z2,depth]');
+  assert.equal(overlay.mtrRails[0].length, 8, 'MTR rails use 3D 8-tuple [x1,y1,z1,x2,y2,z2,depth,mode]');
   assert.ok(overlay.createRails.length > 0, 'Create rails extracted');
   assert.equal(overlay.createRails[0].length, 8, 'Create rails use 3D 8-tuple [x1,y1,z1,x2,y2,z2,depth,gauge]');
+  assert.ok(Number.isInteger(overlay.routes[0].mode), 'MTR routes include transport mode');
   assert.ok(overlay.mtrStationGraph.length > 0, 'MTR station graph extracted');
   assert.ok(overlay.createStationGraph.length > 0, 'Create station graph extracted');
   for (const [a, b, d, pts] of overlay.mtrStationGraph) {
