@@ -60,8 +60,8 @@ npm run generate
 # 稼働中サーバと同じマシンで負荷を抑えて生成する例（ワーカー数制限）
 npm run generate -- --workers 4
 
-# 一部エリアだけ試す場合は出力先を本番 dist/ と分けることを推奨
-npm run generate -- --box -2,3,-3,2 --output ./dist-test
+# 一部エリアだけ試す場合は出力先とキャッシュを本番と分けることを推奨
+npm run generate -- --box -2,3,-3,2 --cache ./.cache-test --output ./dist-test
 
 # WebP（互換性優先）へ一時的に切り替えて生成
 npm run generate:webp

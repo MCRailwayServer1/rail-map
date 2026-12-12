@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=24';
+import { RailMap3D } from './view3d.js?v=25';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
@@ -95,7 +95,9 @@ let liveFetchedPerf = 0;     // performance.now() when snapshot was received
 let liveBaseOffsetMs = 0;    // snapshot wall-clock age on arrival (compensates R2/edge cache delay)
 let liveTrainsCache = [];    // latest computed active trains for hover/click hit-testing
 let livePlayersCache = [];   // pre-measured players { name, x, z, labelW, routeId }
+let liveMarkedStale = false; // tracks transition from fresh LIVE -> stale offline state
 let liveAnimTimer = 0;
+let liveFreshTimer = 0;
 let selectedTrainUid = null; // currently inspected live train in JR East view
 let followTrainUid = null;   // camera auto-follow target train uid
 let trainFilterText = '';    // filter text inside running trains list
@@ -348,7 +350,7 @@ function getTile(z, tx, ty) {
   const now = performance.now();
   let entry = tileCache.get(key);
   if (entry) {
-    if (entry.state === 'err' && now - entry.ts > 15_000) {
+    if (entry.state === 'err' && now >= (entry.retryAt || 0)) {
       tileCache.delete(key);
     } else {
       entry.ts = now;
@@ -356,7 +358,7 @@ function getTile(z, tx, ty) {
     }
   }
   const abort = new AbortController();
-  entry = { state: 'loading', bmp: null, ts: now, abort };
+  entry = { state: 'loading', bmp: null, ts: now, retryAt: 0, abort };
   tileCache.set(key, entry);
   evictOldTiles();
 
@@ -383,7 +385,7 @@ function getTile(z, tx, ty) {
       if (tileCache.get(key) === entry) {
         entry.abort = null;
         entry.state = 'err';
-        entry.ts = performance.now();
+        entry.retryAt = performance.now() + 15_000;
       }
     });
   return entry;
@@ -827,16 +829,19 @@ async function pollLiveMtr() {
 
     if (liveBadge) {
       if (fresh) {
+        liveMarkedStale = false;
         const trs = computeLiveTrains(liveFetchedPerf);
         liveTrainsCache = trs;
         liveBadge.textContent = `● LIVE 列車:${trs.length} 人:${livePlayersCache.length}`;
         liveBadge.classList.remove('hidden', 'stale');
       } else if (data.ok && Number.isFinite(data.fetchedAt)) {
+        liveMarkedStale = true;
         liveTrainsCache = [];
         liveBadge.textContent = '○ LIVE 停止中';
         liveBadge.classList.remove('hidden');
         liveBadge.classList.add('stale');
       } else {
+        liveMarkedStale = false;
         liveTrainsCache = [];
         liveBadge.classList.add('hidden');
         liveBadge.classList.remove('stale');
@@ -852,20 +857,30 @@ async function pollLiveMtr() {
   }
 }
 
+function checkLiveFreshness() {
+  if (!liveSnapshot?.ok || liveMarkedStale) return;
+  if (!isLiveFresh()) {
+    liveMarkedStale = true;
+    liveTrainsCache = [];
+    livePlayersCache = [];
+    if (liveBadge) {
+      liveBadge.textContent = '○ LIVE 停止中';
+      liveBadge.classList.remove('hidden');
+      liveBadge.classList.add('stale');
+    }
+    scheduleRender();
+  }
+}
+
 function ensureLiveAnimLoop() {
+  if (!liveFreshTimer) {
+    // Independent 2D/3D freshness watchdog (works even with 0 trains or while in 3D view!)
+    liveFreshTimer = setInterval(checkLiveFreshness, 2000);
+  }
   if (liveAnimTimer) return;
   liveAnimTimer = setInterval(() => {
     if (document.hidden || (view3d && view3d.active)) return;
     if (isLiveFresh() && layers.trains && Object.keys(liveSnapshot?.routes || {}).length > 0) {
-      scheduleRender();
-    } else if (liveSnapshot?.ok && !isLiveFresh() && liveTrainsCache.length > 0) {
-      // Transition cleanly to stale/offline when snapshot expires mid-session
-      liveTrainsCache = [];
-      livePlayersCache = [];
-      if (liveBadge) {
-        liveBadge.textContent = '○ LIVE 停止中';
-        liveBadge.classList.add('stale');
-      }
       scheduleRender();
     }
   }, 50); // smooth 20fps live train motion only when fresh trains are active!

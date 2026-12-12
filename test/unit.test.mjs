@@ -140,6 +140,7 @@ test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region 
         process.execPath,
         [
           path.join(ROOT, 'generator/build_tiles.mjs'),
+          '--config', path.join(ROOT, 'config.example.json'),
           '--cache', cacheDir,
           '--output', outDir,
           '--format', 'webp',

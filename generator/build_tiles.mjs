@@ -272,7 +272,7 @@ async function main() {
     const srcPng = path.join(rawPngDir, `r.${rx}.${rz}.png`);
     const curSig = fileSig(srcPng);
     const missing = exts.some((ext) => !fs.existsSync(tilePath(outDir, 0, rx, rz, ext)));
-    const sigChanged = prevState.z0[k] !== undefined && prevState.z0[k] !== curSig;
+    const sigChanged = prevState.z0[k] !== curSig;
     if (rebuildAll || missing || sigChanged || changedSet.has(k)) {
       z0Dirty.add(k);
     } else if (curSig) {
@@ -385,7 +385,7 @@ async function main() {
       const pyrKey = `${z}/${pk}`;
       const mergedPng = path.join(zPyrDir, `${px}_${pz}.png`);
       const pngMissing = !fs.existsSync(mergedPng);
-      const sigChanged = prevState.pyr[pyrKey] !== undefined && prevState.pyr[pyrKey] !== fileSig(mergedPng);
+      const sigChanged = prevState.pyr[pyrKey] !== fileSig(mergedPng);
       if (rebuildAll || missing || pngMissing || sigChanged) {
         curDirty.add(pk);
       } else {
@@ -401,6 +401,7 @@ async function main() {
         for (let dy = 0; dy < 2; dy++) {
           const cx = px * 2 + dx;
           const cy = pz * 2 + dy;
+          if (!childSet.has(`${cx},${cy}`)) continue;
           const cPng =
             z === 1
               ? path.join(rawPngDir, `r.${cx}.${cy}.png`)

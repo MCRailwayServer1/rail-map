@@ -16,7 +16,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -112,6 +112,7 @@ async function main() {
   const nextScope = { ...prevScope };
 
   const files = walkFiles(outDir);
+  const currentKeys = new Set();
   const phase1 = []; // tiles, heightmaps, data/overlay.json
   const phase2 = []; // manifest.json (strictly uploaded last!)
 
@@ -120,6 +121,7 @@ async function main() {
     const mtimeMs = Math.trunc(st.mtimeMs);
     const size = st.size;
     const key = prefix ? `${prefix}/${f.rel}` : f.rel;
+    currentKeys.add(key);
     const prev = prevScope[key];
 
     // Fast path: skip hashing when mtimeMs and size are identical to last synced state
@@ -139,8 +141,11 @@ async function main() {
     else phase1.push(item);
   }
 
+  const liveKey = prefix ? `${prefix}/live.json` : 'live.json';
+  const staleKeys = Object.keys(prevScope).filter((k) => !currentKeys.has(k) && k !== liveKey);
+
   const totalChanged = phase1.length + phase2.length;
-  console.log(`[sync_r2] Target=${targetScope} | Uploading ${totalChanged}/${files.length} changed files (phase1=${phase1.length}, manifest=${phase2.length})...`);
+  console.log(`[sync_r2] Target=${targetScope} | Uploading ${totalChanged}/${files.length} changed files (phase1=${phase1.length}, manifest=${phase2.length}, prune=${staleKeys.length})...`);
 
   const saveState = () => {
     allState[targetScope] = nextScope;
@@ -161,6 +166,21 @@ async function main() {
       nextScope[item.key] = { hash: item.hash, mtimeMs: item.mtimeMs, size: item.size };
       console.log(`[sync_r2]   phase2 (cutover): ${item.rel}`);
     });
+
+    // Phase 3: Prune deleted objects from R2 ONLY after manifest cutover has succeeded
+    if (staleKeys.length > 0) {
+      let pruned = 0;
+      for (let i = 0; i < staleKeys.length; i += 1000) {
+        const chunk = staleKeys.slice(i, i + 1000);
+        await s3.send(new DeleteObjectsCommand({
+          Bucket: bucket,
+          Delete: { Objects: chunk.map((Key) => ({ Key })), Quiet: true },
+        }));
+        for (const k of chunk) delete nextScope[k];
+        pruned += chunk.length;
+      }
+      console.log(`[sync_r2]   phase3 (prune): deleted ${pruned} stale objects`);
+    }
   } finally {
     // Persist progress even if interrupted partway so retries resume cleanly
     saveState();

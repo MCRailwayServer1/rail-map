@@ -212,9 +212,9 @@ export class RailMap3D {
     this.gridVertCount = 0;
     this.terrainIdxBuf = null;
     this.terrainIdxCount = 0;
-    this.terrainCache = new Map(); // "rx,rz" -> { state, vbo, tex, hm, ts, abort }
+    this.terrainCache = new Map(); // "rx,rz" -> { state, vbo, tex, hm, ts, retryAt, abort }
     this.maxTerrainRegions = 56;
-    this._inflightTerrain = 0;
+    this._inflightSet = new Set();
     this.z0TileSet = new Set();
     this.tileExt = 'jxl';
     this.tileVer = '1';
@@ -376,7 +376,7 @@ export class RailMap3D {
       if (entry.tex) this.gl.deleteTexture(entry.tex);
     }
     this.terrainCache.clear();
-    this._inflightTerrain = 0;
+    this._inflightSet.clear();
   }
 
   _ensureTerrainRegion(rx, rz) {
@@ -385,7 +385,7 @@ export class RailMap3D {
     const now = performance.now();
     let entry = this.terrainCache.get(key);
     if (entry) {
-      if (entry.state === 'err' && now - entry.ts > 15_000) {
+      if (entry.state === 'err' && now >= (entry.retryAt || 0)) {
         this.terrainCache.delete(key);
       } else {
         entry.ts = now;
@@ -394,7 +394,7 @@ export class RailMap3D {
     }
 
     // Throttle concurrent fetches so fast panning doesn't saturate network/GPU
-    if (this._inflightTerrain >= 8) return null;
+    if (this._inflightSet.size >= 8) return null;
 
     // Evict oldest ready/error entries first (aborting in-flight only if necessary)
     if (this.terrainCache.size >= this.maxTerrainRegions) {
@@ -405,15 +405,16 @@ export class RailMap3D {
       });
       const [oldKey, oldVal] = entries[0];
       oldVal.abort?.abort();
+      this._inflightSet.delete(oldVal);
       if (oldVal.vbo) this.gl.deleteBuffer(oldVal.vbo);
       if (oldVal.tex) this.gl.deleteTexture(oldVal.tex);
       this.terrainCache.delete(oldKey);
     }
 
     const abort = new AbortController();
-    entry = { state: 'loading', vbo: null, tex: null, hm: null, ts: now, abort };
+    entry = { state: 'loading', vbo: null, tex: null, hm: null, ts: now, retryAt: 0, abort };
     this.terrainCache.set(key, entry);
-    this._inflightTerrain++;
+    this._inflightSet.add(entry);
 
     Promise.all([
       fetch(`/hm/${rx}/${rz}.bin?v=${this.tileVer}`, { signal: abort.signal }).then((r) => (r.ok ? r.arrayBuffer() : null)),
@@ -429,8 +430,9 @@ export class RailMap3D {
         }
         if (!hmBuf || !bmp) {
           if (bmp && typeof bmp.close === 'function') bmp.close();
+          entry.abort = null;
           entry.state = 'err';
-          entry.ts = performance.now();
+          entry.retryAt = performance.now() + 15_000;
           return;
         }
         const gl = this.gl;
@@ -479,12 +481,12 @@ export class RailMap3D {
         if (this.terrainCache.get(key) === entry) {
           entry.abort = null;
           entry.state = 'err';
-          entry.ts = performance.now();
+          entry.retryAt = performance.now() + 15_000;
         }
       })
       .finally(() => {
-        this._inflightTerrain = Math.max(0, this._inflightTerrain - 1);
-        if (this.active && this._inflightTerrain === 0) this.scheduleRender();
+        this._inflightSet.delete(entry);
+        if (this.active && this._inflightSet.size < 8) this.scheduleRender();
       });
     return entry;
   }
