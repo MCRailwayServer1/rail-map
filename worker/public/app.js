@@ -3219,6 +3219,27 @@ if (btn3dResetM) btn3dResetM.onclick = () => {
   btnLayersMobile?.classList.remove('active');
   view3d?.resetAngle();
 };
+
+const licenseModal = document.getElementById('license-modal');
+function openLicenseModal() {
+  layersBar?.classList.remove('open');
+  btnLayersMobile?.classList.remove('active');
+  licenseModal?.classList.remove('hidden');
+}
+function closeLicenseModal() {
+  licenseModal?.classList.add('hidden');
+}
+const btnLicenses = document.getElementById('btn-licenses');
+if (btnLicenses) btnLicenses.onclick = openLicenseModal;
+const btnLicensesM = document.getElementById('btn-licenses-m');
+if (btnLicensesM) btnLicensesM.onclick = openLicenseModal;
+const btnCloseLicense = document.getElementById('btn-close-license');
+if (btnCloseLicense) btnCloseLicense.onclick = closeLicenseModal;
+if (licenseModal) {
+  licenseModal.addEventListener('click', (e) => {
+    if (e.target === licenseModal) closeLicenseModal();
+  });
+}
 document.getElementById('btn-panel').onclick = () => {
   layersBar?.classList.remove('open');
   btnLayersMobile?.classList.remove('active');
@@ -3275,6 +3296,10 @@ for (const [id, key] of [
 }
 
 window.addEventListener('keydown', (e) => {
+  if (licenseModal && !licenseModal.classList.contains('hidden')) {
+    if (e.key === 'Escape') closeLicenseModal();
+    return;
+  }
   const activeTag = document.activeElement?.tagName;
   if (activeTag === 'INPUT' || activeTag === 'SELECT' || activeTag === 'TEXTAREA') {
     if (e.key === 'Escape') { document.activeElement.blur(); searchResults.classList.add('hidden'); }

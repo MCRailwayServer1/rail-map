@@ -963,6 +963,140 @@ html, body {
 }
 .toast.hidden { display: none; }
 
+/* Third-Party License Modal */
+.modal-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  background: rgba(2, 6, 14, 0.72);
+  backdrop-filter: blur(5px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.modal-backdrop.hidden { display: none; }
+.modal-card {
+  width: min(620px, 100%);
+  max-height: min(82vh, 720px);
+  background: rgba(13, 17, 23, 0.98);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 12px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.72);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  user-select: text;
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  flex-shrink: 0;
+}
+.modal-head h2 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+.modal-body {
+  padding: 12px 14px 16px;
+  overflow-y: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #cbd5e1;
+}
+.lic-intro {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.09);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #e2e8f0;
+  font-size: 12px;
+}
+.lic-sec-h {
+  margin: 12px 0 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #94a3b8;
+}
+.lic-card {
+  padding: 9px 11px;
+  margin-bottom: 7px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+}
+.lic-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-weight: 700;
+  color: #f8fafc;
+}
+.lic-head a, .lic-desc a {
+  color: #7dd3fc;
+  text-decoration: none;
+}
+.lic-head a:hover, .lic-desc a:hover { text-decoration: underline; }
+.lic-badge {
+  font-family: ui-monospace, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+.lic-badge.mit { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(74, 222, 128, 0.45); }
+.lic-badge.apache { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.45); }
+.lic-badge.note { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.4); }
+.lic-inline-tag {
+  font-family: ui-monospace, monospace;
+  font-size: 10.5px;
+  color: #fde68a;
+}
+.lic-desc {
+  margin-top: 4px;
+  font-size: 11.8px;
+  color: #9ca3af;
+}
+.lic-desc code {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.08);
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: #e2e8f0;
+}
+.lic-details {
+  margin-top: 6px;
+}
+.lic-details summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: #7dd3fc;
+  user-select: none;
+}
+.lic-pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(2, 6, 14, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  font-family: ui-monospace, monospace;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: #cbd5e1;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
 /* 3D WebGL Orbit Overlay (shares unified topbar, side-panel, HUD & zoom controls!) */
 .view3d-overlay {
   position: absolute;

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Rail Map</title>
-  <link rel="stylesheet" href="/style.css?v=22">
+  <link rel="stylesheet" href="/style.css?v=23">
 </head>
 <body>
   <div id="app">
@@ -42,6 +42,7 @@
           <span id="fmt-badge-m" class="badge only-2d">...</span>
           <button id="btn-fit-m" class="icon-btn only-2d">全体</button>
           <button id="btn-3d-reset-m" class="icon-btn only-3d">角度リセット</button>
+          <button id="btn-licenses-m" class="icon-btn">ライセンス</button>
           <a href="/auth/logout" class="icon-btn">退出</a>
         </div>
       </div>
@@ -51,6 +52,7 @@
         <span id="fmt-badge" class="badge desktop-only only-2d">...</span>
         <button id="btn-fit" class="icon-btn desktop-only only-2d" title="全体表示 (0)">全体</button>
         <button id="btn-3d-reset" class="icon-btn desktop-only only-3d" title="3D視点を初期角度に戻す (0)">角度リセット</button>
+        <button id="btn-licenses" class="icon-btn desktop-only" title="サードパーティライセンス・帰属表示">ⓘ</button>
         <a href="/auth/logout" class="icon-btn desktop-only" title="ログアウト">退出</a>
         <button id="btn-3d" class="icon-btn primary" title="3D / 2D 表示切替">3D</button>
       </div>
@@ -155,8 +157,102 @@
       <button id="btn-cancel-pick" class="icon-btn">キャンセル</button>
     </div>
 
+    <div id="license-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="license-modal-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="license-modal-title">サードパーティライセンス・帰属表示</h2>
+          <button id="btn-close-license" class="sp-close" title="閉じる (Esc)">×</button>
+        </div>
+        <div class="modal-body">
+          <p class="lic-intro">
+            Webビューアおよび Cloudflare Worker 実行本体は<strong>外部ライブラリ依存ゼロ</strong>（標準 Canvas 2D / WebGL / Web Crypto API のみ）で構築されています。以下は参照アルゴリズムおよびオフライン生成・デプロイパイプラインで使用しているサードパーティソフトウェアです。
+          </p>
+
+          <div class="lic-sec-h">参照アルゴリズム・Mod 互換</div>
+          <div class="lic-card">
+            <div class="lic-head">
+              <a href="https://github.com/Minecraft-Transit-Railway/Minecraft-Transit-Railway" target="_blank" rel="noopener noreferrer">Minecraft Transit Railway (MTR) 4.0.5</a>
+              <span class="lic-badge mit">MIT License</span>
+            </div>
+            <div class="lic-desc"><code>org.mtr.core.data.RailMath</code> の水平曲線計算（QUADRATIC / TWO_RADII）を路線・列車描画用に Python へ移植しています。</div>
+            <details class="lic-details">
+              <summary>MIT License 全文を表示</summary>
+              <pre class="lic-pre">MIT License
+
+Copyright (c) 2021 LogisticsCraft
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.</pre>
+            </details>
+          </div>
+
+          <div class="lic-card">
+            <div class="lic-head">
+              <span>Minecraft / Create / FTB Chunks（データ互換）</span>
+              <span class="lic-badge note">データ参照のみ</span>
+            </div>
+            <div class="lic-desc">ワールドセーブデータ（Anvil / NBT / SNBT）を Python 標準ライブラリのみで読み取っています。Mod のソースコードやアセットは同梱・再配布していません。各名称・商標は各権利者に帰属します。</div>
+          </div>
+
+          <div class="lic-sec-h">オフラインタイル生成・R2 同期ツール（Web配信物には非同梱）</div>
+          <div class="lic-card">
+            <div class="lic-head">
+              <a href="https://github.com/lovell/sharp" target="_blank" rel="noopener noreferrer">sharp</a>
+              <span class="lic-badge apache">Apache-2.0</span>
+            </div>
+            <div class="lic-desc">タイル画像の縮小・合成・WebP 変換に使用。内部でネイティブライブラリ <a href="https://github.com/libvips/libvips" target="_blank" rel="noopener noreferrer">libvips</a>（<span class="lic-inline-tag">LGPL-3.0-or-later</span> 等）をオフライン生成時のみ動的利用します。</div>
+          </div>
+          <div class="lic-card">
+            <div class="lic-head">
+              <a href="https://github.com/jamsinclair/jSquash" target="_blank" rel="noopener noreferrer">@jsquash/jxl (libjxl)</a>
+              <span class="lic-badge apache">Apache-2.0 / BSD-3-Clause</span>
+            </div>
+            <div class="lic-desc">JPEG XL (<code>.jxl</code>) タイル画像の WebAssembly エンコードに使用。</div>
+          </div>
+          <div class="lic-card">
+            <div class="lic-head">
+              <a href="https://github.com/aws/aws-sdk-js-v3" target="_blank" rel="noopener noreferrer">@aws-sdk/client-s3</a>
+              <span class="lic-badge apache">Apache-2.0</span>
+            </div>
+            <div class="lic-desc">Cloudflare R2 へのタイルおよびリアルタイムデータ同期に使用。</div>
+          </div>
+
+          <div class="lic-sec-h">開発・デプロイツール</div>
+          <div class="lic-card">
+            <div class="lic-head">
+              <a href="https://github.com/cloudflare/workers-sdk" target="_blank" rel="noopener noreferrer">wrangler / @cloudflare/workers-types</a>
+              <span class="lic-badge mit">MIT OR Apache-2.0</span>
+            </div>
+            <div class="lic-desc">Cloudflare Workers の開発・型定義・デプロイに使用。</div>
+          </div>
+          <div class="lic-card">
+            <div class="lic-head">
+              <a href="https://github.com/microsoft/TypeScript" target="_blank" rel="noopener noreferrer">TypeScript</a>
+              <span class="lic-badge apache">Apache-2.0</span>
+            </div>
+            <div class="lic-desc">Worker コードの静的型チェックに使用。</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div id="toast" class="toast hidden"></div>
   </div>
-  <script type="module" src="/app.js?v=21"></script>
+  <script type="module" src="/app.js?v=23"></script>
 </body>
 </html>
