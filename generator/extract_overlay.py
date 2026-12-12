@@ -452,8 +452,9 @@ def main():
                         ax, ay, az = pts[k]
                         bx, by, bz = pts[k + 1]
                         cls = raw_cls[k]
-                        if segs and segs[-1][4] == cls:
-                            px1, pz1, px2, pz2, _ = segs[-1]
+                        my = int(round((ay + by) * 0.5))
+                        if segs and segs[-1][4] == cls and abs(segs[-1][5] - my) <= 1:
+                            px1, pz1, px2, pz2, _, _ = segs[-1]
                             # Collinear check (cross product ~ 0)
                             vx1, vz1 = px2 - px1, pz2 - pz1
                             vx2, vz2 = bx - ax, bz - az
@@ -463,7 +464,7 @@ def main():
                                 segs[-1][2] = round(bx, 1)
                                 segs[-1][3] = round(bz, 1)
                                 continue
-                        segs.append([round(ax, 1), round(az, 1), round(bx, 1), round(bz, 1), cls])
+                        segs.append([round(ax, 1), round(az, 1), round(bx, 1), round(bz, 1), cls, my])
                     for seg in segs:
                         cls = seg[4]
                         depth_counts["surface" if cls == 0 else ("underground" if cls == 1 else "elevated")] += 1
@@ -656,9 +657,10 @@ def main():
                             for k in range(len(pts) - 1):
                                 ax, ay, az = pts[k]
                                 bx, by, bz = pts[k + 1]
+                                my = int(round((ay + by) * 0.5))
                                 cls = hm_cache.classify_depth((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5)
                                 create_gauge_counts[gauge_names[gauge]] += 1
-                                create_rails.append([round(ax, 1), round(az, 1), round(bx, 1), round(bz, 1), cls, gauge])
+                                create_rails.append([round(ax, 1), round(az, 1), round(bx, 1), round(bz, 1), cls, gauge, my])
 
                 # Extract Overworld Create stations (detecting gauge from attached edge!)
                 for st in g.get("Points", {}).get("create:station", []):

@@ -35,15 +35,10 @@ const tileSets = new Map();
 const tileCache = new Map();
 let tileExt = 'jxl';
 
-// Spatial index for fast viewport-only vector drawing
-const mtrBuckets = [new Map(), new Map(), new Map()];
-// Create buckets indexed by [gauge][depth]: gauge 0=standard, 1=monorail, 2=narrow, 3=wide
-const createBuckets = [
-  [new Map(), new Map(), new Map()],
-  [new Map(), new Map(), new Map()],
-  [new Map(), new Map(), new Map()],
-  [new Map(), new Map(), new Map()],
-];
+// Unified Y-aware spatial index for Painter's Algorithm grade-separated rendering
+// Each cell stores a Float32Array of 6-tuples: [x1, z1, x2, z2, yBand, styleCode]
+// styleCode: 0..2 = MTR (surface/underground/elevated), 10 + gauge*3 + depth = Create
+const railSpatialGrid = new Map();
 const CREATE_GAUGE_STYLE = [
   { color: '#c084fc', bg: 'rgba(30,16,44,0.86)', border: 'rgba(192,132,252,0.52)', fg: '#f5d0fe', lwMul: 1.0, tagCls: 'tag-create', tagLabel: 'Create' },
   { color: '#fb923c', bg: 'rgba(42,20,8,0.88)', border: 'rgba(251,146,60,0.58)', fg: '#ffedd5', lwMul: 1.15, tagCls: 'tag-mono', tagLabel: 'モノレール' },
@@ -185,7 +180,7 @@ function drawParentFallback(z, tx, ty, sx, sy, sizePx) {
   }
 }
 
-function insertSegmentBuckets(map, x1, z1, x2, z2) {
+function insertRailSegment(x1, z1, x2, z2, yBand, styleCode) {
   const gx0 = Math.floor(Math.min(x1, x2) / CELL_SIZE);
   const gx1 = Math.floor(Math.max(x1, x2) / CELL_SIZE);
   const gz0 = Math.floor(Math.min(z1, z2) / CELL_SIZE);
@@ -193,22 +188,15 @@ function insertSegmentBuckets(map, x1, z1, x2, z2) {
   for (let gx = gx0; gx <= gx1; gx++) {
     for (let gz = gz0; gz <= gz1; gz++) {
       const k = `${gx},${gz}`;
-      let arr = map.get(k);
-      if (!arr) { arr = []; map.set(k, arr); }
-      arr.push(x1, z1, x2, z2);
+      let arr = railSpatialGrid.get(k);
+      if (!arr) { arr = []; railSpatialGrid.set(k, arr); }
+      arr.push(x1, z1, x2, z2, yBand, styleCode);
     }
   }
 }
 
-function finalizeBuckets(map) {
-  for (const [k, arr] of map.entries()) {
-    map.set(k, new Float32Array(arr));
-  }
-}
-
 function buildSpatialIndexes() {
-  for (const m of mtrBuckets) m.clear();
-  for (const g of createBuckets) for (const m of g) m.clear();
+  railSpatialGrid.clear();
   mtrAdj.clear();
   createAdj.clear();
   stationByKey.clear();
@@ -216,16 +204,23 @@ function buildSpatialIndexes() {
 
   for (const r of overlay.mtrRails) {
     const cls = r[4] === 1 ? 1 : (r[4] === 2 ? 2 : 0);
-    insertSegmentBuckets(mtrBuckets[cls], r[0], r[1], r[2], r[3]);
+    const y = r.length >= 6 ? r[5] : 64;
+    // 2-block elevation bands: same-level switches merge smoothly, overpasses (>=3 blocks higher) bridge cleanly!
+    const yBand = Math.floor(y / 2);
+    insertRailSegment(r[0], r[1], r[2], r[3], yBand, cls);
   }
-  for (const m of mtrBuckets) finalizeBuckets(m);
 
   for (const c of overlay.createRails) {
     const cls = c[4] === 1 ? 1 : (c[4] === 2 ? 2 : 0);
     const gauge = (c[5] >= 0 && c[5] <= 3) ? c[5] : 0;
-    insertSegmentBuckets(createBuckets[gauge][cls], c[0], c[1], c[2], c[3]);
+    const y = c.length >= 7 ? c[6] : 64;
+    const yBand = Math.floor(y / 2);
+    insertRailSegment(c[0], c[1], c[2], c[3], yBand, 10 + gauge * 3 + cls);
   }
-  for (const g of createBuckets) for (const m of g) finalizeBuckets(m);
+
+  for (const [k, arr] of railSpatialGrid.entries()) {
+    railSpatialGrid.set(k, new Float32Array(arr));
+  }
 
   // Pre-measure all MTR & Create station labels ONCE
   ctx.font = 'bold 11px system-ui, sans-serif';
@@ -339,26 +334,21 @@ function scheduleVectorRefresh(delayMs = 110) {
   }, delayMs);
 }
 
-function strokeSpatialBucketsTo(targetCtx, bucketMap, gx0, gx1, gz0, gz1, toX, toZ, strokeStyle, lineWidth, dash = null) {
+function strokeFlatCoords(targetCtx, coords, toX, toZ, strokeStyle, lineWidth, dash = null) {
+  if (!coords || coords.length === 0) return;
   targetCtx.beginPath();
   let lastX = NaN, lastZ = NaN;
-  for (let gx = gx0; gx <= gx1; gx++) {
-    for (let gz = gz0; gz <= gz1; gz++) {
-      const segs = bucketMap.get(`${gx},${gz}`);
-      if (!segs) continue;
-      for (let i = 0; i < segs.length; i += 4) {
-        const x1 = toX(segs[i]), z1 = toZ(segs[i + 1]);
-        const x2 = toX(segs[i + 2]), z2 = toZ(segs[i + 3]);
-        if (Math.abs(x1 - lastX) < 0.15 && Math.abs(z1 - lastZ) < 0.15) {
-          targetCtx.lineTo(x2, z2);
-        } else {
-          targetCtx.moveTo(x1, z1);
-          targetCtx.lineTo(x2, z2);
-        }
-        lastX = x2;
-        lastZ = z2;
-      }
+  for (let i = 0; i < coords.length; i += 4) {
+    const x1 = toX(coords[i]), z1 = toZ(coords[i + 1]);
+    const x2 = toX(coords[i + 2]), z2 = toZ(coords[i + 3]);
+    if (Math.abs(x1 - lastX) < 0.15 && Math.abs(z1 - lastZ) < 0.15) {
+      targetCtx.lineTo(x2, z2);
+    } else {
+      targetCtx.moveTo(x1, z1);
+      targetCtx.lineTo(x2, z2);
     }
+    lastX = x2;
+    lastZ = z2;
   }
   targetCtx.lineCap = dash ? 'butt' : 'round';
   targetCtx.lineJoin = 'round';
@@ -445,50 +435,89 @@ function rebuildVectorLayer() {
   const gx0 = Math.floor(vx0 / CELL_SIZE), gx1 = Math.floor(vx1 / CELL_SIZE);
   const gz0 = Math.floor(vz0 / CELL_SIZE), gz1 = Math.floor(vz1 / CELL_SIZE);
 
-  // Create Tracks (distinguishes standard / monorail / narrow / wide gauge!)
-  if (layers.create) {
-    const baseLw = Math.max(1.4, Math.min(3.4, 5 * vecScale));
-    const drawCasing = vecScale >= 0.30;
-    for (let g = 0; g < 4; g++) {
-      const st = CREATE_GAUGE_STYLE[g];
-      const lw = baseLw * st.lwMul;
-      if (layers.depth) {
-        strokeSpatialBucketsTo(vecCtx, createBuckets[g][1], gx0, gx1, gz0, gz1, toX, toZ, st.color, lw, [6, 4]);
-        if (drawCasing && g === 1) strokeSpatialBucketsTo(vecCtx, createBuckets[g][0], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13,17,23,0.72)', lw + 2);
-        strokeSpatialBucketsTo(vecCtx, createBuckets[g][0], gx0, gx1, gz0, gz1, toX, toZ, st.color, lw);
-        if (drawCasing) strokeSpatialBucketsTo(vecCtx, createBuckets[g][2], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13,17,23,0.78)', lw + 2.2);
-        strokeSpatialBucketsTo(vecCtx, createBuckets[g][2], gx0, gx1, gz0, gz1, toX, toZ, st.color, lw + 0.5);
-      } else {
-        if (drawCasing && g === 1) {
-          for (let c = 0; c < 3; c++) {
-            strokeSpatialBucketsTo(vecCtx, createBuckets[g][c], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13,17,23,0.72)', lw + 2);
-          }
-        }
-        for (let c = 0; c < 3; c++) {
-          strokeSpatialBucketsTo(vecCtx, createBuckets[g][c], gx0, gx1, gz0, gz1, toX, toZ, st.color, lw);
+  // Unified Y-sorted Painter's Algorithm (bottom-to-top per 2-block elevation band):
+  // Upper tracks draw dark bridge casing over lower tracks so grade-separated overpasses read clearly!
+  if (layers.mtr || layers.create) {
+    const byBand = new Map(); // yBand -> Map<styleCode, number[]>
+    for (let gx = gx0; gx <= gx1; gx++) {
+      for (let gz = gz0; gz <= gz1; gz++) {
+        const segs = railSpatialGrid.get(`${gx},${gz}`);
+        if (!segs) continue;
+        for (let i = 0; i < segs.length; i += 6) {
+          const sc = segs[i + 5];
+          const isMtr = sc < 10;
+          if (isMtr && !layers.mtr) continue;
+          if (!isMtr && !layers.create) continue;
+          const yb = segs[i + 4];
+          let bandMap = byBand.get(yb);
+          if (!bandMap) { bandMap = new Map(); byBand.set(yb, bandMap); }
+          let arr = bandMap.get(sc);
+          if (!arr) { arr = []; bandMap.set(sc, arr); }
+          arr.push(segs[i], segs[i + 1], segs[i + 2], segs[i + 3]);
         }
       }
     }
-  }
 
-  // MTR Rails
-  if (layers.mtr) {
-    const lw = Math.max(1.6, Math.min(4.2, 6 * vecScale));
-    const drawCasing = vecScale >= 0.30;
-    if (layers.depth) {
-      strokeSpatialBucketsTo(vecCtx, mtrBuckets[1], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(56, 189, 248, 0.85)', lw, [6, 4]);
-      if (drawCasing) strokeSpatialBucketsTo(vecCtx, mtrBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13, 17, 23, 0.72)', lw + 2);
-      strokeSpatialBucketsTo(vecCtx, mtrBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, '#38bdf8', lw);
-      if (drawCasing) strokeSpatialBucketsTo(vecCtx, mtrBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13, 17, 23, 0.82)', lw + 2.4);
-      strokeSpatialBucketsTo(vecCtx, mtrBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, '#facc15', lw + 0.5);
-    } else {
+    const sortedBands = Array.from(byBand.keys()).sort((a, b) => a - b);
+    const mtrLw = Math.max(1.6, Math.min(4.2, 6 * vecScale));
+    const createBaseLw = Math.max(1.4, Math.min(3.4, 5 * vecScale));
+    const drawCasing = vecScale >= 0.14;
+    const casingPad = Math.max(2.0, Math.min(3.2, mtrLw * 0.65));
+
+    for (const yb of sortedBands) {
+      const bandMap = byBand.get(yb);
+
+      // Pass 1: Dark bridge casing for all tracks at this elevation band (cuts cleanly over lower bands!)
       if (drawCasing) {
-        for (let c = 0; c < 3; c++) {
-          strokeSpatialBucketsTo(vecCtx, mtrBuckets[c], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13, 17, 23, 0.76)', lw + 2);
+        for (const [sc, coords] of bandMap.entries()) {
+          if (sc < 10) {
+            const isUgDash = layers.depth && sc === 1;
+            const lw = (layers.depth && sc === 2) ? mtrLw + 0.5 : mtrLw;
+            strokeFlatCoords(
+              vecCtx, coords, toX, toZ,
+              'rgba(10, 14, 20, 0.92)',
+              lw + casingPad,
+              isUgDash ? [6, 4] : null
+            );
+          } else {
+            const g = Math.floor((sc - 10) / 3);
+            const depth = (sc - 10) % 3;
+            const st = CREATE_GAUGE_STYLE[g] || CREATE_GAUGE_STYLE[0];
+            const isUgDash = layers.depth && depth === 1;
+            const lw = createBaseLw * st.lwMul + ((layers.depth && depth === 2) ? 0.5 : 0);
+            strokeFlatCoords(
+              vecCtx, coords, toX, toZ,
+              'rgba(10, 14, 20, 0.92)',
+              lw + casingPad,
+              isUgDash ? [6, 4] : null
+            );
+          }
         }
       }
-      for (let c = 0; c < 3; c++) {
-        strokeSpatialBucketsTo(vecCtx, mtrBuckets[c], gx0, gx1, gz0, gz1, toX, toZ, '#38bdf8', lw);
+
+      // Pass 2: Colored rail fill for all tracks at this elevation band (same-level junctions merge cleanly!)
+      for (const [sc, coords] of bandMap.entries()) {
+        if (sc < 10) {
+          if (layers.depth) {
+            if (sc === 1) strokeFlatCoords(vecCtx, coords, toX, toZ, 'rgba(56, 189, 248, 0.88)', mtrLw, [6, 4]);
+            else if (sc === 2) strokeFlatCoords(vecCtx, coords, toX, toZ, '#facc15', mtrLw + 0.5);
+            else strokeFlatCoords(vecCtx, coords, toX, toZ, '#38bdf8', mtrLw);
+          } else {
+            strokeFlatCoords(vecCtx, coords, toX, toZ, '#38bdf8', mtrLw);
+          }
+        } else {
+          const g = Math.floor((sc - 10) / 3);
+          const depth = (sc - 10) % 3;
+          const st = CREATE_GAUGE_STYLE[g] || CREATE_GAUGE_STYLE[0];
+          const lw = createBaseLw * st.lwMul;
+          if (layers.depth && depth === 1) {
+            strokeFlatCoords(vecCtx, coords, toX, toZ, st.color, lw, [6, 4]);
+          } else if (layers.depth && depth === 2) {
+            strokeFlatCoords(vecCtx, coords, toX, toZ, st.color, lw + 0.5);
+          } else {
+            strokeFlatCoords(vecCtx, coords, toX, toZ, st.color, lw);
+          }
+        }
       }
     }
   }
