@@ -328,7 +328,6 @@ function scheduleVectorRefresh(delayMs = 110) {
 function strokeSpatialBucketsTo(targetCtx, bucketMap, gx0, gx1, gz0, gz1, toX, toZ, strokeStyle, lineWidth, dash = null) {
   targetCtx.beginPath();
   let lastX = NaN, lastZ = NaN;
-  const minSegSq = scale < 0.2 ? 0.6 : 0;
   for (let gx = gx0; gx <= gx1; gx++) {
     for (let gz = gz0; gz <= gz1; gz++) {
       const segs = bucketMap.get(`${gx},${gz}`);
@@ -336,10 +335,6 @@ function strokeSpatialBucketsTo(targetCtx, bucketMap, gx0, gx1, gz0, gz1, toX, t
       for (let i = 0; i < segs.length; i += 4) {
         const x1 = toX(segs[i]), z1 = toZ(segs[i + 1]);
         const x2 = toX(segs[i + 2]), z2 = toZ(segs[i + 3]);
-        if (minSegSq > 0) {
-          const dx = x2 - x1, dz = z2 - z1;
-          if (dx * dx + dz * dz < minSegSq) continue;
-        }
         if (Math.abs(x1 - lastX) < 0.15 && Math.abs(z1 - lastZ) < 0.15) {
           targetCtx.lineTo(x2, z2);
         } else {
