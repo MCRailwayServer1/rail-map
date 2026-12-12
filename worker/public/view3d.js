@@ -191,6 +191,7 @@ export class RailMap3D {
     this.terrainCache = new Map(); // "rx,rz" -> { state, vbo, tex, ts }
     this.z0TileSet = new Set();
     this.tileExt = 'jxl';
+    this.tileVer = '1';
     this.stations = [];
 
     this._initTerrainIndexBuffer();
@@ -221,6 +222,7 @@ export class RailMap3D {
 
   setData(manifest, overlay, mtrStations, createStations, tileExt) {
     this.tileExt = tileExt;
+    this.tileVer = String(Date.parse(manifest.generatedAt || '') || Date.now());
     this.z0TileSet.clear();
     const z0 = (manifest.tileIndex && manifest.tileIndex['0']) || [];
     for (let i = 0; i < z0.length; i += 2) {
@@ -351,8 +353,8 @@ export class RailMap3D {
     this.terrainCache.set(key, entry);
 
     Promise.all([
-      fetch(`/hm/${rx}/${rz}.bin`).then((r) => (r.ok ? r.arrayBuffer() : null)),
-      fetch(`/tiles/0/${rx}/${rz}.${this.tileExt}`).then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? createImageBitmap(b) : null)),
+      fetch(`/hm/${rx}/${rz}.bin?v=${this.tileVer}`).then((r) => (r.ok ? r.arrayBuffer() : null)),
+      fetch(`/tiles/0/${rx}/${rz}.${this.tileExt}?v=${this.tileVer}`).then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? createImageBitmap(b) : null)),
     ])
       .then(([hmBuf, bmp]) => {
         if (!hmBuf || !bmp) {

@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=10';
+import { RailMap3D } from './view3d.js?v=11';
 
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
@@ -43,6 +43,7 @@ let view3d = null;
 const tileSets = new Map();
 const tileCache = new Map();
 let tileExt = 'jxl';
+let tileVer = '1';
 
 // Unified Y-aware spatial index for Painter's Algorithm grade-separated rendering
 // Each cell stores a Float32Array of 6-tuples: [x1, z1, x2, z2, yBand, styleCode]
@@ -156,7 +157,7 @@ function getTile(z, tx, ty) {
   tileCache.set(key, entry);
   evictOldTiles();
 
-  fetch(`/tiles/${z}/${tx}/${ty}.${tileExt}`)
+  fetch(`/tiles/${z}/${tx}/${ty}.${tileExt}?v=${tileVer}`)
     .then((res) => {
       if (res.status === 401) { location.href = '/auth/login'; throw new Error('Unauthorized'); }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2253,6 +2254,7 @@ async function bootstrap() {
   overlay = await oRes.json();
 
   tileExt = manifest.format === 'both' ? 'auto' : (manifest.primaryExt || 'jxl');
+  tileVer = String(Date.parse(manifest.generatedAt || '') || Date.now());
   const badgeText = `${manifest.format.toUpperCase()} q${manifest.quality}`;
   fmtBadge.textContent = badgeText;
   const fmtBadgeM = document.getElementById('fmt-badge-m');
