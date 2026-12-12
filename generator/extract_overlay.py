@@ -427,12 +427,31 @@ def main():
                     mtr_adj.setdefault(u, []).append((v, arc_len))
                     mtr_adj.setdefault(v, []).append((u, arc_len))
 
-                    # Classify depth per sub-segment and merge consecutive collinear segments of identical depth
+                    # Classify depth per sub-segment with isolated-flicker smoothing (removes tree-canopy / pier noise)
+                    raw_cls = [
+                        hm_cache.classify_depth(
+                            (pts[k][0] + pts[k + 1][0]) * 0.5,
+                            (pts[k][1] + pts[k + 1][1]) * 0.5,
+                            (pts[k][2] + pts[k + 1][2]) * 0.5,
+                        )
+                        for k in range(len(pts) - 1)
+                    ]
+                    if len(raw_cls) >= 3:
+                        # Majority smoothing over 5-segment window to eliminate short tree/hillock blips
+                        smoothed = list(raw_cls)
+                        for k in range(len(raw_cls)):
+                            win = raw_cls[max(0, k - 2) : min(len(raw_cls), k + 3)]
+                            counts = (win.count(0), win.count(1), win.count(2))
+                            best_c = counts.index(max(counts))
+                            if counts[best_c] > len(win) // 2:
+                                smoothed[k] = best_c
+                        raw_cls = smoothed
+
                     segs = []
                     for k in range(len(pts) - 1):
                         ax, ay, az = pts[k]
                         bx, by, bz = pts[k + 1]
-                        cls = hm_cache.classify_depth((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5)
+                        cls = raw_cls[k]
                         if segs and segs[-1][4] == cls:
                             px1, pz1, px2, pz2, _ = segs[-1]
                             # Collinear check (cross product ~ 0)

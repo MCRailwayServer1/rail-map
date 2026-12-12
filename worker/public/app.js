@@ -63,6 +63,7 @@ let dpr = 1;
 const layers = {
   terrain: true,
   mtr: true,
+  depth: false,
   routes: false,
   create: true,
   createSt: true,
@@ -434,20 +435,37 @@ function rebuildVectorLayer() {
   // Create Tracks
   if (layers.create) {
     const lw = Math.max(1.4, Math.min(3.4, 5 * vecScale));
-    strokeSpatialBucketsTo(vecCtx, createBuckets[1], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(192, 132, 252, 0.80)', lw, [6, 4]);
-    strokeSpatialBucketsTo(vecCtx, createBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(192, 132, 252, 0.94)', lw);
-    strokeSpatialBucketsTo(vecCtx, createBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, '#e879f9', lw + 0.5);
+    if (layers.depth) {
+      strokeSpatialBucketsTo(vecCtx, createBuckets[1], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(192, 132, 252, 0.80)', lw, [6, 4]);
+      strokeSpatialBucketsTo(vecCtx, createBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(192, 132, 252, 0.94)', lw);
+      strokeSpatialBucketsTo(vecCtx, createBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, '#e879f9', lw + 0.5);
+    } else {
+      for (let c = 0; c < 3; c++) {
+        strokeSpatialBucketsTo(vecCtx, createBuckets[c], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(192, 132, 252, 0.94)', lw);
+      }
+    }
   }
 
   // MTR Rails
   if (layers.mtr) {
     const lw = Math.max(1.6, Math.min(4.2, 6 * vecScale));
     const drawCasing = vecScale >= 0.30;
-    strokeSpatialBucketsTo(vecCtx, mtrBuckets[1], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(56, 189, 248, 0.85)', lw, [6, 4]);
-    if (drawCasing) strokeSpatialBucketsTo(vecCtx, mtrBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13, 17, 23, 0.72)', lw + 2);
-    strokeSpatialBucketsTo(vecCtx, mtrBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, '#38bdf8', lw);
-    if (drawCasing) strokeSpatialBucketsTo(vecCtx, mtrBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13, 17, 23, 0.82)', lw + 2.4);
-    strokeSpatialBucketsTo(vecCtx, mtrBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, '#facc15', lw + 0.5);
+    if (layers.depth) {
+      strokeSpatialBucketsTo(vecCtx, mtrBuckets[1], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(56, 189, 248, 0.85)', lw, [6, 4]);
+      if (drawCasing) strokeSpatialBucketsTo(vecCtx, mtrBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13, 17, 23, 0.72)', lw + 2);
+      strokeSpatialBucketsTo(vecCtx, mtrBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, '#38bdf8', lw);
+      if (drawCasing) strokeSpatialBucketsTo(vecCtx, mtrBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13, 17, 23, 0.82)', lw + 2.4);
+      strokeSpatialBucketsTo(vecCtx, mtrBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, '#facc15', lw + 0.5);
+    } else {
+      if (drawCasing) {
+        for (let c = 0; c < 3; c++) {
+          strokeSpatialBucketsTo(vecCtx, mtrBuckets[c], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13, 17, 23, 0.76)', lw + 2);
+        }
+      }
+      for (let c = 0; c < 3; c++) {
+        strokeSpatialBucketsTo(vecCtx, mtrBuckets[c], gx0, gx1, gz0, gz1, toX, toZ, '#38bdf8', lw);
+      }
+    }
   }
 }
 
@@ -1147,13 +1165,13 @@ document.getElementById('btn-clear-measure').onclick = () => {
 routeFilter.addEventListener('input', renderRouteList);
 
 for (const [id, key] of [
-  ['t-terrain', 'terrain'], ['t-mtr', 'mtr'], ['t-routes', 'routes'],
+  ['t-terrain', 'terrain'], ['t-mtr', 'mtr'], ['t-depth', 'depth'], ['t-routes', 'routes'],
   ['t-create', 'create'], ['t-create-st', 'createSt'],
   ['t-ftb', 'ftb'], ['t-labels', 'labels'], ['t-grid', 'grid'],
 ]) {
   document.getElementById(id).addEventListener('change', (e) => {
     layers[key] = e.target.checked;
-    if (key === 'mtr' || key === 'routes' || key === 'create' || key === 'ftb') {
+    if (key === 'mtr' || key === 'depth' || key === 'routes' || key === 'create' || key === 'ftb') {
       invalidateVectorLayer();
     } else {
       scheduleRender();
