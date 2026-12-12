@@ -4,6 +4,7 @@ dist/
 .wrangler/
 .dev.vars
 config.json
+worker/wrangler.local.toml
 *.log
 __pycache__/
 *.pyc
