@@ -54,6 +54,20 @@ test('dist manifest, overlay, and JXL/WebP tiles are valid', () => {
   assert.equal(overlay.createRails[0].length, 8, 'Create rails use 3D 8-tuple [x1,y1,z1,x2,y2,z2,depth,gauge]');
   assert.ok(overlay.mtrStationGraph.length > 0, 'MTR station graph extracted');
   assert.ok(overlay.createStationGraph.length > 0, 'Create station graph extracted');
+  for (const [a, b, d, pts] of overlay.mtrStationGraph) {
+    const sa = overlay.stations[a];
+    const sb = overlay.stations[b];
+    const straight = Math.hypot(sa.cx - sb.cx, sa.cz - sb.cz);
+    assert.ok(d + 0.2 >= straight, `MTR edge ${a}-${b} dist (${d}) >= straight (${straight.toFixed(1)})`);
+    assert.ok(Array.isArray(pts) && pts.length >= 2, `MTR edge ${a}-${b} includes curved polyline`);
+  }
+  for (const [a, b, d, pts] of overlay.createStationGraph) {
+    const sa = overlay.createStations[a];
+    const sb = overlay.createStations[b];
+    const straight = Math.hypot(sa.cx - sb.cx, sa.cz - sb.cz);
+    assert.ok(d + 0.2 >= straight, `Create edge ${a}-${b} dist (${d}) >= straight (${straight.toFixed(1)})`);
+    assert.ok(Array.isArray(pts) && pts.length >= 2, `Create edge ${a}-${b} includes curved polyline`);
+  }
   assert.ok(overlay.routes.length > 0 && overlay.routes[0].stops.length >= 2, 'MTR routes include per-stop distances');
 });
 

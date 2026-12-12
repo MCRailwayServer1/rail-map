@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=7';
+import { RailMap3D } from './view3d.js?v=8';
 
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
@@ -60,7 +60,9 @@ const createAdj = new Map(); // id -> [[neighborId, dist], ...]
 // Highlight / selection state
 let selectedStation = null;
 let highlightedRoute = null;
-let measurePathPts = null; // [[x, z], ...] drawn on map
+let measurePathPts = null;      // [[x, z], ...] drawn on map
+let measureIsRail = false;      // true = exact curved rail path, false = straight-line fallback
+let measureViaStations = [];    // [stationObj, ...] highlighted with start/transfer/end rings
 
 // Camera
 let camX = 0;
@@ -261,25 +263,27 @@ function buildSpatialIndexes() {
 
   allStations = [...mtrStations, ...createStations];
 
-  for (const [a, b, d] of (overlay.mtrStationGraph || [])) {
+  for (const edge of (overlay.mtrStationGraph || [])) {
+    const [a, b, d, pts] = edge;
     if (!mtrAdj.has(a)) mtrAdj.set(a, []);
     if (!mtrAdj.has(b)) mtrAdj.set(b, []);
-    mtrAdj.get(a).push([b, d]);
-    mtrAdj.get(b).push([a, d]);
+    mtrAdj.get(a).push([b, d, pts || null]);
+    mtrAdj.get(b).push([a, d, pts ? pts.slice().reverse() : null]);
   }
-  for (const [a, b, d] of (overlay.createStationGraph || [])) {
+  for (const edge of (overlay.createStationGraph || [])) {
+    const [a, b, d, pts] = edge;
     if (!createAdj.has(a)) createAdj.set(a, []);
     if (!createAdj.has(b)) createAdj.set(b, []);
-    createAdj.get(a).push([b, d]);
-    createAdj.get(b).push([a, d]);
+    createAdj.get(a).push([b, d, pts || null]);
+    createAdj.get(b).push([a, d, pts ? pts.slice().reverse() : null]);
   }
 }
 
 // Dijkstra on compact station adjacency graph (<0.5ms in browser!)
 function shortestStationPath(adjMap, startId, goalId) {
-  if (startId === goalId) return { dist: 0, path: [startId] };
+  if (startId === goalId) return { dist: 0, path: [startId], legs: [], pts: [] };
   const dist = new Map([[startId, 0]]);
-  const prev = new Map();
+  const prev = new Map(); // id -> { from, w, edgePts }
   const visited = new Set();
   const pq = [[0, startId]];
 
@@ -292,20 +296,34 @@ function shortestStationPath(adjMap, startId, goalId) {
     if (visited.has(u)) continue;
     visited.add(u);
     if (u === goalId) {
-      const path = [];
+      const path = [goalId];
+      const legs = [];
       let cur = goalId;
-      while (cur !== undefined) {
+      while (prev.has(cur)) {
+        const p = prev.get(cur);
+        legs.push({ from: p.from, to: cur, dist: p.w, edgePts: p.edgePts });
+        cur = p.from;
         path.push(cur);
-        cur = prev.get(cur);
       }
       path.reverse();
-      return { dist: d, path };
+      legs.reverse();
+      const pts = [];
+      for (const leg of legs) {
+        if (leg.edgePts && leg.edgePts.length >= 2) {
+          for (let i = 0; i < leg.edgePts.length; i++) {
+            const pt = leg.edgePts[i];
+            if (pts.length > 0 && pts[pts.length - 1][0] === pt[0] && pts[pts.length - 1][1] === pt[1]) continue;
+            pts.push(pt);
+          }
+        }
+      }
+      return { dist: d, path, legs, pts };
     }
-    for (const [v, w] of (adjMap.get(u) || [])) {
+    for (const [v, w, edgePts] of (adjMap.get(u) || [])) {
       const nd = d + w;
       if (nd < (dist.get(v) ?? Infinity)) {
         dist.set(v, nd);
-        prev.set(v, u);
+        prev.set(v, { from: u, w, edgePts });
         pq.push([nd, v]);
       }
     }
@@ -650,7 +668,7 @@ function frame() {
     ctx.restore();
   }
 
-  // 8. Distance measurement highlight path
+  // 8. Distance measurement highlight path (exact curved rails + start/transfer/goal station rings!)
   if (measurePathPts && measurePathPts.length >= 2) {
     ctx.save();
     ctx.lineCap = 'round';
@@ -660,13 +678,44 @@ function frame() {
       const sx = w2sX(x), sy = w2sZ(z);
       if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
     });
-    ctx.strokeStyle = 'rgba(13, 17, 23, 0.88)';
-    ctx.lineWidth = 6.5;
-    ctx.stroke();
-    ctx.strokeStyle = '#22c55e';
-    ctx.lineWidth = 3.5;
-    ctx.setLineDash([10, 6]);
-    ctx.stroke();
+    if (measureIsRail) {
+      ctx.strokeStyle = 'rgba(34, 197, 94, 0.28)';
+      ctx.lineWidth = 12;
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(13, 17, 23, 0.90)';
+      ctx.lineWidth = 7.5;
+      ctx.stroke();
+      ctx.strokeStyle = '#4ade80';
+      ctx.lineWidth = 4.2;
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = 'rgba(13, 17, 23, 0.88)';
+      ctx.lineWidth = 6.5;
+      ctx.stroke();
+      ctx.strokeStyle = '#4ade80';
+      ctx.lineWidth = 3.2;
+      ctx.setLineDash([10, 6]);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  if (measureViaStations.length >= 2) {
+    ctx.save();
+    for (let i = 0; i < measureViaStations.length; i++) {
+      const st = measureViaStations[i];
+      const sx = w2sX(st.cx), sy = w2sZ(st.cz);
+      const isStart = i === 0;
+      const isEnd = i === measureViaStations.length - 1;
+      const col = isStart ? '#22c55e' : (isEnd ? '#f43f5e' : '#facc15');
+      const r = (isStart || isEnd) ? 8.5 : 6.5;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(13, 17, 23, 0.72)';
+      ctx.fill();
+      ctx.lineWidth = 2.6;
+      ctx.strokeStyle = col;
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -886,6 +935,8 @@ function showRouteDetail(rIdx) {
   if (!rt) return;
   highlightedRoute = rt;
   measurePathPts = null;
+  measureIsRail = false;
+  measureViaStations = [];
   openPanel('routes');
 
   let html = `
@@ -982,11 +1033,14 @@ function recalcMeasure() {
   const b = stationByKey.get(selTo.value);
   if (!a || !b) {
     measurePathPts = null;
-    mResult.innerHTML = '<div class="sp-empty">起点駅と終点駅を選ぶと、直線距離と線路経由の最短距離を計算します。</div>';
+    measureIsRail = false;
+    measureViaStations = [];
+    mResult.innerHTML = '<div class="sp-empty">起点駅と終点駅を選ぶと、直線距離と線路経由の最短距離を計算し、経路をマップ上にハイライトします。</div>';
     scheduleRender();
     return;
   }
 
+  highlightedRoute = null;
   const straight = Math.hypot(b.cx - a.cx, b.cz - a.cz);
   let railHtml = '';
   if (a.kind === b.kind) {
@@ -994,21 +1048,45 @@ function recalcMeasure() {
     const stList = a.kind === 'mtr' ? mtrStations : createStations;
     const sp = shortestStationPath(adjMap, a.id, b.id);
     if (sp) {
-      measurePathPts = sp.path.map((id) => [stList[id].cx, stList[id].cz]);
-      const viaNames = sp.path.map((id) => escHtml(stList[id].shortName)).join(' → ');
+      measureViaStations = sp.path.map((id) => stList[id]).filter(Boolean);
+      measurePathPts = (sp.pts && sp.pts.length >= 2)
+        ? sp.pts
+        : measureViaStations.map((st) => [st.cx, st.cz]);
+      measureIsRail = true;
+      let cum = 0;
+      const legRows = sp.path.map((id, i) => {
+        const st = stList[id];
+        const dotCol = i === 0 ? '#22c55e' : (i === sp.path.length - 1 ? '#f43f5e' : '#facc15');
+        let hopText = '起点';
+        if (i > 0) {
+          const ld = sp.legs[i - 1]?.dist || 0;
+          cum += ld;
+          hopText = `+${fmtDistShort(ld)} / 計${fmtDistShort(cum)}`;
+        }
+        return `<div class="stop-row" data-jump-key="${st.key}">
+          <span class="stop-dot" style="background:${dotCol}"></span>
+          <span>${escHtml(st.shortName)}</span>
+          <span class="stop-hop">${hopText}</span>
+        </div>`;
+      }).join('');
       railHtml = `
         <div class="m-box">
           <div class="sp-sec-h">線路経由 最短距離 (${a.kind.toUpperCase()} / 実カーブ長)</div>
           <div class="m-big ${a.kind === 'create' ? 'purple' : ''}">${fmtDist(sp.dist)}</div>
-          <div class="m-via">経由 (${sp.path.length}駅): ${viaNames}</div>
+          <div class="sp-sec-h" style="margin-top:8px">計測経路 (${sp.path.length}駅・マップ上にハイライト中)</div>
+          <div>${legRows}</div>
         </div>
       `;
     } else {
       measurePathPts = [[a.cx, a.cz], [b.cx, b.cz]];
+      measureIsRail = false;
+      measureViaStations = [a, b];
       railHtml = `<div class="m-box"><div class="sp-sec-h">線路経由</div><div class="sp-empty">同一線路網では接続されていません（直線のみ表示）</div></div>`;
     }
   } else {
     measurePathPts = [[a.cx, a.cz], [b.cx, b.cz]];
+    measureIsRail = false;
+    measureViaStations = [a, b];
     railHtml = `<div class="m-box"><div class="sp-sec-h">線路経由</div><div class="sp-empty">MTR と Create 間のため直線距離を表示しています</div></div>`;
   }
 
@@ -1021,11 +1099,31 @@ function recalcMeasure() {
     </div>
   `;
 
-  // Fit both stations into view
-  camX = (a.cx + b.cx) * 0.5;
-  camZ = (a.cz + b.cz) * 0.5;
-  const span = Math.max(400, Math.abs(b.cx - a.cx), Math.abs(b.cz - a.cz));
-  scale = Math.max(0.02, Math.min(1.1, (Math.min(viewW, viewH) * 0.55) / span));
+  mResult.querySelectorAll('[data-jump-key]').forEach((el) => {
+    el.onclick = () => {
+      const st = stationByKey.get(el.dataset.jumpKey);
+      if (st) {
+        camX = st.cx;
+        camZ = st.cz;
+        if (scale < 0.7) scale = 0.9;
+        updateHash();
+        scheduleRender();
+      }
+    };
+  });
+
+  // Fit entire highlighted route (including curves & detours!) into view
+  let x0 = Math.min(a.cx, b.cx), x1 = Math.max(a.cx, b.cx);
+  let z0 = Math.min(a.cz, b.cz), z1 = Math.max(a.cz, b.cz);
+  if (measurePathPts) {
+    for (const [x, z] of measurePathPts) {
+      if (x < x0) x0 = x; if (x > x1) x1 = x;
+      if (z < z0) z0 = z; if (z > z1) z1 = z;
+    }
+  }
+  camX = (x0 + x1) * 0.5;
+  camZ = (z0 + z1) * 0.5;
+  scale = Math.max(0.02, Math.min(1.1, Math.min((viewW * 0.62) / Math.max(350, x1 - x0), (viewH * 0.72) / Math.max(350, z1 - z0))));
   updateHash();
   scheduleRender();
 }

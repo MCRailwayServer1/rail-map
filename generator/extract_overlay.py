@@ -380,49 +380,86 @@ def simplify_polyline_2d(pts, min_dist=0.35, sin_tol=0.012):
     return out
 
 
-def build_station_adjacency(rail_adj, station_nodes_map):
-    """Condense a full rail graph into a compact station-to-station adjacency list.
+def build_station_adjacency(rail_adj, edge_pts, station_nodes_map, station_centers, node_pos):
+    """Condense a full rail graph into a compact station-to-station adjacency list with curved geometry.
 
-    Runs Dijkstra from each station's rail nodes, stopping expansion through other stations
-    so direct neighboring stations are connected by their exact shortest track distance.
+    Seeds each station's rail nodes by their distance to the station center and adds the destination
+    center offset on arrival, guaranteeing exact center-to-center track lengths (always >= straight
+    distance even across multi-station transfers!) plus exact curved polylines for highlighting.
     """
     node_to_stations = {}
     for sid, nodes in station_nodes_map.items():
         for n in nodes:
             node_to_stations.setdefault(n, []).append(sid)
 
-    st_edges = {}  # (min_sid, max_sid) -> min_dist
+    st_edges = {}  # (min_sid, max_sid) -> (min_dist, pts_from_min_to_max)
     for sid, starts in station_nodes_map.items():
         if not starts:
             continue
+        cx, cz = station_centers[sid]
         dist = {}
+        prev = {}
         pq = []
         for s in starts:
             if s in rail_adj:
-                dist[s] = 0.0
-                heapq.heappush(pq, (0.0, s))
+                sx, sz = node_pos(s)
+                d0 = math.hypot(sx - cx, sz - cz)
+                if d0 < dist.get(s, 1e18):
+                    dist[s] = d0
+                    prev[s] = None
+                    heapq.heappush(pq, (d0, s))
+
         while pq:
             d, u = heapq.heappop(pq)
             if d > dist.get(u, 1e18):
                 continue
             owners = node_to_stations.get(u)
             hit_other = False
-            if owners and d > 0:
+            if owners:
+                ux, uz = node_pos(u)
                 for oid in owners:
                     if oid != sid:
-                        hit_other = True
+                        if u not in starts:
+                            hit_other = True
+                        ocx, ocz = station_centers[oid]
+                        total_d = d + math.hypot(ux - ocx, uz - ocz)
                         key = (sid, oid) if sid < oid else (oid, sid)
-                        if d < st_edges.get(key, 1e18):
-                            st_edges[key] = d
+                        if total_d < st_edges.get(key, (1e18, None))[0]:
+                            # Reconstruct curved rail polyline from sid -> oid
+                            npath = []
+                            cur = u
+                            while cur is not None:
+                                npath.append(cur)
+                                cur = prev.get(cur)
+                            npath.reverse()
+                            pts = [[round(cx, 1), round(cz, 1)]]
+                            if len(npath) == 1:
+                                pts.append([round(ux, 1), round(uz, 1)])
+                            else:
+                                for k in range(len(npath) - 1):
+                                    ep = edge_pts.get((npath[k], npath[k + 1]))
+                                    if ep:
+                                        pts.extend(ep)
+                                    else:
+                                        ax, az = node_pos(npath[k])
+                                        bx, bz = node_pos(npath[k + 1])
+                                        pts.append([round(ax, 1), round(az, 1)])
+                                        pts.append([round(bx, 1), round(bz, 1)])
+                            pts.append([round(ocx, 1), round(ocz, 1)])
+                            pts = simplify_polyline_2d(pts, min_dist=0.5, sin_tol=0.015)
+                            if sid > oid:
+                                pts = pts[::-1]
+                            st_edges[key] = (total_d, pts)
             if hit_other:
                 continue  # Don't route past an intermediate station
             for v, w in rail_adj.get(u, ()):
                 nd = d + w
                 if nd < dist.get(v, 1e18):
                     dist[v] = nd
+                    prev[v] = u
                     heapq.heappush(pq, (nd, v))
 
-    return [[a, b, round(d, 1)] for (a, b), d in sorted(st_edges.items())]
+    return [[a, b, round(d, 1), pts] for (a, b), (d, pts) in sorted(st_edges.items())]
 
 
 def main():
@@ -590,7 +627,10 @@ def main():
         ys = mtr_station_ys[s["id"]]
         s["cy"] = round(sum(ys) / len(ys)) if ys else 70
 
-    mtr_station_graph = build_station_adjacency(mtr_adj, mtr_station_nodes)
+    mtr_station_centers = {s["id"]: (s["cx"], s["cz"]) for s in stations}
+    mtr_station_graph = build_station_adjacency(
+        mtr_adj, mtr_edge_pts, mtr_station_nodes, mtr_station_centers, lambda n: (n[0], n[2])
+    )
 
     # 4. MTR Routes with per-hop inter-station distances (trackDist + straightDist + cumTrackDist!)
     routes = []
@@ -751,6 +791,7 @@ def main():
                 return 0  # standard gauge
 
             create_adj = {}  # (rawX, rawY, rawZ) -> [(v, arc_len), ...]
+            create_edge_pts = {}  # (k1, k2) -> [[x, z], ...]
             edge_gauge = {}  # (k1, k2) -> gauge
             create_gauge_counts = {"standard": 0, "monorail": 0, "narrow": 0, "wide": 0}
             gauge_names = ("standard", "monorail", "narrow", "wide")
@@ -784,6 +825,9 @@ def main():
                             pts, arc = tessellate_create_curve(ed, c1, c2)
                             create_adj.setdefault(k1, []).append((k2, arc))
                             create_adj.setdefault(k2, []).append((k1, arc))
+                            cpts2d = [[round(p[0], 1), round(p[2], 1)] for p in pts]
+                            create_edge_pts[(k1, k2)] = cpts2d
+                            create_edge_pts[(k2, k1)] = cpts2d[::-1]
                             for k in range(len(pts) - 1):
                                 ax, ay, az = pts[k]
                                 bx, by, bz = pts[k + 1]
@@ -840,7 +884,10 @@ def main():
                 })
                 create_st_nodes[idx] = grp["nodes"]
 
-            create_station_graph = build_station_adjacency(create_adj, create_st_nodes)
+            create_station_centers = {s["id"]: (s["cx"], s["cz"]) for s in create_stations}
+            create_station_graph = build_station_adjacency(
+                create_adj, create_edge_pts, create_st_nodes, create_station_centers, lambda n: (n[0] * 0.5, n[2] * 0.5)
+            )
         except Exception as e:
             print(f"[extract_overlay] Warning reading create_tracks.dat: {e}", flush=True)
 
