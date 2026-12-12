@@ -132,133 +132,211 @@ class HeightmapCache:
         return 0  # surface
 
 
-def tessellate_mtr_rail(x1, y1, z1, ang1, x2, y2, z2, ang2, shape):
-    """Tessellate an MTR4 rail segment into smooth (x, y, z) points + total arc length.
+MTR_ANGLE_DEG = {
+    "E": 0.0, "SEE": 22.5, "SE": 45.0, "SSE": 67.5,
+    "S": 90.0, "SSW": 112.5, "SW": 135.0, "SWW": 157.5,
+    "W": -180.0, "NWW": -157.5, "NW": -135.0, "NNW": -112.5,
+    "N": -90.0, "NNE": -67.5, "NE": -45.0, "NEE": -22.5,
+}
+MTR_ANGLE_ORDER = ["E", "SEE", "SE", "SSE", "S", "SSW", "SW", "SWW", "W", "NWW", "NW", "NNW", "N", "NNE", "NE", "NEE"]
+MTR_ANGLE_IDX = {name: i for i, name in enumerate(MTR_ANGLE_ORDER)}
 
-    Uses MTR4's exact tangent + circular-arc geometry for single-bend turns,
-    cubic Hermite/Bezier for S-curves/TWO_RADII, and straight line when collinear.
+
+def _mtr_angle_props(idx):
+    idx = idx % 16
+    deg = MTR_ANGLE_DEG[MTR_ANGLE_ORDER[idx]]
+    rad = math.radians(deg)
+    return idx, rad, math.sin(rad), math.cos(rad), math.tan(rad), math.tan(rad * 0.5)
+
+
+def _mtr_t_bounds(x, h, z, k, r, t_start=None, reverse=False):
+    t = math.atan2(z - k, x - h) * r
+    if t_start is not None:
+        if t < t_start and not reverse:
+            return t + 2.0 * math.pi * r
+        if t > t_start and reverse:
+            return t - 2.0 * math.pi * r
+    return t
+
+
+def _mtr_pos_xz(h, k, r, t, is_straight):
+    if is_straight:
+        r_term = 0.0 if (abs(h) >= 0.5 and abs(k) >= 0.5) else r
+        return (h * t + k * r_term + 0.5, k * t + h * r + 0.5)
+    return (h + r * math.cos(t / r) + 0.5, k + r * math.sin(t / r) + 0.5)
+
+
+def tessellate_mtr_rail(x1, y1, z1, ang1, x2, y2, z2, ang2, shape):
+    """Exact port of MTR4 org.mtr.core.data.RailMath horizontal curve geometry + smooth vertical slope.
+
+    Handles collinear straights, parallel S-curves (two tangent circular arcs),
+    straight+arc, and arc+straight identically for QUADRATIC and TWO_RADII rails.
     """
-    # Center of block (+0.5)
     p1x, p1z = x1 + 0.5, z1 + 0.5
     p2x, p2z = x2 + 0.5, z2 + 0.5
-    dx, dz = p2x - p1x, p2z - p1z
+    dx, dz = float(x2 - x1), float(z2 - z1)
     dist = math.hypot(dx, dz)
     if dist < 1.0 or shape == "CABLE":
         return [(p1x, y1, p1z), (p2x, y2, p2z)], math.hypot(dist, y2 - y1)
 
-    t1 = MTR_ANGLE_VEC.get(ang1)
-    t2 = MTR_ANGLE_VEC.get(ang2)
-    if not t1 or not t2:
+    if ang1 not in MTR_ANGLE_IDX or ang2 not in MTR_ANGLE_IDX:
         return [(p1x, y1, p1z), (p2x, y2, p2z)], math.hypot(dist, y2 - y1)
 
-    t1x, t1z = t1
-    t2x, t2z = t2  # points inward from p2 toward p1
+    idx1, rad1, sin1, cos1, _, _ = _mtr_angle_props(MTR_ANGLE_IDX[ang1])
+    idx2, rad2, sin2, cos2, _, _ = _mtr_angle_props(MTR_ANGLE_IDX[ang2])
 
-    # Check collinear straight rail: cross(p2-p1, t1) ~ 0 and t1 == -t2
-    det = t1x * (-t2z) - t1z * (-t2x)  # cross(t1, -t2) = cross(t2, t1)
-    cross_line = abs(dx * t1z - dz * t1x)
-    dot_dir = t1x * (-t2x) + t1z * (-t2z)
-    if abs(det) < 1e-6 and dot_dir > 0.999 and cross_line < 0.25:
-        # Straight rail; subdivide only if very long so underground transitions stay crisp
-        n_sub = max(1, min(16, int(dist / 24)))
-        pts = [
-            (p1x + dx * (i / n_sub), y1 + (y2 - y1) * (i / n_sub), p1z + dz * (i / n_sub))
-            for i in range(n_sub + 1)
-        ]
-        return pts, math.hypot(dist, y2 - y1)
+    # Vector(x2-x1, 0, z2-z1).rotateY(angle1.angleRadians)
+    vec_x = dx * cos1 + dz * sin1
+    vec_z = dz * cos1 - dx * sin1
 
-    # Case 1: Non-parallel tangents -> check single-bend circular arc + straight extension (MTR4 RailMath)
-    # Solve p1 + u * t1 = p2 + v * t2  =>  u * t1 - v * t2 = p2 - p1
-    denom = t1x * (-t2z) - t1z * (-t2x)
-    if abs(denom) > 1e-5 and shape != "TWO_RADII":
-        u = (dx * (-t2z) - dz * (-t2x)) / denom
-        v = (t1x * dz - t1z * dx) / denom
-        if u > 0.5 and v > 0.5 and max(u, v) < dist * 6.0:
-            m = min(u, v)
-            ix = p1x + u * t1x
-            iz = p1z + u * t1z
-            ax = ix - m * t1x
-            az = iz - m * t1z
-            bx = ix - m * t2x
-            bz = iz - m * t2z
+    h1 = k1 = r1 = t_start1 = t_end1 = 0.0
+    h2 = k2 = r2 = t_start2 = t_end2 = 0.0
+    rev1 = rev2 = False
+    st1 = st2 = True
+    valid = True
+    EPS = 1e-4
 
-            # Compute circular arc tangent to t1 at A and (-t2) at B
-            # Outward travel direction at B is (-t2x, -t2z)
-            # Half-angle between t1 and -t2:
-            cos_turn = max(-1.0, min(1.0, t1x * (-t2x) + t1z * (-t2z)))
-            turn_angle = math.acos(cos_turn)
-            if turn_angle > 1e-4:
-                # Radius R = m / tan(turn_angle / 2)
-                r = m / math.tan(turn_angle * 0.5)
-                # Left/right normal from t1 toward B
-                cross_turn = t1x * (-t2z) - t1z * (-t2x)
-                sign = 1.0 if cross_turn > 0 else -1.0
-                # Perpendicular to t1 pointing toward circle center
-                nx = -t1z * sign
-                nz = t1x * sign
-                cx = ax + nx * r
-                cz = az + nz * r
-                a_start = math.atan2(az - cz, ax - cx)
-                a_end = math.atan2(bz - cz, bx - cx)
-                da = a_end - a_start
-                # Wrap da to match sign and magnitude = turn_angle
-                while da > math.pi: da -= 2 * math.pi
-                while da < -math.pi: da += 2 * math.pi
+    if (idx1 % 8) == (idx2 % 8):
+        # Parallel angles
+        if abs(vec_z) < EPS:
+            # Pure straight rail
+            h1, k1 = cos1, sin1
+            if abs(h1) >= 0.5 and abs(k1) >= 0.5:
+                r1 = (h1 * z1 - k1 * x1) / h1 / h1
+                t_start1 = x1 / h1
+                t_end1 = x2 / h1
+            else:
+                _, _, _, cos2a, _, _ = _mtr_angle_props(idx1 + idx1)
+                r1 = (h1 * z1 - k1 * x1) / cos2a
+                t_start1 = (h1 * x1 - k1 * z1) / cos2a
+                t_end1 = (h1 * x2 - k1 * z2) / cos2a
+            rev1 = t_start1 > t_end1
+            st1 = st2 = True
+        elif abs(vec_x) > EPS:
+            # Parallel S-curve: two equal-radius tangent circular arcs meeting at midpoint
+            rad_signed = (vec_z * vec_z + vec_x * vec_x) / (4.0 * vec_z)
+            r1 = r2 = abs(rad_signed)
+            h1 = x1 - rad_signed * sin1
+            k1 = z1 + rad_signed * cos1
+            h2 = x2 - rad_signed * sin2
+            k2 = z2 + rad_signed * cos2
+            rev1 = (vec_z < 0) != (vec_x < 0)
+            rev2 = not rev1
+            t_start1 = _mtr_t_bounds(x1, h1, z1, k1, r1)
+            t_end1 = _mtr_t_bounds(x1 + dx * 0.5, h1, z1 + dz * 0.5, k1, r1, t_start1, rev1)
+            t_start2 = _mtr_t_bounds(x1 + dx * 0.5, h2, z1 + dz * 0.5, k2, r2)
+            t_end2 = _mtr_t_bounds(x2, h2, z2, k2, r2, t_start2, rev2)
+            st1 = st2 = False
+        else:
+            valid = False
+    else:
+        # Non-parallel angles: straight+arc or arc+straight
+        n_idx1 = (idx1 + 8) % 16 if vec_x < -EPS else idx1
+        n_idx2 = (idx2 + 8) % 16 if (cos2 * dx + sin2 * dz) < -EPS else idx2
+        _, _, nsin1, ncos1, _, _ = _mtr_angle_props(n_idx1)
+        _, _, nsin2, ncos2, _, _ = _mtr_angle_props(n_idx2)
+        ang_to_end = math.atan2(vec_z, vec_x)
+        d_idx, d_rad, d_sin, d_cos, d_tan, d_htan = _mtr_angle_props(n_idx2 - n_idx1)
+        sgn_a = 1.0 if ang_to_end > 0 else (-1.0 if ang_to_end < 0 else 0.0)
+        sgn_d = 1.0 if d_rad > 0 else (-1.0 if d_rad < 0 else 0.0)
+        if sgn_a == sgn_d and sgn_a != 0.0:
+            abs_a = abs(ang_to_end)
+            if abs_a - abs(d_rad * 0.5) < EPS:
+                # Segment 1: straight along n_idx1, Segment 2: circular arc to p2
+                c_len = abs(vec_z / d_htan)
+                s_len = vec_x - c_len
+                xm = x1 + s_len * ncos1
+                zm = z1 + s_len * nsin1
+                h1, k1 = ncos1, nsin1
+                if abs(h1) >= 0.5 and abs(k1) >= 0.5:
+                    r1 = (h1 * z1 - k1 * x1) / h1 / h1
+                    t_start1 = x1 / h1
+                    t_end1 = xm / h1
+                else:
+                    _, _, _, cos2a, _, _ = _mtr_angle_props(n_idx1 + n_idx1)
+                    r1 = (h1 * z1 - k1 * x1) / cos2a
+                    t_start1 = (h1 * x1 - k1 * z1) / cos2a
+                    t_end1 = (h1 * xm - k1 * zm) / cos2a
+                st1 = True
+                rev1 = t_start1 > t_end1
 
-                arc_len = abs(r * da)
-                len1 = max(0.0, u - m)
-                len2 = max(0.0, v - m)
-                total_xz = len1 + arc_len + len2
+                r_signed = vec_z / (1.0 - d_cos)
+                r2 = abs(r_signed)
+                h2 = xm - r_signed * nsin1
+                k2 = zm + r_signed * ncos1
+                rev2 = vec_z < 0
+                t_start2 = _mtr_t_bounds(xm, h2, zm, k2, r2)
+                t_end2 = _mtr_t_bounds(x2, h2, z2, k2, r2, t_start2, rev2)
+                st2 = False
+            elif abs_a - abs(d_rad) < EPS:
+                # Segment 1: circular arc from p1, Segment 2: straight along n_idx2
+                ux = vec_x - vec_z / d_tan
+                lx = ux * (1.0 + d_cos)
+                lz = ux * d_sin
+                xm = x1 + lx * ncos1 - lz * nsin1
+                zm = z1 + lx * nsin1 + lz * ncos1
 
-                raw_pts = []
-                if len1 > 0.5:
-                    s1 = max(1, min(8, int(len1 / 24)))
-                    for i in range(s1):
-                        f = i / s1
-                        raw_pts.append((p1x + (ax - p1x) * f, p1z + (az - p1z) * f, len1 * f))
-                arc_steps = max(4, min(20, int(arc_len / 5) + 1))
-                for i in range(arc_steps + 1):
-                    f = i / arc_steps
-                    ang = a_start + da * f
-                    raw_pts.append((cx + r * math.cos(ang), cz + r * math.sin(ang), len1 + arc_len * f))
-                if len2 > 0.5:
-                    s2 = max(1, min(8, int(len2 / 24)))
-                    for i in range(1, s2 + 1):
-                        f = i / s2
-                        raw_pts.append((bx + (p2x - bx) * f, bz + (p2z - bz) * f, len1 + arc_len + len2 * f))
+                r_signed = ux / d_htan
+                r1 = abs(r_signed)
+                h1 = x1 - r_signed * nsin1
+                k1 = z1 + r_signed * ncos1
+                st1 = False
+                rev1 = vec_z < 0
+                t_start1 = _mtr_t_bounds(x1, h1, z1, k1, r1)
+                t_end1 = _mtr_t_bounds(xm, h1, zm, k1, r1, t_start1, rev1)
 
-                pts = []
-                for px, pz, s_dist in raw_pts:
-                    frac = s_dist / total_xz if total_xz > 0 else 0.0
-                    # Smoothstep Y slope matches MTR vertical cosine ease
-                    yf = 0.5 - 0.5 * math.cos(math.pi * frac)
-                    pts.append((px, y1 + (y2 - y1) * yf, pz))
-                return pts, math.hypot(total_xz, y2 - y1)
+                h2, k2 = ncos2, nsin2
+                if abs(h2) >= 0.5 and abs(k2) >= 0.5:
+                    r2 = (h2 * zm - k2 * xm) / h2 / h2
+                    t_start2 = xm / h2
+                    t_end2 = x2 / h2
+                else:
+                    _, _, _, cos2b, _, _ = _mtr_angle_props(n_idx2 + n_idx2)
+                    r2 = (h2 * zm - k2 * xm) / cos2b
+                    t_start2 = (h2 * xm - k2 * zm) / cos2b
+                    t_end2 = (h2 * x2 - k2 * z2) / cos2b
+                st2 = True
+                rev2 = t_start2 > t_end2
+            else:
+                valid = False
+        else:
+            valid = False
 
-    # Case 2: S-curve / TWO_RADII / fallback smooth cubic Bezier using exact endpoint tangents
-    h = dist * 0.42
-    c1x, c1z = p1x + t1x * h, p1z + t1z * h
-    c2x, c2z = p2x + t2x * h, p2z + t2z * h
-    steps = max(6, min(20, int(dist / 6)))
-    pts = []
-    arc = 0.0
-    prev = None
-    for i in range(steps + 1):
-        t = i / steps
-        mt = 1.0 - t
-        b0 = mt * mt * mt
-        b1 = 3 * mt * mt * t
-        b2 = 3 * mt * t * t
-        b3 = t * t * t
-        px = b0 * p1x + b1 * c1x + b2 * c2x + b3 * p2x
-        pz = b0 * p1z + b1 * c1z + b2 * c2z + b3 * p2z
-        yf = 0.5 - 0.5 * math.cos(math.pi * t)
-        py = y1 + (y2 - y1) * yf
-        if prev is not None:
-            arc += math.sqrt((px - prev[0]) ** 2 + (py - prev[1]) ** 2 + (pz - prev[2]) ** 2)
-        prev = (px, py, pz)
-        pts.append(prev)
-    return pts, arc
+    len1 = abs(t_end1 - t_start1)
+    len2 = abs(t_end2 - t_start2)
+    total_xz = len1 + len2
+
+    if not valid or total_xz < 1e-3 or total_xz > dist * 8.0:
+        # Degenerate fallback: straight line
+        return [(p1x, y1, p1z), (p2x, y2, p2z)], math.hypot(dist, y2 - y1)
+
+    def eval_pt(d):
+        if d <= len1:
+            t = t_start1 + (-d if rev1 else d)
+            px, pz = _mtr_pos_xz(h1, k1, r1, t, st1)
+        else:
+            d2 = d - len1
+            t = t_start2 + (-d2 if rev2 else d2)
+            px, pz = _mtr_pos_xz(h2, k2, r2, t, st2)
+        frac = d / total_xz if total_xz > 0 else 0.0
+        yf = 0.5 - 0.5 * math.cos(math.pi * frac)
+        return (px, y1 + (y2 - y1) * yf, pz)
+
+    # Sample straight segments sparsely and curved arcs finely (~4-5 blocks per step)
+    sample_ds = [0.0]
+    if len1 > 0.1:
+        n1 = max(1, min(12, int(len1 / 24))) if st1 else max(4, min(28, int(len1 / 4.5) + 1))
+        for i in range(1, n1 + 1):
+            sample_ds.append(len1 * (i / n1))
+    if len2 > 0.1:
+        n2 = max(1, min(12, int(len2 / 24))) if st2 else max(4, min(28, int(len2 / 4.5) + 1))
+        for i in range(1, n2 + 1):
+            sample_ds.append(len1 + len2 * (i / n2))
+    if sample_ds[-1] < total_xz - 1e-6:
+        sample_ds.append(total_xz)
+
+    pts = [eval_pt(d) for d in sample_ds]
+    return pts, math.hypot(total_xz, y2 - y1)
 
 
 def dijkstra_dist(adj, start_nodes, target_nodes_set):
