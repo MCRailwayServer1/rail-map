@@ -7,13 +7,19 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=20';
+import { RailMap3D } from './view3d.js?v=21';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
 const hudCoords = document.getElementById('hud-coords');
 const liveBadge = document.getElementById('live-badge');
+const scaleLabelEl = document.getElementById('scale-label');
+const scaleLineEl = document.getElementById('scale-line');
+const scaleBarEl = document.getElementById('scale-bar');
+const compassBtn = document.getElementById('compass-btn');
+const compassRoseEl = document.getElementById('compass-rose');
+const compassDirEl = document.getElementById('compass-dir');
 const fmtBadge = document.getElementById('fmt-badge');
 const searchInput = document.getElementById('station-search');
 const searchResults = document.getElementById('search-results');
@@ -123,7 +129,53 @@ const layers = {
 let dirty = true;
 let rafId = 0;
 let _last3dHlSig = '';
+let _lastScaleSig = '';
+let _lastCompassSig = '';
 const HUD_3D_HINT = '左ドラッグ/1本指:回転  右ドラッグ/2本指:移動  ホイール/ピンチ:拡縮 | 駅・列車クリックで詳細';
+const SCALE_STEPS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000];
+const CARDINAL_EN = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+const CARDINAL_JA = ['北', '北東', '東', '南東', '南', '南西', '西', '北西'];
+
+function updateScaleBar(pxPerBlock, is3d = false) {
+  if (!scaleLabelEl || !scaleLineEl || !Number.isFinite(pxPerBlock) || pxPerBlock <= 0) return;
+  const maxPx = window.innerWidth <= 760 ? 96 : 136;
+  let chosen = SCALE_STEPS[0];
+  for (let i = 0; i < SCALE_STEPS.length; i++) {
+    const s = SCALE_STEPS[i];
+    if (s * pxPerBlock <= maxPx) chosen = s;
+    else break;
+  }
+  const barPx = Math.max(24, Math.round(chosen * pxPerBlock));
+  const label = chosen >= 1000 ? `${chosen / 1000} km` : `${chosen} m`;
+  const sig = `${barPx}|${label}|${is3d ? 1 : 0}`;
+  if (sig === _lastScaleSig) return;
+  _lastScaleSig = sig;
+  scaleLabelEl.textContent = is3d ? `~${label}` : label;
+  scaleLineEl.style.width = `${barPx}px`;
+  if (scaleBarEl) {
+    scaleBarEl.title = is3d
+      ? `画面中央付近の縮尺: 約 ${label} (1ブロック = 1m)`
+      : `縮尺: ${label} = ${barPx}px (1ブロック = 1m)`;
+  }
+}
+
+function updateCompass(yawRad = 0, is3d = false) {
+  if (!compassRoseEl || !compassDirEl) return;
+  const deg = Math.round(((yawRad * 180) / Math.PI) * 2) / 2;
+  // Look direction bearing clockwise from North (-Z): bearing = -yaw
+  const bearing = (((-yawRad * 180) / Math.PI) % 360 + 360) % 360;
+  const idx = Math.round(bearing / 45) % 8;
+  const sig = `${deg}|${idx}|${is3d ? 1 : 0}`;
+  if (sig === _lastCompassSig) return;
+  _lastCompassSig = sig;
+  compassRoseEl.style.transform = `rotate(${deg}deg)`;
+  compassDirEl.textContent = CARDINAL_EN[idx];
+  if (compassBtn) {
+    compassBtn.title = is3d
+      ? `上方向: ${CARDINAL_JA[idx]} (${CARDINAL_EN[idx]} / ${Math.round(bearing)}°) — クリックで北を上にする`
+      : `上方向: 北 (N / -Z) | 右: 東 (E / +X)`;
+  }
+}
 
 function sync3dHighlight(force = false) {
   if (!view3d) return;
@@ -1096,6 +1148,9 @@ function frame() {
   if (!dirty) return;
   dirty = false;
   if (view3d && view3d.active) return;
+
+  updateScaleBar(scale, false);
+  updateCompass(0, false);
 
   ctx.fillStyle = '#0d1117';
   ctx.fillRect(0, 0, viewW, viewH);
@@ -3026,12 +3081,26 @@ document.getElementById('btn-zout').onclick = () => {
   scale = Math.max(0.008, scale / 1.45); updateHash(); scheduleRender();
 };
 document.getElementById('btn-fit').onclick = fitWorld;
+if (compassBtn) {
+  compassBtn.onclick = () => {
+    if (view3d && view3d.active) {
+      view3d.setNorthUp();
+      showToast('方角を北 (N) 上に合わせました');
+    } else {
+      showToast('2Dマップは常に北 (N / -Z) が上です');
+    }
+  };
+}
 
 // 3D WebGL Orbit View wiring (unified topbar, side panel, search & click interactions!)
 function ensureView3d() {
   if (view3d) return view3d;
   try {
     view3d = new RailMap3D(document.getElementById('view3d-overlay'), {
+      onCameraChange: ({ yaw, pxPerBlock }) => {
+        updateCompass(yaw, true);
+        updateScaleBar(pxPerBlock, true);
+      },
       onClickStation: (st) => {
         if (mapPickTarget) {
           applyMapPickStation(st);

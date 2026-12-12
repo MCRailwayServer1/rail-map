@@ -478,6 +478,11 @@ export class RailMap3D {
     this.scheduleRender();
   }
 
+  setNorthUp() {
+    this.yaw = 0;
+    this.scheduleRender();
+  }
+
   setYExag(val) {
     this.yExag = val;
     this.scheduleRender();
@@ -678,6 +683,10 @@ export class RailMap3D {
     const proj = mat4Perspective(Math.PI / 3.8, this.viewW / Math.max(1, this.viewH), 4.0, Math.max(12000, this.dist * 12));
     const view = mat4LookAt(ex, ey + tyLocal, ez, 0, tyLocal, 0);
     const mvp = mat4Mul(proj, view);
+
+    // Notify HUD scale bar & compass of current 3D heading and center-screen scale
+    const pxPerBlock = this.viewH / Math.max(1e-3, 2 * this.dist * Math.tan(Math.PI / 7.6));
+    this.callbacks.onCameraChange?.({ yaw: this.yaw, pitch: this.pitch, dist: this.dist, pxPerBlock });
 
     // 1. Subtle sea-level reference grid snapped to 512-block origin (controlled by グリッド toggle)
     if (this.showGrid && this.gridVbo) {

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Rail Map</title>
-  <link rel="stylesheet" href="/style.css?v=20">
+  <link rel="stylesheet" href="/style.css?v=21">
 </head>
 <body>
   <div id="app">
@@ -111,6 +111,17 @@
     </aside>
 
     <aside class="zoom-controls">
+      <div class="compass-wrap">
+        <button id="compass-btn" class="compass-btn" title="方角コンパス（3D時はクリックで北を上にする）">
+          <svg id="compass-rose" class="compass-rose" viewBox="0 0 36 36" width="32" height="32" aria-hidden="true">
+            <circle cx="18" cy="18" r="15.5" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
+            <polygon points="18,4 21.8,18 18,16.2 14.2,18" fill="#ef4444"/>
+            <polygon points="18,32 21.8,18 18,19.8 14.2,18" fill="#94a3b8"/>
+            <circle cx="18" cy="18" r="2" fill="#f8fafc"/>
+          </svg>
+        </button>
+        <span id="compass-dir" class="compass-dir" title="画面上方向の方角">N</span>
+      </div>
       <button id="btn-zin" class="zbtn" title="拡大 (+)">+</button>
       <button id="btn-zout" class="zbtn" title="縮小 (-)">−</button>
     </aside>
@@ -118,6 +129,10 @@
     <footer class="hud-bar">
       <div class="hud-left">
         <span id="live-badge" class="live-badge hidden">● LIVE</span>
+        <div id="scale-bar" class="scale-bar" title="縮尺（1ブロック = 1m）">
+          <span id="scale-label" class="scale-label">100 m</span>
+          <div id="scale-line" class="scale-line" style="width:80px"><span class="scale-mid"></span></div>
+        </div>
         <div id="hud-coords" class="hud-text">読込中...</div>
       </div>
       <div class="legend-inline">
@@ -142,6 +157,6 @@
 
     <div id="toast" class="toast hidden"></div>
   </div>
-  <script type="module" src="/app.js?v=20"></script>
+  <script type="module" src="/app.js?v=21"></script>
 </body>
 </html>
