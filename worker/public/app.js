@@ -7,8 +7,9 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=19';
+import { RailMap3D } from './view3d.js?v=20';
 
+const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
 const hudCoords = document.getElementById('hud-coords');
@@ -121,9 +122,43 @@ const layers = {
 
 let dirty = true;
 let rafId = 0;
+let _last3dHlSig = '';
+const HUD_3D_HINT = '左ドラッグ/1本指:回転  右ドラッグ/2本指:移動  ホイール/ピンチ:拡縮 | 駅・列車クリックで詳細';
+
+function sync3dHighlight(force = false) {
+  if (!view3d) return;
+  let segments = [];
+  if (measureHighlight?.segments?.length) {
+    segments = measureHighlight.segments;
+  } else if (highlightedRoute?.pts?.length >= 2) {
+    segments = [{ pts: highlightedRoute.pts, color: highlightedRoute.color || '#38bdf8' }];
+  }
+  const stKey = selectedStation?.key || '';
+  const trUid = selectedTrainUid || '';
+  const sig = `${stKey}|${trUid}|${measureHighlight ? 'm' + segments.length + ':' + (segments[0]?.pts?.length || 0) : ''}|${highlightedRoute ? (highlightedRoute.id || highlightedRoute.name) : ''}`;
+  if (!force && sig === _last3dHlSig) return;
+  _last3dHlSig = sig;
+  view3d.setHighlight({ segments, selectedStationKey: stKey || null, selectedTrainUid: trUid || null });
+}
+
+function focusWorld(x, z, { y = null, minScale = 0.95, dist3d = 280 } = {}) {
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+  camX = x;
+  camZ = z;
+  if (scale < minScale) scale = minScale;
+  if (view3d && view3d.active) {
+    view3d.focusOn(x, z, y, dist3d);
+  }
+  updateHash();
+}
+
 function scheduleRender() {
   dirty = true;
   if (!rafId) rafId = requestAnimationFrame(frame);
+  if (view3d && view3d.active) {
+    sync3dHighlight(false);
+    view3d.scheduleRender();
+  }
 }
 
 function showToast(msg) {
@@ -1060,6 +1095,7 @@ function frame() {
   rafId = 0;
   if (!dirty) return;
   dirty = false;
+  if (view3d && view3d.active) return;
 
   ctx.fillStyle = '#0d1117';
   ctx.fillRect(0, 0, viewW, viewH);
@@ -1451,10 +1487,7 @@ function selectLiveTrain(tr, panTo = false) {
   highlightedRoute = tr.route || null;
   measureHighlight = null;
   if (panTo) {
-    camX = tr.x;
-    camZ = tr.z;
-    if (scale < 0.75) scale = 1.05;
-    updateHash();
+    focusWorld(tr.x, tr.z, { y: tr.y, minScale: 1.05, dist3d: 220 });
   }
   openPanel('trains');
   scheduleRender();
@@ -1581,26 +1614,21 @@ function renderTrainTab() {
       document.getElementById('btn-follow-train').onclick = () => {
         followTrainUid = (followTrainUid === tr.uid) ? null : tr.uid;
         if (followTrainUid) {
-          camX = tr.x; camZ = tr.z;
-          if (scale < 0.7) scale = 1.05;
+          focusWorld(tr.x, tr.z, { y: tr.y, minScale: 1.05, dist3d: 200 });
         }
         renderTrainTab();
         scheduleRender();
       };
       document.getElementById('btn-center-train').onclick = () => {
-        camX = tr.x; camZ = tr.z;
-        if (scale < 0.75) scale = 1.05;
-        updateHash(); scheduleRender();
+        focusWorld(tr.x, tr.z, { y: tr.y, minScale: 1.05, dist3d: 200 });
+        scheduleRender();
       };
       const btnOpenRt = document.getElementById('btn-open-rt');
       if (btnOpenRt) btnOpenRt.onclick = () => { followTrainUid = null; showRouteDetail(Number(btnOpenRt.dataset.ridx)); };
       trainViewEl.querySelectorAll('.jr-stop-item').forEach((el) => {
         el.onclick = () => {
           followTrainUid = null;
-          camX = Number(el.dataset.tx);
-          camZ = Number(el.dataset.tz);
-          if (scale < 0.7) scale = 0.95;
-          updateHash();
+          focusWorld(Number(el.dataset.tx), Number(el.dataset.tz), { minScale: 0.95, dist3d: 260 });
           renderTrainTab();
           scheduleRender();
         };
@@ -1663,10 +1691,7 @@ function renderTrainTab() {
 function selectStation(st, panTo = false) {
   selectedStation = st;
   if (panTo) {
-    camX = st.cx;
-    camZ = st.cz;
-    if (scale < 0.85) scale = 1.1;
-    updateHash();
+    focusWorld(st.cx, st.cz, { y: st.cy, minScale: 1.1, dist3d: 260 });
   }
   renderStationInfo(st);
   openPanel('info');
@@ -1858,10 +1883,9 @@ function showRouteDetail(rIdx) {
   document.getElementById('btn-clear-route').onclick = () => { highlightedRoute = null; scheduleRender(); };
   routeList.querySelectorAll('.stop-row').forEach((el) => {
     el.onclick = () => {
-      camX = Number(el.dataset.x);
-      camZ = Number(el.dataset.z);
-      if (scale < 0.7) scale = 0.9;
-      updateHash();
+      const sid = el.dataset.sid !== '' ? Number(el.dataset.sid) : null;
+      const stObj = sid !== null ? mtrStations[sid] : null;
+      focusWorld(Number(el.dataset.x), Number(el.dataset.z), { y: stObj?.cy, minScale: 0.9, dist3d: 260 });
       scheduleRender();
     };
   });
@@ -1876,6 +1900,7 @@ function showRouteDetail(rIdx) {
     camX = (x0 + x1) * 0.5;
     camZ = (z0 + z1) * 0.5;
     scale = Math.max(0.02, Math.min(1.2, Math.min((viewW * 0.65) / Math.max(300, x1 - x0), (viewH * 0.75) / Math.max(300, z1 - z0))));
+    if (view3d && view3d.active) view3d.fitBounds(x0, z0, x1, z1);
     updateHash();
   }
   scheduleRender();
@@ -1998,6 +2023,7 @@ function startMapPick(target) {
   mapPickTarget = { ...target, reopenPanel: shouldHidePanel };
   if (shouldHidePanel) sidePanel.classList.add('hidden');
   canvas.classList.add('pick-mode');
+  view3d?.setPickMode(true);
   if (pickBannerText) pickBannerText.textContent = `📍 「${target.label}」を地図上でクリックしてください`;
   if (pickBanner) pickBanner.classList.remove('hidden');
   renderMeasurePickers();
@@ -2007,9 +2033,24 @@ function cancelMapPick(reopen = true) {
   const wasReopen = mapPickTarget?.reopenPanel;
   mapPickTarget = null;
   canvas.classList.remove('pick-mode');
+  view3d?.setPickMode(false);
   if (pickBanner) pickBanner.classList.add('hidden');
   if (reopen && wasReopen) openPanel('measure');
   renderMeasurePickers();
+}
+
+function applyMapPickStation(st) {
+  if (!mapPickTarget || !st) return false;
+  const tgt = mapPickTarget;
+  if (tgt.kind === 'from') measureFromKey = st.key;
+  else if (tgt.kind === 'to') measureToKey = st.key;
+  else if (tgt.kind === 'via' && tgt.idx !== undefined) measureVias[tgt.idx] = st.key;
+  measureDirectIdx = 0;
+  cancelMapPick(true);
+  openPanel('measure');
+  recalcMeasure();
+  showToast(`${tgt.label}: ${st.shortName}`);
+  return true;
 }
 
 function renderMeasurePickers() {
@@ -2352,6 +2393,7 @@ function fitViewportToHighlight(a, b, highlight) {
   camX = (x0 + x1) * 0.5;
   camZ = (z0 + z1) * 0.5;
   scale = Math.max(0.02, Math.min(1.1, Math.min((viewW * 0.62) / Math.max(350, x1 - x0), (viewH * 0.72) / Math.max(350, z1 - z0))));
+  if (view3d && view3d.active) view3d.fitBounds(x0, z0, x1, z1);
   updateHash();
 }
 
@@ -2725,9 +2767,8 @@ function recalcMeasure() {
     el.onclick = () => {
       const st = stationByKey.get(el.dataset.jumpKey);
       if (st) {
-        camX = st.cx; camZ = st.cz;
-        if (scale < 0.7) scale = 0.9;
-        updateHash(); scheduleRender();
+        focusWorld(st.cx, st.cz, { y: st.cy, minScale: 0.9, dist3d: 260 });
+        scheduleRender();
       }
     };
   });
@@ -2735,9 +2776,8 @@ function recalcMeasure() {
     el.onclick = () => {
       const [x, z] = el.dataset.jumpXy.split(',').map(Number);
       if (Number.isFinite(x) && Number.isFinite(z)) {
-        camX = x; camZ = z;
-        if (scale < 0.7) scale = 0.9;
-        updateHash(); scheduleRender();
+        focusWorld(x, z, { minScale: 0.9, dist3d: 260 });
+        scheduleRender();
       }
     };
   });
@@ -2919,15 +2959,7 @@ function endPointer(e) {
       const st = findStationAtScreen(e.clientX, e.clientY);
       if (mapPickTarget) {
         if (st) {
-          const tgt = mapPickTarget;
-          if (tgt.kind === 'from') measureFromKey = st.key;
-          else if (tgt.kind === 'to') measureToKey = st.key;
-          else if (tgt.kind === 'via' && tgt.idx !== undefined) measureVias[tgt.idx] = st.key;
-          measureDirectIdx = 0;
-          cancelMapPick(true);
-          openPanel('measure');
-          recalcMeasure();
-          showToast(`${tgt.label}: ${st.shortName}`);
+          applyMapPickStation(st);
         } else {
           showToast('地図上の駅（白丸・ひし形）をクリックしてください');
         }
@@ -2985,22 +3017,67 @@ if (btnLayersMobile && layersBar) {
 const btnFitM = document.getElementById('btn-fit-m');
 if (btnFitM) btnFitM.onclick = () => { layersBar?.classList.remove('open'); btnLayersMobile?.classList.remove('active'); fitWorld(); };
 
-document.getElementById('btn-zin').onclick = () => { scale = Math.min(8, scale * 1.45); updateHash(); scheduleRender(); };
-document.getElementById('btn-zout').onclick = () => { scale = Math.max(0.008, scale / 1.45); updateHash(); scheduleRender(); };
+document.getElementById('btn-zin').onclick = () => {
+  if (view3d && view3d.active) { view3d.zoomBy(1.38); return; }
+  scale = Math.min(8, scale * 1.45); updateHash(); scheduleRender();
+};
+document.getElementById('btn-zout').onclick = () => {
+  if (view3d && view3d.active) { view3d.zoomBy(1 / 1.38); return; }
+  scale = Math.max(0.008, scale / 1.45); updateHash(); scheduleRender();
+};
 document.getElementById('btn-fit').onclick = fitWorld;
 
-// 3D WebGL Orbit View wiring
+// 3D WebGL Orbit View wiring (unified topbar, side panel, search & click interactions!)
 function ensureView3d() {
   if (view3d) return view3d;
   try {
-    view3d = new RailMap3D(document.getElementById('view3d-overlay'));
+    view3d = new RailMap3D(document.getElementById('view3d-overlay'), {
+      onClickStation: (st) => {
+        if (mapPickTarget) {
+          applyMapPickStation(st);
+        } else {
+          selectStation(st, false);
+        }
+      },
+      onClickTrain: (tr) => {
+        selectLiveTrain(tr, false);
+      },
+      onUserPan: () => {
+        if (followTrainUid) {
+          followTrainUid = null;
+          if (!sidePanel.classList.contains('hidden') && !tabTrains?.classList.contains('hidden')) {
+            renderTrainTab();
+          }
+        }
+      },
+      onHover: ({ st, tr }) => {
+        if (st) {
+          hudCoords.textContent = `[${st.kind.toUpperCase()}] ${st.name} (X=${st.cx}, Y=${st.cy ?? '?'}, Z=${st.cz}) | ${mapPickTarget ? 'クリックで選択' : 'クリックで詳細・距離'}`;
+        } else if (tr) {
+          const phaseJa = tr.phase === 'accel' ? '加速' : (tr.phase === 'brake' ? '減速' : '巡航');
+          const stateTxt = tr.stopped
+            ? `${tr.atStopName} 停車中 (発車まで${tr.etaSec}秒)`
+            : `${tr.speedKmh}km/h(${phaseJa}) 次:${tr.nextStopName} (あと${tr.etaSec}秒)`;
+          hudCoords.textContent = `🚆 ${tr.name} (${tr.cars}両) | ${stateTxt}`;
+        } else {
+          hudCoords.textContent = HUD_3D_HINT;
+        }
+      },
+    });
     if (manifest && overlay) {
       view3d.setData(manifest, overlay, mtrStations, createStations, tileExt);
     }
-    view3d.setLiveProvider(() => ({
-      trains: (layers.trains && liveSnapshot?.ok) ? computeLiveTrains(performance.now()) : [],
-      players: layers.players ? livePlayersCache : [],
-    }));
+    view3d.setLiveProvider(() => {
+      const trains = (layers.trains && liveSnapshot?.ok) ? computeLiveTrains(performance.now()) : [];
+      liveTrainsCache = trains;
+      const followTrain = followTrainUid ? (trains.find((t) => t.uid === followTrainUid) || null) : null;
+      return {
+        trains,
+        players: layers.players ? livePlayersCache : [],
+        followTrain,
+      };
+    });
+    view3d.setLayers(layers);
     return view3d;
   } catch (err) {
     showToast(`3D初期化エラー: ${err.message}`);
@@ -3008,33 +3085,55 @@ function ensureView3d() {
   }
 }
 
+const btn3d = document.getElementById('btn-3d');
+
+function open3dView() {
+  if (!manifest || !overlay) return;
+  layersBar?.classList.remove('open');
+  btnLayersMobile?.classList.remove('active');
+  const v3 = ensureView3d();
+  if (!v3) return;
+  v3.setLayers(layers);
+  v3.setPickMode(Boolean(mapPickTarget));
+  if (rngTerrainAlpha) v3.setTerrainAlpha(Number(rngTerrainAlpha.value) / 100);
+  appEl?.classList.add('mode-3d');
+  if (btn3d) { btn3d.textContent = '2D'; btn3d.title = '2D表示へ切替 (Esc)'; }
+  hudCoords.textContent = HUD_3D_HINT;
+  syncTopbarHeight();
+  v3.open(camX, camZ, scale);
+  sync3dHighlight(true);
+}
+
 function close3dView() {
   if (!view3d || !view3d.active) return;
   const pos = view3d.close();
+  appEl?.classList.remove('mode-3d');
+  if (btn3d) { btn3d.textContent = '3D'; btn3d.title = '3Dオービット表示へ切替'; }
+  syncTopbarHeight();
   camX = pos.x;
   camZ = pos.z;
   updateHash();
   invalidateVectorLayer();
 }
 
-const btn3d = document.getElementById('btn-3d');
 if (btn3d) {
   btn3d.onclick = () => {
-    if (!manifest || !overlay) return;
-    layersBar?.classList.remove('open');
-    btnLayersMobile?.classList.remove('active');
-    sidePanel.classList.add('hidden');
-    const v3 = ensureView3d();
-    if (v3) v3.open(camX, camZ, scale);
+    if (view3d && view3d.active) close3dView();
+    else open3dView();
   };
 }
-const btn2d = document.getElementById('btn-2d');
-if (btn2d) btn2d.onclick = close3dView;
 
 const rngTerrainAlpha = document.getElementById('rng-terrain-alpha');
 if (rngTerrainAlpha) {
   rngTerrainAlpha.addEventListener('input', (e) => {
-    view3d?.setTerrainAlpha(Number(e.target.value) / 100);
+    const val = Number(e.target.value) / 100;
+    if (val > 0 && !layers.terrain) {
+      layers.terrain = true;
+      const tEl = document.getElementById('t-terrain');
+      if (tEl) tEl.checked = true;
+      view3d?.setLayers(layers);
+    }
+    view3d?.setTerrainAlpha(val);
   });
 }
 document.querySelectorAll('.exag-btn').forEach((btn) => {
@@ -3043,22 +3142,14 @@ document.querySelectorAll('.exag-btn').forEach((btn) => {
     view3d?.setYExag(Number(btn.dataset.exag));
   };
 });
-const btn3dCars = document.getElementById('btn-3d-cars');
-if (btn3dCars) {
-  btn3dCars.onclick = () => {
-    const isOn = btn3dCars.classList.toggle('active');
-    view3d?.setShowTrainCars(isOn);
-  };
-}
-const btn3dLabels = document.getElementById('btn-3d-labels');
-if (btn3dLabels) {
-  btn3dLabels.onclick = () => {
-    const isOn = btn3dLabels.classList.toggle('active');
-    view3d?.setShowLabels(isOn);
-  };
-}
 const btn3dReset = document.getElementById('btn-3d-reset');
 if (btn3dReset) btn3dReset.onclick = () => view3d?.resetAngle();
+const btn3dResetM = document.getElementById('btn-3d-reset-m');
+if (btn3dResetM) btn3dResetM.onclick = () => {
+  layersBar?.classList.remove('open');
+  btnLayersMobile?.classList.remove('active');
+  view3d?.resetAngle();
+};
 document.getElementById('btn-panel').onclick = () => {
   layersBar?.classList.remove('open');
   btnLayersMobile?.classList.remove('active');
@@ -3105,6 +3196,7 @@ for (const [id, key] of [
 ]) {
   document.getElementById(id).addEventListener('change', (e) => {
     layers[key] = e.target.checked;
+    view3d?.setLayers(layers);
     if (key === 'mtr' || key === 'depth' || key === 'routes' || key === 'create' || key === 'ftb') {
       invalidateVectorLayer();
     } else {
@@ -3114,44 +3206,158 @@ for (const [id, key] of [
 }
 
 window.addEventListener('keydown', (e) => {
-  if (view3d && view3d.active) {
-    if (e.key === 'Escape') close3dView();
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === 'INPUT' || activeTag === 'SELECT' || activeTag === 'TEXTAREA') {
+    if (e.key === 'Escape') { document.activeElement.blur(); searchResults.classList.add('hidden'); }
     return;
   }
   if (mapPickTarget && e.key === 'Escape') {
     cancelMapPick(true);
     return;
   }
-  const activeTag = document.activeElement?.tagName;
-  if (activeTag === 'INPUT' || activeTag === 'SELECT' || activeTag === 'TEXTAREA') {
-    if (e.key === 'Escape') { document.activeElement.blur(); searchResults.classList.add('hidden'); }
+  if (e.key === '/') { e.preventDefault(); searchInput.focus(); return; }
+  if (view3d && view3d.active) {
+    if (e.key === 'Escape') close3dView();
+    else if (e.key === '+' || e.key === '=') view3d.zoomBy(1.35);
+    else if (e.key === '-') view3d.zoomBy(1 / 1.35);
+    else if (e.key === '0') view3d.resetAngle();
     return;
   }
-  if (e.key === '/') { e.preventDefault(); searchInput.focus(); }
-  else if (e.key === '+' || e.key === '=') { scale = Math.min(8, scale * 1.4); updateHash(); scheduleRender(); }
+  if (e.key === '+' || e.key === '=') { scale = Math.min(8, scale * 1.4); updateHash(); scheduleRender(); }
   else if (e.key === '-') { scale = Math.max(0.008, scale / 1.4); updateHash(); scheduleRender(); }
   else if (e.key === '0') { fitWorld(); }
 });
 
-// Unified Station Search (MTR + Create)
+// Universal Search (Stations + Routes + Live Trains + Online Players + Coordinates)
+let currentSearchActions = [];
+function parseCoordQuery(raw) {
+  const m = raw.match(/^\s*(?:x\s*=?\s*)?(-?\d+)\s*[,\s]\s*(?:z\s*=?\s*)?(-?\d+)\s*$/i);
+  if (!m) return null;
+  const x = Number(m[1]), z = Number(m[2]);
+  if (!Number.isFinite(x) || !Number.isFinite(z) || Math.abs(x) > 100000 || Math.abs(z) > 100000) return null;
+  return { x, z };
+}
+
 function updateSearchDropdown() {
-  const q = searchInput.value.trim().toLowerCase();
-  if (!q) { searchResults.classList.add('hidden'); return; }
-  const matches = allStations.filter((s) => s.name.toLowerCase().includes(q)).slice(0, 18);
-  if (matches.length === 0) {
-    searchResults.innerHTML = '<div class="dd-item">該当する駅がありません</div>';
+  const raw = searchInput.value.trim();
+  const q = raw.toLowerCase();
+  if (!q) {
+    currentSearchActions = [];
+    searchResults.classList.add('hidden');
+    return;
+  }
+
+  const actions = [];
+  const sections = [];
+
+  // 1. Coordinate Jump ("1200, -450" or "x=1200 z=-450")
+  const coord = parseCoordQuery(raw);
+  if (coord) {
+    const idx = actions.length;
+    actions.push(() => {
+      followTrainUid = null;
+      focusWorld(coord.x, coord.z, { minScale: 1.0, dist3d: 260 });
+      scheduleRender();
+      showToast(`座標へ移動: X=${coord.x}, Z=${coord.z}`);
+    });
+    sections.push({
+      title: '座標ジャンプ',
+      html: `<div class="dd-item" data-sidx="${idx}"><span class="dd-left"><span class="tag-coord">座標</span><span class="dd-name">X=${coord.x}, Z=${coord.z} へ移動</span></span><span class="dd-coord">r.${coord.x >> 9}.${coord.z >> 9}</span></div>`,
+    });
+  }
+
+  // 2. Online Players
+  const playerHits = livePlayersCache
+    .filter((pl) => q === 'プレイヤー' || q === 'player' || pl.name.toLowerCase().includes(q))
+    .slice(0, 6);
+  if (playerHits.length > 0) {
+    const rows = playerHits.map((pl) => {
+      const idx = actions.length;
+      actions.push(() => {
+        followTrainUid = null;
+        focusWorld(pl.x, pl.z, { minScale: 1.2, dist3d: 200 });
+        scheduleRender();
+        showToast(`👤 ${pl.name} (X=${Math.round(pl.x)}, Z=${Math.round(pl.z)})`);
+      });
+      return `<div class="dd-item" data-sidx="${idx}"><span class="dd-left"><span class="tag-player">プレイヤー</span><span class="dd-name">${escHtml(pl.name)}</span></span><span class="dd-coord">${Math.round(pl.x)},${Math.round(pl.z)}</span></div>`;
+    });
+    sections.push({ title: `オンラインプレイヤー (${playerHits.length})`, html: rows.join('') });
+  }
+
+  // 3. Stations (MTR + Create, prefix match prioritized)
+  const stationHits = allStations
+    .filter((s) => s.name.toLowerCase().includes(q) || s.shortName.toLowerCase().includes(q))
+    .sort((a, b) => {
+      const ap = a.shortName.toLowerCase().startsWith(q) ? 0 : 1;
+      const bp = b.shortName.toLowerCase().startsWith(q) ? 0 : 1;
+      return ap - bp || a.shortName.localeCompare(b.shortName, 'ja');
+    })
+    .slice(0, 10);
+  if (stationHits.length > 0) {
+    const rows = stationHits.map((st) => {
+      const idx = actions.length;
+      actions.push(() => selectStation(st, true));
+      return `<div class="dd-item" data-sidx="${idx}"><span class="dd-left">${stationTagHtml(st)}<span class="dd-name">${escHtml(st.shortName)}</span></span><span class="dd-coord">${st.cx},${st.cz}</span></div>`;
+    });
+    sections.push({ title: `駅 (${stationHits.length})`, html: rows.join('') });
+  }
+
+  // 4. Live Running Trains
+  const activeTrains = (liveSnapshot?.ok ? computeLiveTrains(performance.now()) : []);
+  const trainHits = activeTrains
+    .filter((t) =>
+      q === '列車' || q === '電車' || q === '運行' ||
+      t.name.toLowerCase().includes(q) ||
+      t.destName.toLowerCase().includes(q) ||
+      (t.atStopName || '').toLowerCase().includes(q) ||
+      (t.nextStopName || '').toLowerCase().includes(q)
+    )
+    .slice(0, 6);
+  if (trainHits.length > 0) {
+    const rows = trainHits.map((tr) => {
+      const idx = actions.length;
+      actions.push(() => selectLiveTrain(tr, true));
+      const stTxt = tr.stopped ? `${tr.atStopName}停` : `${tr.speedKmh}km/h`;
+      return `<div class="dd-item" data-sidx="${idx}"><span class="dd-left"><span class="tag-train" style="border-left:3px solid ${tr.color}">列車</span><span class="dd-name">${escHtml(tr.name)} → ${escHtml(tr.destName)}行</span></span><span class="dd-coord">${tr.cars}両 · ${escHtml(stTxt)}</span></div>`;
+    });
+    sections.push({ title: `運行中の列車 (${trainHits.length})`, html: rows.join('') });
+  }
+
+  // 5. MTR Routes (name, number, or serving stop name)
+  const routeHits = (overlay?.routes || [])
+    .map((rt, rIdx) => {
+      const nameLow = (rt.name || '').toLowerCase();
+      const numLow = (rt.number || '').toLowerCase();
+      const direct = nameLow.includes(q) || numLow.includes(q);
+      const viaStop = !direct && (rt.stops || []).some((sp) => (sp.name || '').toLowerCase().includes(q));
+      return (direct || viaStop) ? { rt, rIdx, rank: direct ? 0 : 1 } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.rank - b.rank || a.rt.name.localeCompare(b.rt.name, 'ja'))
+    .slice(0, 8);
+  if (routeHits.length > 0) {
+    const rows = routeHits.map(({ rt, rIdx }) => {
+      const idx = actions.length;
+      actions.push(() => showRouteDetail(rIdx));
+      const { title } = routeTitleAndSub(rt);
+      return `<div class="dd-item" data-sidx="${idx}"><span class="dd-left"><span class="tag-route" style="border-left-color:${rt.color}">路線</span><span class="dd-name">${escHtml(title)}</span></span><span class="dd-coord">${rt.stops.length}駅 · ${fmtDistShort(rt.totalDist)}</span></div>`;
+    });
+    sections.push({ title: `路線 (${routeHits.length})`, html: rows.join('') });
+  }
+
+  currentSearchActions = actions;
+  if (sections.length === 0) {
+    searchResults.innerHTML = '<div class="dd-item">該当する駅・路線・列車・プレイヤーがありません</div>';
   } else {
-    searchResults.innerHTML = matches
-      .map((s) => {
-        const tag = stationTagHtml(s);
-        return `<div class="dd-item" data-key="${s.key}"><span class="dd-left">${tag}<span class="dd-name">${escHtml(s.shortName)}</span></span><span class="dd-coord">${s.cx},${s.cz}</span></div>`;
-      })
+    searchResults.innerHTML = sections
+      .map((sec) => `<div class="dd-sec">${escHtml(sec.title)}</div>${sec.html}`)
       .join('');
-    searchResults.querySelectorAll('[data-key]').forEach((el) => {
+    searchResults.querySelectorAll('[data-sidx]').forEach((el) => {
       el.onclick = () => {
-        const st = stationByKey.get(el.dataset.key);
+        const fn = currentSearchActions[Number(el.dataset.sidx)];
         searchResults.classList.add('hidden');
-        if (st) selectStation(st, true);
+        searchInput.blur();
+        if (fn) fn();
       };
     });
   }
@@ -3159,6 +3365,15 @@ function updateSearchDropdown() {
 }
 searchInput.addEventListener('input', updateSearchDropdown);
 searchInput.addEventListener('focus', updateSearchDropdown);
+searchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && currentSearchActions.length > 0) {
+    e.preventDefault();
+    const fn = currentSearchActions[0];
+    searchResults.classList.add('hidden');
+    searchInput.blur();
+    if (fn) fn();
+  }
+});
 document.addEventListener('click', (e) => {
   if (!e.target.closest('.search-wrap')) searchResults.classList.add('hidden');
 });

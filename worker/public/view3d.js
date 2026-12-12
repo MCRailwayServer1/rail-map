@@ -176,8 +176,16 @@ export class RailMap3D {
     this.dist = 650;       // blocks
     this.yExag = 2.0;
     this.terrainAlpha = 0.68;
+    this.showTerrain = true;
+    this.showMtr = true;
+    this.showCreate = true;
+    this.showCreateSt = true;
     this.showLabels = true;
     this.showTrainCars = true;
+    this.showGrid = false;
+    this.selectedStationKey = null;
+    this.selectedTrainUid = null;
+    this.pickMode = false;
     this.liveProvider = null;
     this.liveTimer = 0;
 
@@ -191,11 +199,15 @@ export class RailMap3D {
     // GPU buffers
     this.railVbo = null;
     this.railVertCount = 0;
+    this.mtrRailVertCount = 0;
+    this.highlightVbo = gl.createBuffer();
+    this.highlightVertCount = 0;
     this.trainVbo = gl.createBuffer();
     this.trainVertCount = 0;
     this.trainBuf = new Float32Array(0);
     this.pillarVbo = null;
     this.pillarVertCount = 0;
+    this.mtrPillarVertCount = 0;
     this.gridVbo = null;
     this.gridVertCount = 0;
     this.terrainIdxBuf = null;
@@ -205,6 +217,8 @@ export class RailMap3D {
     this.tileExt = 'jxl';
     this.tileVer = '1';
     this.stations = [];
+    this._hitStations = [];
+    this._hitTrains = [];
 
     this._initTerrainIndexBuffer();
     this._bindControls();
@@ -311,6 +325,8 @@ export class RailMap3D {
         pillars.push(x1, y1 + 0.5, z1, 0.75, 0.50, 0.12, x1, 63, z1, 0.28, 0.20, 0.08);
       }
     }
+    this.mtrRailVertCount = off / 6;
+    this.mtrPillarVertCount = pillars.length / 6;
 
     for (let i = 0; i < cr.length; i++) {
       const s = cr[i];
@@ -440,7 +456,7 @@ export class RailMap3D {
     clearInterval(this.liveTimer);
     this.liveTimer = setInterval(() => {
       if (this.active && this.liveProvider) this.scheduleRender();
-    }, 100);
+    }, 50);
   }
 
   close() {
@@ -479,6 +495,106 @@ export class RailMap3D {
 
   setShowTrainCars(val) {
     this.showTrainCars = !!val;
+    this.scheduleRender();
+  }
+
+  setLayers(ly) {
+    if (!ly) return;
+    this.showTerrain = ly.terrain !== false;
+    this.showMtr = ly.mtr !== false;
+    this.showCreate = ly.create !== false;
+    this.showCreateSt = ly.createSt !== false;
+    this.showLabels = ly.labels !== false;
+    this.showTrainCars = ly.trainCars !== false;
+    this.showGrid = !!ly.grid;
+    this.scheduleRender();
+  }
+
+  setPickMode(active) {
+    this.pickMode = !!active;
+    this.glCanvas.classList.toggle('pick-mode', this.pickMode);
+  }
+
+  focusOn(x, z, y = null, maxDist = null) {
+    if (Number.isFinite(x)) this.targetX = x;
+    if (Number.isFinite(z)) this.targetZ = z;
+    if (Number.isFinite(y)) this.targetY = y;
+    else {
+      const gy = this.sampleTerrainY(this.targetX, this.targetZ);
+      this.targetY = gy !== null ? gy : 72;
+    }
+    if (Number.isFinite(maxDist) && this.dist > maxDist) {
+      this.dist = Math.max(80, maxDist);
+    }
+    this.scheduleRender();
+  }
+
+  fitBounds(x0, z0, x1, z1) {
+    this.targetX = (x0 + x1) * 0.5;
+    this.targetZ = (z0 + z1) * 0.5;
+    const span = Math.hypot(x1 - x0, z1 - z0);
+    this.dist = Math.max(180, Math.min(2800, span * 0.85));
+    this.scheduleRender();
+  }
+
+  zoomBy(factor) {
+    this.dist = Math.max(40, Math.min(5000, this.dist / factor));
+    this.scheduleRender();
+  }
+
+  setHighlight(spec) {
+    const gl = this.gl;
+    this.selectedStationKey = spec?.selectedStationKey || null;
+    this.selectedTrainUid = spec?.selectedTrainUid || null;
+
+    const segs = spec?.segments || [];
+    let segCount = 0;
+    for (const seg of segs) {
+      if (seg.pts && seg.pts.length >= 2) segCount += seg.pts.length - 1;
+    }
+    if (segCount === 0) {
+      this.highlightVertCount = 0;
+      this.scheduleRender();
+      return;
+    }
+
+    const buf = new Float32Array(segCount * 6 * 6);
+    let off = 0;
+    const put = (x, y, z, r, g, b) => {
+      buf[off++] = x; buf[off++] = y; buf[off++] = z;
+      buf[off++] = r; buf[off++] = g; buf[off++] = b;
+    };
+    const halfW = 2.65;
+    const lift = 1.65;
+    for (const seg of segs) {
+      const pts = seg.pts;
+      if (!pts || pts.length < 2) continue;
+      const rgb = this._hexToRgb(seg.color || '#facc15');
+      const r = Math.min(1, rgb[0] * 1.15 + 0.12);
+      const g = Math.min(1, rgb[1] * 1.15 + 0.12);
+      const b = Math.min(1, rgb[2] * 1.15 + 0.12);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i], c = pts[i + 1];
+        const x1 = a[0], z1 = a[1];
+        const x2 = c[0], z2 = c[1];
+        const dx = x2 - x1, dz = z2 - z1;
+        const len = Math.hypot(dx, dz);
+        if (len < 0.05) continue;
+        const nx = (-dz / len) * halfW;
+        const nz = (dx / len) * halfW;
+        const y1 = (a.length >= 3 && Number.isFinite(a[2]) ? a[2] : (this.sampleTerrainY(x1, z1) ?? 72)) + lift;
+        const y2 = (c.length >= 3 && Number.isFinite(c[2]) ? c[2] : (this.sampleTerrainY(x2, z2) ?? 72)) + lift;
+        put(x1 - nx, y1, z1 - nz, r, g, b);
+        put(x1 + nx, y1, z1 + nz, r, g, b);
+        put(x2 + nx, y2, z2 + nz, r, g, b);
+        put(x1 - nx, y1, z1 - nz, r, g, b);
+        put(x2 + nx, y2, z2 + nz, r, g, b);
+        put(x2 - nx, y2, z2 - nz, r, g, b);
+      }
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.highlightVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, off), gl.DYNAMIC_DRAW);
+    this.highlightVertCount = off / 6;
     this.scheduleRender();
   }
 
@@ -542,6 +658,15 @@ export class RailMap3D {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
+    const liveData = this.liveProvider ? this.liveProvider() : null;
+    if (liveData?.followTrain) {
+      this.targetX = liveData.followTrain.x;
+      this.targetZ = liveData.followTrain.z;
+      if (Number.isFinite(liveData.followTrain.y)) {
+        this.targetY = liveData.followTrain.y;
+      }
+    }
+
     // Camera in local coordinates centered at (targetX, 0, targetZ) for crisp float32 precision!
     const cp = Math.cos(this.pitch);
     const sp = Math.sin(this.pitch);
@@ -554,8 +679,8 @@ export class RailMap3D {
     const view = mat4LookAt(ex, ey + tyLocal, ez, 0, tyLocal, 0);
     const mvp = mat4Mul(proj, view);
 
-    // 1. Subtle sea-level reference grid snapped to 512-block origin
-    if (this.gridVbo) {
+    // 1. Subtle sea-level reference grid snapped to 512-block origin (controlled by グリッド toggle)
+    if (this.showGrid && this.gridVbo) {
       gl.useProgram(this.railProg);
       gl.uniformMatrix4fv(this.railLoc.uMvp, false, mvp);
       const snapX = Math.floor(this.targetX / 512) * 512;
@@ -571,34 +696,55 @@ export class RailMap3D {
       gl.drawArrays(gl.LINES, 0, this.gridVertCount);
     }
 
-    const liveData = this.liveProvider ? this.liveProvider() : null;
     this._uploadLiveTrainBoxes(liveData?.trains || []);
 
-    // 2. Opaque 3D Rails, 3D Train Boxes & Viaduct Pillars (real WebGL depth testing!)
+    // 2. Opaque 3D Rails, Highlighted Routes, 3D Train Boxes & Viaduct Pillars (real WebGL depth testing!)
     const drawRails = () => {
       gl.useProgram(this.railProg);
       gl.uniformMatrix4fv(this.railLoc.uMvp, false, mvp);
       gl.uniform3f(this.railLoc.uOrigin, this.targetX, 0, this.targetZ);
       gl.uniform1f(this.railLoc.uYExag, this.yExag);
 
-      if (this.pillarVbo && this.pillarVertCount > 0) {
+      if (this.pillarVbo && this.pillarVertCount > 0 && (this.showMtr || this.showCreate)) {
         gl.uniform1f(this.railLoc.uAlpha, 0.55);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.pillarVbo);
         gl.enableVertexAttribArray(this.railLoc.aPos);
         gl.enableVertexAttribArray(this.railLoc.aCol);
         gl.vertexAttribPointer(this.railLoc.aPos, 3, gl.FLOAT, false, 24, 0);
         gl.vertexAttribPointer(this.railLoc.aCol, 3, gl.FLOAT, false, 24, 12);
-        gl.drawArrays(gl.LINES, 0, this.pillarVertCount);
+        if (this.showMtr && this.mtrPillarVertCount > 0) {
+          gl.drawArrays(gl.LINES, 0, this.mtrPillarVertCount);
+        }
+        const crPillars = this.pillarVertCount - this.mtrPillarVertCount;
+        if (this.showCreate && crPillars > 0) {
+          gl.drawArrays(gl.LINES, this.mtrPillarVertCount, crPillars);
+        }
       }
 
-      if (this.railVbo && this.railVertCount > 0) {
+      if (this.railVbo && this.railVertCount > 0 && (this.showMtr || this.showCreate)) {
         gl.uniform1f(this.railLoc.uAlpha, 1.0);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.railVbo);
         gl.enableVertexAttribArray(this.railLoc.aPos);
         gl.enableVertexAttribArray(this.railLoc.aCol);
         gl.vertexAttribPointer(this.railLoc.aPos, 3, gl.FLOAT, false, 24, 0);
         gl.vertexAttribPointer(this.railLoc.aCol, 3, gl.FLOAT, false, 24, 12);
-        gl.drawArrays(gl.TRIANGLES, 0, this.railVertCount);
+        if (this.showMtr && this.mtrRailVertCount > 0) {
+          gl.drawArrays(gl.TRIANGLES, 0, this.mtrRailVertCount);
+        }
+        const crRails = this.railVertCount - this.mtrRailVertCount;
+        if (this.showCreate && crRails > 0) {
+          gl.drawArrays(gl.TRIANGLES, this.mtrRailVertCount, crRails);
+        }
+      }
+
+      if (this.highlightVbo && this.highlightVertCount > 0) {
+        gl.uniform1f(this.railLoc.uAlpha, 1.0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.highlightVbo);
+        gl.enableVertexAttribArray(this.railLoc.aPos);
+        gl.enableVertexAttribArray(this.railLoc.aCol);
+        gl.vertexAttribPointer(this.railLoc.aPos, 3, gl.FLOAT, false, 24, 0);
+        gl.vertexAttribPointer(this.railLoc.aCol, 3, gl.FLOAT, false, 24, 12);
+        gl.drawArrays(gl.TRIANGLES, 0, this.highlightVertCount);
       }
 
       if (this.trainVbo && this.trainVertCount > 0) {
@@ -612,12 +758,13 @@ export class RailMap3D {
       }
     };
 
+    const effectiveAlpha = this.showTerrain ? this.terrainAlpha : 0;
     const drawTerrainRegions = () => {
       gl.useProgram(this.terrainProg);
       gl.uniformMatrix4fv(this.terrainLoc.uMvp, false, mvp);
       gl.uniform3f(this.terrainLoc.uOrigin, this.targetX, 0, this.targetZ);
       gl.uniform1f(this.terrainLoc.uYExag, this.yExag);
-      gl.uniform1f(this.terrainLoc.uAlpha, this.terrainAlpha);
+      gl.uniform1f(this.terrainLoc.uAlpha, effectiveAlpha);
       gl.uniform1i(this.terrainLoc.uTex, 0);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.terrainIdxBuf);
 
@@ -640,13 +787,13 @@ export class RailMap3D {
       }
     };
 
-    if (this.terrainAlpha >= 0.99) {
+    if (effectiveAlpha >= 0.99) {
       gl.enable(gl.CULL_FACE);
       gl.cullFace(gl.BACK);
       drawTerrainRegions();
       gl.disable(gl.CULL_FACE);
       drawRails();
-    } else if (this.terrainAlpha > 0.01) {
+    } else if (effectiveAlpha > 0.01) {
       // 1. Draw opaque rails, pillars, and 3D train boxes first (writes rail depth & color)
       drawRails();
       // 2. Depth prepass for terrain: records ONLY the nearest terrain surface where no rail is in front,
@@ -743,16 +890,19 @@ export class RailMap3D {
     const carH = 3.6 / Math.max(1.0, this.yExag * 0.65); // keep realistic visual car proportion across 1x/2x/3x!
     for (let i = 0; i < trains.length; i++) {
       const tr = trains[i];
-      const rgb = this._hexToRgb(tr.color);
+      const isSel = this.selectedTrainUid && tr.uid === this.selectedTrainUid;
+      const rgb = isSel ? [0.99, 0.88, 0.28] : this._hexToRgb(tr.color);
+      const wScale = isSel ? 1.25 : 1.0;
+      const hScale = isSel ? 1.25 : 1.0;
       if (this.showTrainCars && tr.carSegs && tr.carSegs.length > 0) {
         for (let ci = 0; ci < tr.carSegs.length; ci++) {
           const s = tr.carSegs[ci];
-          pushBox(s.x1, s.y1, s.z1, s.x2, s.y2, s.z2, 1.75, carH, rgb, ci === 0);
+          pushBox(s.x1, s.y1, s.z1, s.x2, s.y2, s.z2, 1.75 * wScale, carH * hScale, rgb, ci === 0);
         }
       } else {
         const ca = Math.cos(tr.angle || 0), sa = Math.sin(tr.angle || 0);
         const hl = 4.5;
-        pushBox(tr.x + ca * hl, tr.y ?? 70, tr.z + sa * hl, tr.x - ca * hl, tr.y ?? 70, tr.z - sa * hl, 2.4, carH * 1.25, rgb, true);
+        pushBox(tr.x + ca * hl, tr.y ?? 70, tr.z + sa * hl, tr.x - ca * hl, tr.y ?? 70, tr.z - sa * hl, 2.4 * wScale, carH * 1.25 * hScale, rgb, true);
       }
     }
 
@@ -763,7 +913,8 @@ export class RailMap3D {
   }
 
   _drawLiveOverlay(mvp, live) {
-    if (!live || !live.players || live.players.length === 0) return;
+    this._hitTrains = [];
+    if (!live) return;
     const c = this.lblCtx;
     const maxDist = Math.max(2400, this.dist * 4.0);
 
@@ -780,9 +931,39 @@ export class RailMap3D {
       return {
         sx: (ndcX * 0.5 + 0.5) * this.viewW,
         sy: (-ndcY * 0.5 + 0.5) * this.viewH,
+        depth: w,
       };
     };
 
+    // Project live trains for click/hover hit-testing & draw highlight badge on selected train
+    for (const tr of (live.trains || [])) {
+      const p = project(tr.x, (tr.y ?? 70) + 2.5, tr.z);
+      if (!p) continue;
+      this._hitTrains.push({ tr, sx: p.sx, sy: p.sy, depth: p.depth });
+      if (this.selectedTrainUid && tr.uid === this.selectedTrainUid) {
+        c.beginPath();
+        c.arc(p.sx, p.sy, 11, 0, Math.PI * 2);
+        c.fillStyle = 'rgba(250, 204, 21, 0.20)';
+        c.fill();
+        c.lineWidth = 2;
+        c.strokeStyle = '#fde047';
+        c.stroke();
+
+        const tag = `🚆 ${tr.name}`;
+        c.font = 'bold 11px system-ui, sans-serif';
+        const lw = Math.ceil(c.measureText(tag).width) + 10;
+        const lx = p.sx + 13, ly = p.sy - 9;
+        c.fillStyle = 'rgba(15, 23, 42, 0.92)';
+        c.fillRect(lx, ly, lw, 18);
+        c.strokeStyle = '#fde047';
+        c.lineWidth = 1.2;
+        c.strokeRect(lx, ly, lw, 18);
+        c.fillStyle = '#fef08a';
+        c.fillText(tag, lx + 5, ly + 13);
+      }
+    }
+
+    if (!live.players || live.players.length === 0) return;
     c.font = 'bold 11px system-ui, sans-serif';
     for (const pl of live.players) {
       const groundY = this.sampleTerrainY(pl.x, pl.z);
@@ -829,12 +1010,13 @@ export class RailMap3D {
   _drawStationLabels(mvp) {
     const c = this.lblCtx;
     c.clearRect(0, 0, this.viewW, this.viewH);
-    if (!this.showLabels) return;
+    this._hitStations = [];
     const maxDist = Math.max(1800, this.dist * 3.5);
     const projected = [];
 
     for (let i = 0; i < this.stations.length; i++) {
       const st = this.stations[i];
+      if (st.kind === 'create' && !this.showCreateSt) continue;
       const lx = st.cx - this.targetX;
       const lz = st.cz - this.targetZ;
       if (Math.abs(lx) > maxDist || Math.abs(lz) > maxDist) continue;
@@ -846,7 +1028,8 @@ export class RailMap3D {
       if (ndcX < -1.05 || ndcX > 1.05 || ndcY < -1.05 || ndcY > 1.05) continue;
       const sx = (ndcX * 0.5 + 0.5) * this.viewW;
       const sy = (-ndcY * 0.5 + 0.5) * this.viewH;
-      projected.push({ st, sx, sy, depth: w });
+      const isSel = this.selectedStationKey && st.key === this.selectedStationKey;
+      projected.push({ st, sx, sy, depth: isSel ? -1 : w, isSel });
     }
 
     projected.sort((a, b) => a.depth - b.depth);
@@ -856,34 +1039,61 @@ export class RailMap3D {
       const st = p.st;
       const isMtr = st.kind === 'mtr';
       const isMono = !isMtr && st.gauge === 1;
-      const dotCol = isMtr ? '#ffffff' : (isMono ? '#fb923c' : '#c084fc');
+      const isSel = p.isSel;
+      const dotCol = isSel ? '#fde047' : (isMtr ? '#ffffff' : (isMono ? '#fb923c' : '#c084fc'));
+
+      this._hitStations.push({ st, sx: p.sx, sy: p.sy, depth: p.depth });
 
       c.beginPath();
-      c.arc(p.sx, p.sy, isMtr ? 4 : 3.5, 0, Math.PI * 2);
+      c.arc(p.sx, p.sy, isSel ? 6 : (isMtr ? 4 : 3.5), 0, Math.PI * 2);
       c.fillStyle = dotCol;
       c.fill();
-      c.lineWidth = 1.6;
+      c.lineWidth = isSel ? 2.2 : 1.6;
       c.strokeStyle = '#0f172a';
       c.stroke();
 
-      const lx = p.sx + 7, ly = p.sy - 8, lw = st.labelW, lh = 16;
-      let hit = false;
-      for (let j = 0; j < placed.length; j += 4) {
-        if (!(lx + lw < placed[j] || lx > placed[j + 2] || ly + lh < placed[j + 1] || ly > placed[j + 3])) {
-          hit = true; break;
+      if (this.showLabels || isSel) {
+        const lx = p.sx + 7, ly = p.sy - 8, lw = st.labelW, lh = 16;
+        let hit = false;
+        if (!isSel) {
+          for (let j = 0; j < placed.length; j += 4) {
+            if (!(lx + lw < placed[j] || lx > placed[j + 2] || ly + lh < placed[j + 1] || ly > placed[j + 3])) {
+              hit = true; break;
+            }
+          }
+        }
+        if (!hit) {
+          placed.push(lx, ly, lx + lw, ly + lh);
+          c.fillStyle = isSel ? 'rgba(250,204,21,0.95)' : (isMtr ? 'rgba(13,17,23,0.86)' : (isMono ? 'rgba(42,20,8,0.88)' : 'rgba(30,16,44,0.88)'));
+          c.fillRect(lx, ly, lw, lh);
+          c.strokeStyle = isSel ? '#fde047' : (isMtr ? 'rgba(255,255,255,0.22)' : (isMono ? 'rgba(251,146,60,0.55)' : 'rgba(192,132,252,0.5)'));
+          c.lineWidth = 0.8;
+          c.strokeRect(lx, ly, lw, lh);
+          c.fillStyle = isSel ? '#0f172a' : (isMtr ? '#f8fafc' : (isMono ? '#ffedd5' : '#f5d0fe'));
+          c.fillText(st.shortName, lx + 5, ly + 12);
         }
       }
-      if (!hit) {
-        placed.push(lx, ly, lx + lw, ly + lh);
-        c.fillStyle = isMtr ? 'rgba(13,17,23,0.84)' : (isMono ? 'rgba(42,20,8,0.86)' : 'rgba(30,16,44,0.86)');
-        c.fillRect(lx, ly, lw, lh);
-        c.strokeStyle = isMtr ? 'rgba(255,255,255,0.22)' : (isMono ? 'rgba(251,146,60,0.55)' : 'rgba(192,132,252,0.5)');
-        c.lineWidth = 0.8;
-        c.strokeRect(lx, ly, lw, lh);
-        c.fillStyle = isMtr ? '#f8fafc' : (isMono ? '#ffedd5' : '#f5d0fe');
-        c.fillText(st.shortName, lx + 5, ly + 12);
-      }
     }
+  }
+
+  _hitTest(sx, sy) {
+    let bestSt = null, bestStD = 18;
+    for (let i = 0; i < this._hitStations.length; i++) {
+      const h = this._hitStations[i];
+      const d = Math.hypot(h.sx - sx, h.sy - sy);
+      if (d < bestStD) { bestStD = d; bestSt = h.st; }
+    }
+    if (bestSt) return { st: bestSt, tr: null };
+    if (!this.pickMode) {
+      let bestTr = null, bestTrD = 22;
+      for (let i = 0; i < this._hitTrains.length; i++) {
+        const h = this._hitTrains[i];
+        const d = Math.hypot(h.sx - sx, h.sy - sy);
+        if (d < bestTrD) { bestTrD = d; bestTr = h.tr; }
+      }
+      if (bestTr) return { st: null, tr: bestTr };
+    }
+    return { st: null, tr: null };
   }
 
   _panByScreenDelta(dx, dy) {
@@ -893,6 +1103,7 @@ export class RailMap3D {
     // Screen right = (cosY, -sinY), screen forward = (-sinY, -cosY)
     this.targetX -= (dx * cosY + dy * sinY) * panScale;
     this.targetZ -= (-dx * sinY + dy * cosY) * panScale;
+    this.callbacks.onUserPan?.();
   }
 
   _bindControls() {
@@ -901,13 +1112,20 @@ export class RailMap3D {
     let prevPinch = 0;
     let prevMid = null;
     let panMode = false;
+    let downPos = null;
+    let dragMoved = false;
+    let lastHoverTs = 0;
 
     el.addEventListener('contextmenu', (e) => e.preventDefault());
     el.addEventListener('pointerdown', (e) => {
       el.setPointerCapture(e.pointerId);
       ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
       panMode = e.button === 2 || e.button === 1 || e.shiftKey;
-      if (ptrs.size === 2) {
+      if (ptrs.size === 1) {
+        downPos = { x: e.clientX, y: e.clientY };
+        dragMoved = false;
+      } else if (ptrs.size === 2) {
+        dragMoved = true;
         const [a, b] = Array.from(ptrs.values());
         prevPinch = Math.hypot(a.x - b.x, a.y - b.y);
         prevMid = { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
@@ -915,39 +1133,57 @@ export class RailMap3D {
     });
 
     el.addEventListener('pointermove', (e) => {
-      if (!ptrs.has(e.pointerId)) return;
-      const prev = ptrs.get(e.pointerId);
-      const cur = { x: e.clientX, y: e.clientY };
-      ptrs.set(e.pointerId, cur);
+      if (ptrs.has(e.pointerId)) {
+        const prev = ptrs.get(e.pointerId);
+        const cur = { x: e.clientX, y: e.clientY };
+        ptrs.set(e.pointerId, cur);
 
-      if (ptrs.size === 1) {
-        const dx = cur.x - prev.x;
-        const dy = cur.y - prev.y;
-        if (panMode) {
-          this._panByScreenDelta(dx, dy);
-        } else {
-          this.yaw -= dx * 0.0065;
-          this.pitch = Math.max(0.08, Math.min(1.48, this.pitch + dy * 0.0065));
+        if (ptrs.size === 1) {
+          const dx = cur.x - prev.x;
+          const dy = cur.y - prev.y;
+          if (downPos && Math.hypot(cur.x - downPos.x, cur.y - downPos.y) > 5) {
+            dragMoved = true;
+          }
+          if (panMode) {
+            this._panByScreenDelta(dx, dy);
+          } else {
+            this.yaw -= dx * 0.0065;
+            this.pitch = Math.max(0.08, Math.min(1.48, this.pitch + dy * 0.0065));
+          }
+          this.scheduleRender();
+        } else if (ptrs.size === 2) {
+          const [a, b] = Array.from(ptrs.values());
+          const d = Math.hypot(a.x - b.x, a.y - b.y);
+          const mid = { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
+          if (prevPinch > 0) {
+            this.dist = Math.max(40, Math.min(5000, this.dist * (prevPinch / d)));
+          }
+          if (prevMid) {
+            this._panByScreenDelta(mid.x - prevMid.x, mid.y - prevMid.y);
+          }
+          prevPinch = d;
+          prevMid = mid;
+          this.scheduleRender();
         }
-        this.scheduleRender();
-      } else if (ptrs.size === 2) {
-        const [a, b] = Array.from(ptrs.values());
-        const d = Math.hypot(a.x - b.x, a.y - b.y);
-        const mid = { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
-        if (prevPinch > 0) {
-          this.dist = Math.max(40, Math.min(5000, this.dist * (prevPinch / d)));
-        }
-        if (prevMid) {
-          this._panByScreenDelta(mid.x - prevMid.x, mid.y - prevMid.y);
-        }
-        prevPinch = d;
-        prevMid = mid;
-        this.scheduleRender();
+        return;
       }
+
+      const now = performance.now();
+      if (now - lastHoverTs < 50) return;
+      lastHoverTs = now;
+      const hit = this._hitTest(e.clientX, e.clientY);
+      el.style.cursor = (hit.st || hit.tr) ? 'pointer' : (this.pickMode ? 'crosshair' : 'grab');
+      this.callbacks.onHover?.(hit);
     });
 
     const endPtr = (e) => {
+      if (!ptrs.has(e.pointerId)) return;
       ptrs.delete(e.pointerId);
+      if (ptrs.size === 0 && !dragMoved && e.button === 0) {
+        const hit = this._hitTest(e.clientX, e.clientY);
+        if (hit.st) this.callbacks.onClickStation?.(hit.st);
+        else if (hit.tr) this.callbacks.onClickTrain?.(hit.tr);
+      }
       if (ptrs.size < 2) { prevPinch = 0; prevMid = null; }
     };
     el.addEventListener('pointerup', endPtr);

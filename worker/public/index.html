@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Rail Map</title>
-  <link rel="stylesheet" href="/style.css?v=18">
+  <link rel="stylesheet" href="/style.css?v=20">
 </head>
 <body>
   <div id="app">
@@ -12,7 +12,7 @@
 
     <header class="topbar" id="topbar">
       <div class="search-wrap">
-        <input id="station-search" type="search" placeholder="MTR / Create 駅を検索 (/)" autocomplete="off">
+        <input id="station-search" type="search" placeholder="駅・路線・列車・プレイヤー・座標を検索 (/)" autocomplete="off">
         <div id="search-results" class="dropdown hidden"></div>
       </div>
 
@@ -20,30 +20,39 @@
 
       <div class="toggles" id="layers-bar">
         <label class="chip"><input type="checkbox" id="t-terrain" checked>地形</label>
+        <label class="chip only-3d ctrl3d-inline" title="地形の不透明度">透過<input type="range" id="rng-terrain-alpha" min="0" max="100" value="68"></label>
+        <span class="only-3d ctrl3d-exag" title="高さ倍率">
+          <span>高さ</span>
+          <button class="exag-btn" data-exag="1">1x</button>
+          <button class="exag-btn active" data-exag="2">2x</button>
+          <button class="exag-btn" data-exag="3">3x</button>
+        </span>
         <label class="chip"><input type="checkbox" id="t-mtr" checked>MTR</label>
         <label class="chip"><input type="checkbox" id="t-trains" checked>列車</label>
         <label class="chip"><input type="checkbox" id="t-train-cars" checked>実編成</label>
         <label class="chip"><input type="checkbox" id="t-players" checked>プレイヤー</label>
-        <label class="chip"><input type="checkbox" id="t-depth">高架/地下</label>
-        <label class="chip"><input type="checkbox" id="t-routes">路線色</label>
+        <label class="chip only-2d"><input type="checkbox" id="t-depth">高架/地下</label>
+        <label class="chip only-2d"><input type="checkbox" id="t-routes">路線色</label>
         <label class="chip"><input type="checkbox" id="t-create" checked>Create</label>
         <label class="chip"><input type="checkbox" id="t-create-st" checked>Create駅</label>
-        <label class="chip"><input type="checkbox" id="t-ftb" checked>FTB保護</label>
+        <label class="chip only-2d"><input type="checkbox" id="t-ftb" checked>FTB保護</label>
         <label class="chip"><input type="checkbox" id="t-labels" checked>駅名</label>
         <label class="chip"><input type="checkbox" id="t-grid">グリッド</label>
         <div class="layers-mobile-actions mobile-only">
-          <span id="fmt-badge-m" class="badge">...</span>
-          <button id="btn-fit-m" class="icon-btn">全体</button>
+          <span id="fmt-badge-m" class="badge only-2d">...</span>
+          <button id="btn-fit-m" class="icon-btn only-2d">全体</button>
+          <button id="btn-3d-reset-m" class="icon-btn only-3d">角度リセット</button>
           <a href="/auth/logout" class="icon-btn">退出</a>
         </div>
       </div>
 
       <div class="meta-right">
-        <button id="btn-panel" class="icon-btn" title="路線・駅間距離パネル">路線・距離</button>
-        <span id="fmt-badge" class="badge desktop-only">...</span>
-        <button id="btn-fit" class="icon-btn desktop-only" title="全体表示 (0)">全体</button>
+        <button id="btn-panel" class="icon-btn" title="駅・列車・路線・距離パネル">路線・距離</button>
+        <span id="fmt-badge" class="badge desktop-only only-2d">...</span>
+        <button id="btn-fit" class="icon-btn desktop-only only-2d" title="全体表示 (0)">全体</button>
+        <button id="btn-3d-reset" class="icon-btn desktop-only only-3d" title="3D視点を初期角度に戻す (0)">角度リセット</button>
         <a href="/auth/logout" class="icon-btn desktop-only" title="ログアウト">退出</a>
-        <button id="btn-3d" class="icon-btn primary" title="3Dオービット表示へ切替">3D</button>
+        <button id="btn-3d" class="icon-btn primary" title="3D / 2D 表示切替">3D</button>
       </div>
     </header>
 
@@ -117,33 +126,13 @@
         <span class="leg"><i class="l-cr"></i>Create標準</span>
         <span class="leg"><i class="l-mono"></i>モノレール</span>
         <span class="leg"><i class="l-crst"></i>Create駅</span>
-        <span class="leg"><i class="l-ftb"></i>FTB</span>
+        <span class="leg only-2d"><i class="l-ftb"></i>FTB</span>
       </div>
     </footer>
 
     <div id="view3d-overlay" class="view3d-overlay hidden">
       <canvas id="map3d-canvas"></canvas>
       <canvas id="label3d-canvas"></canvas>
-      <header class="bar3d-top">
-        <div class="bar3d-ctrls">
-          <label class="ctrl3d">地形透過 <input type="range" id="rng-terrain-alpha" min="0" max="100" value="68"></label>
-          <div class="ctrl3d-group">
-            <span>高さ:</span>
-            <button class="icon-btn exag-btn" data-exag="1">1x</button>
-            <button class="icon-btn exag-btn active" data-exag="2">2x</button>
-            <button class="icon-btn exag-btn" data-exag="3">3x</button>
-          </div>
-          <button id="btn-3d-cars" class="icon-btn active" title="実両数編成 / 点表示の切替">実編成</button>
-          <button id="btn-3d-labels" class="icon-btn active" title="駅名ラベルの表示切替">駅名</button>
-          <button id="btn-3d-reset" class="icon-btn">角度リセット</button>
-        </div>
-        <div class="meta-right">
-          <button id="btn-2d" class="icon-btn primary" title="2D表示へ切替 (Esc)">2D</button>
-        </div>
-      </header>
-      <footer class="bar3d-bottom">
-        <span class="hint3d">左ドラッグ/1本指:回転　右ドラッグ/2本指:移動　ホイール/ピンチ:拡縮</span>
-      </footer>
     </div>
 
     <div id="pick-banner" class="pick-banner hidden">
@@ -153,6 +142,6 @@
 
     <div id="toast" class="toast hidden"></div>
   </div>
-  <script type="module" src="/app.js?v=19"></script>
+  <script type="module" src="/app.js?v=20"></script>
 </body>
 </html>
