@@ -49,9 +49,10 @@ const server = http.createServer((req, res) => {
     return res.end('Not Found');
   }
   const ext = path.extname(filePath);
+  const isTile = pathname.startsWith('/tiles/');
   res.writeHead(200, {
     'Content-Type': MIME[ext] || 'application/octet-stream',
-    'Cache-Control': ext === '.json' ? 'no-cache' : 'public, max-age=3600',
+    'Cache-Control': isTile ? 'public, max-age=3600' : 'no-cache, no-store, must-revalidate',
   });
   fs.createReadStream(filePath).pipe(res);
 });

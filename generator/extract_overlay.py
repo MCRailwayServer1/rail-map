@@ -427,12 +427,28 @@ def main():
                     mtr_adj.setdefault(u, []).append((v, arc_len))
                     mtr_adj.setdefault(v, []).append((u, arc_len))
 
+                    # Classify depth per sub-segment and merge consecutive collinear segments of identical depth
+                    segs = []
                     for k in range(len(pts) - 1):
                         ax, ay, az = pts[k]
                         bx, by, bz = pts[k + 1]
                         cls = hm_cache.classify_depth((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5)
+                        if segs and segs[-1][4] == cls:
+                            px1, pz1, px2, pz2, _ = segs[-1]
+                            # Collinear check (cross product ~ 0)
+                            vx1, vz1 = px2 - px1, pz2 - pz1
+                            vx2, vz2 = bx - ax, bz - az
+                            l1 = math.hypot(vx1, vz1)
+                            l2 = math.hypot(vx2, vz2)
+                            if l1 > 1e-6 and l2 > 1e-6 and abs(vx1 * vz2 - vz1 * vx2) / (l1 * l2) < 0.005:
+                                segs[-1][2] = round(bx, 1)
+                                segs[-1][3] = round(bz, 1)
+                                continue
+                        segs.append([round(ax, 1), round(az, 1), round(bx, 1), round(bz, 1), cls])
+                    for seg in segs:
+                        cls = seg[4]
                         depth_counts["surface" if cls == 0 else ("underground" if cls == 1 else "elevated")] += 1
-                        mtr_rails.append([round(ax, 1), round(az, 1), round(bx, 1), round(bz, 1), cls])
+                        mtr_rails.append(seg)
                 except Exception:
                     pass
 
