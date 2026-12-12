@@ -609,8 +609,21 @@ def main():
                     pts.append(cur)
                 return pts, arc
 
+            def classify_create_gauge(material: str) -> int:
+                m = str(material or "").lower()
+                if "monorail" in m:
+                    return 1  # monorail
+                if "_narrow" in m or m.endswith("narrow"):
+                    return 2  # narrow gauge
+                if "_wide" in m or m.endswith("wide"):
+                    return 3  # wide gauge
+                return 0  # standard gauge
+
             create_adj = {}  # (rawX, rawY, rawZ) -> [(v, arc_len), ...]
-            raw_create_sts = []  # (name, x, y, z, edge_nodes)
+            edge_gauge = {}  # (k1, k2) -> gauge
+            create_gauge_counts = {"standard": 0, "monorail": 0, "narrow": 0, "wide": 0}
+            gauge_names = ("standard", "monorail", "narrow", "wide")
+            raw_create_sts = []  # (name, x, y, z, edge_nodes, gauge)
 
             for g in data.get("RailGraphs", []):
                 nodes = g.get("Nodes", [])
@@ -634,6 +647,9 @@ def main():
                             c2 = coords[to]
                             k2 = raw_keys[to]
                             ed = c.get("EdgeData", {})
+                            gauge = classify_create_gauge(ed.get("Material", ""))
+                            edge_gauge[(k1, k2)] = gauge
+                            edge_gauge[(k2, k1)] = gauge
                             pts, arc = tessellate_create_curve(ed, c1, c2)
                             create_adj.setdefault(k1, []).append((k2, arc))
                             create_adj.setdefault(k2, []).append((k1, arc))
@@ -641,9 +657,10 @@ def main():
                                 ax, ay, az = pts[k]
                                 bx, by, bz = pts[k + 1]
                                 cls = hm_cache.classify_depth((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5)
-                                create_rails.append([round(ax, 1), round(az, 1), round(bx, 1), round(bz, 1), cls])
+                                create_gauge_counts[gauge_names[gauge]] += 1
+                                create_rails.append([round(ax, 1), round(az, 1), round(bx, 1), round(bz, 1), cls, gauge])
 
-                # Extract Overworld Create stations
+                # Extract Overworld Create stations (detecting gauge from attached edge!)
                 for st in g.get("Points", {}).get("create:station", []):
                     if st.get("TileDimension", ow_idx) != ow_idx:
                         continue
@@ -656,11 +673,14 @@ def main():
                             ek = (int(en.get("X", 0)), int(en.get("Y", 0)), int(en.get("Z", 0)))
                             if ek in create_adj:
                                 edge_nodes.append(ek)
-                    raw_create_sts.append((name, tx, ty, tz, edge_nodes))
+                    st_gauge = 0
+                    if len(edge_nodes) >= 2 and (edge_nodes[0], edge_nodes[1]) in edge_gauge:
+                        st_gauge = edge_gauge[(edge_nodes[0], edge_nodes[1])]
+                    raw_create_sts.append((name, tx, ty, tz, edge_nodes, st_gauge))
 
             # Deduplicate identical Create station names within 120 blocks (bidirectional platform markers)
-            grouped = []  # list of dicts: name, xs, ys, zs, nodes
-            for name, tx, ty, tz, enodes in raw_create_sts:
+            grouped = []  # list of dicts: name, xs, ys, zs, nodes, gauge
+            for name, tx, ty, tz, enodes, sg in raw_create_sts:
                 merged = False
                 for grp in grouped:
                     if grp["name"] == name:
@@ -669,10 +689,12 @@ def main():
                         if math.hypot(mx - tx, mz - tz) <= 120.0:
                             grp["xs"].append(tx); grp["ys"].append(ty); grp["zs"].append(tz)
                             grp["nodes"].update(enodes)
+                            if sg != 0:
+                                grp["gauge"] = sg
                             merged = True
                             break
                 if not merged:
-                    grouped.append({"name": name, "xs": [tx], "ys": [ty], "zs": [tz], "nodes": set(enodes)})
+                    grouped.append({"name": name, "xs": [tx], "ys": [ty], "zs": [tz], "nodes": set(enodes), "gauge": sg})
 
             grouped.sort(key=lambda g: g["name"])
             create_st_nodes = {}
@@ -683,6 +705,7 @@ def main():
                     "cx": round(sum(grp["xs"]) / len(grp["xs"])),
                     "cy": round(sum(grp["ys"]) / len(grp["ys"])),
                     "cz": round(sum(grp["zs"]) / len(grp["zs"])),
+                    "gauge": grp["gauge"],
                 })
                 create_st_nodes[idx] = grp["nodes"]
 

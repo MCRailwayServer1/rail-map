@@ -37,7 +37,19 @@ let tileExt = 'jxl';
 
 // Spatial index for fast viewport-only vector drawing
 const mtrBuckets = [new Map(), new Map(), new Map()];
-const createBuckets = [new Map(), new Map(), new Map()];
+// Create buckets indexed by [gauge][depth]: gauge 0=standard, 1=monorail, 2=narrow, 3=wide
+const createBuckets = [
+  [new Map(), new Map(), new Map()],
+  [new Map(), new Map(), new Map()],
+  [new Map(), new Map(), new Map()],
+  [new Map(), new Map(), new Map()],
+];
+const CREATE_GAUGE_STYLE = [
+  { color: '#c084fc', bg: 'rgba(30,16,44,0.86)', border: 'rgba(192,132,252,0.52)', fg: '#f5d0fe', lwMul: 1.0, tagCls: 'tag-create', tagLabel: 'Create' },
+  { color: '#fb923c', bg: 'rgba(42,20,8,0.88)', border: 'rgba(251,146,60,0.58)', fg: '#ffedd5', lwMul: 1.15, tagCls: 'tag-mono', tagLabel: 'モノレール' },
+  { color: '#4ade80', bg: 'rgba(10,36,20,0.88)', border: 'rgba(74,222,128,0.52)', fg: '#dcfce7', lwMul: 0.78, tagCls: 'tag-narrow', tagLabel: '狭軌' },
+  { color: '#f43f5e', bg: 'rgba(46,12,22,0.88)', border: 'rgba(244,63,94,0.55)', fg: '#ffe4e6', lwMul: 1.35, tagCls: 'tag-wide', tagLabel: '広軌' },
+];
 
 // Prepped stations & station-to-station rail graphs
 let mtrStations = [];    // { key: "m:0", kind: "mtr", id, name, shortName, cx, cz, x1, x2, z1, z2, labelW }
@@ -196,7 +208,7 @@ function finalizeBuckets(map) {
 
 function buildSpatialIndexes() {
   for (const m of mtrBuckets) m.clear();
-  for (const m of createBuckets) m.clear();
+  for (const g of createBuckets) for (const m of g) m.clear();
   mtrAdj.clear();
   createAdj.clear();
   stationByKey.clear();
@@ -210,9 +222,10 @@ function buildSpatialIndexes() {
 
   for (const c of overlay.createRails) {
     const cls = c[4] === 1 ? 1 : (c[4] === 2 ? 2 : 0);
-    insertSegmentBuckets(createBuckets[cls], c[0], c[1], c[2], c[3]);
+    const gauge = (c[5] >= 0 && c[5] <= 3) ? c[5] : 0;
+    insertSegmentBuckets(createBuckets[gauge][cls], c[0], c[1], c[2], c[3]);
   }
-  for (const m of createBuckets) finalizeBuckets(m);
+  for (const g of createBuckets) for (const m of g) finalizeBuckets(m);
 
   // Pre-measure all MTR & Create station labels ONCE
   ctx.font = 'bold 11px system-ui, sans-serif';
@@ -432,16 +445,28 @@ function rebuildVectorLayer() {
   const gx0 = Math.floor(vx0 / CELL_SIZE), gx1 = Math.floor(vx1 / CELL_SIZE);
   const gz0 = Math.floor(vz0 / CELL_SIZE), gz1 = Math.floor(vz1 / CELL_SIZE);
 
-  // Create Tracks
+  // Create Tracks (distinguishes standard / monorail / narrow / wide gauge!)
   if (layers.create) {
-    const lw = Math.max(1.4, Math.min(3.4, 5 * vecScale));
-    if (layers.depth) {
-      strokeSpatialBucketsTo(vecCtx, createBuckets[1], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(192, 132, 252, 0.80)', lw, [6, 4]);
-      strokeSpatialBucketsTo(vecCtx, createBuckets[0], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(192, 132, 252, 0.94)', lw);
-      strokeSpatialBucketsTo(vecCtx, createBuckets[2], gx0, gx1, gz0, gz1, toX, toZ, '#e879f9', lw + 0.5);
-    } else {
-      for (let c = 0; c < 3; c++) {
-        strokeSpatialBucketsTo(vecCtx, createBuckets[c], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(192, 132, 252, 0.94)', lw);
+    const baseLw = Math.max(1.4, Math.min(3.4, 5 * vecScale));
+    const drawCasing = vecScale >= 0.30;
+    for (let g = 0; g < 4; g++) {
+      const st = CREATE_GAUGE_STYLE[g];
+      const lw = baseLw * st.lwMul;
+      if (layers.depth) {
+        strokeSpatialBucketsTo(vecCtx, createBuckets[g][1], gx0, gx1, gz0, gz1, toX, toZ, st.color, lw, [6, 4]);
+        if (drawCasing && g === 1) strokeSpatialBucketsTo(vecCtx, createBuckets[g][0], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13,17,23,0.72)', lw + 2);
+        strokeSpatialBucketsTo(vecCtx, createBuckets[g][0], gx0, gx1, gz0, gz1, toX, toZ, st.color, lw);
+        if (drawCasing) strokeSpatialBucketsTo(vecCtx, createBuckets[g][2], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13,17,23,0.78)', lw + 2.2);
+        strokeSpatialBucketsTo(vecCtx, createBuckets[g][2], gx0, gx1, gz0, gz1, toX, toZ, st.color, lw + 0.5);
+      } else {
+        if (drawCasing && g === 1) {
+          for (let c = 0; c < 3; c++) {
+            strokeSpatialBucketsTo(vecCtx, createBuckets[g][c], gx0, gx1, gz0, gz1, toX, toZ, 'rgba(13,17,23,0.72)', lw + 2);
+          }
+        }
+        for (let c = 0; c < 3; c++) {
+          strokeSpatialBucketsTo(vecCtx, createBuckets[g][c], gx0, gx1, gz0, gz1, toX, toZ, st.color, lw);
+        }
       }
     }
   }
@@ -659,13 +684,14 @@ function frame() {
     }
   }
 
-  // Draw Create stations (purple diamonds)
+  // Draw Create stations (gauge-colored diamonds: purple=standard, orange=monorail, green=narrow, rose=wide)
   if (layers.createSt) {
     for (let i = 0; i < createStations.length; i++) {
       const st = createStations[i];
       if (st.cx < vx0 - 200 || st.cx > vx1 + 200 || st.cz < vz0 - 200 || st.cz > vz1 + 200) continue;
       const sx = w2sX(st.cx), sy = w2sZ(st.cz);
       const isSel = selectedStation && selectedStation.key === st.key;
+      const gs = CREATE_GAUGE_STYLE[st.gauge || 0] || CREATE_GAUGE_STYLE[0];
       const r = isSel ? 6.5 : 4.5;
 
       ctx.beginPath();
@@ -674,7 +700,7 @@ function frame() {
       ctx.lineTo(sx, sy + r);
       ctx.lineTo(sx - r, sy);
       ctx.closePath();
-      ctx.fillStyle = isSel ? '#fde047' : '#e879f9';
+      ctx.fillStyle = isSel ? '#fde047' : gs.color;
       ctx.fill();
       ctx.lineWidth = isSel ? 2.2 : 1.5;
       ctx.strokeStyle = '#0f172a';
@@ -683,9 +709,9 @@ function frame() {
       if (layers.labels) {
         tryDrawLabel(
           sx, sy, st.shortName, st.labelW,
-          isSel ? 'rgba(250,204,21,0.95)' : 'rgba(30,16,44,0.86)',
-          isSel ? '#fde047' : 'rgba(232,121,249,0.50)',
-          isSel ? '#0f172a' : '#f5d0fe'
+          isSel ? 'rgba(250,204,21,0.95)' : gs.bg,
+          isSel ? '#fde047' : gs.border,
+          isSel ? '#0f172a' : gs.fg
         );
       }
     }
@@ -725,9 +751,15 @@ function routeTitleAndSub(rt) {
   return { title, sub: rest.join(' / ') };
 }
 
+function stationTagHtml(st) {
+  if (st.kind === 'mtr') return '<span class="tag-mtr">MTR</span>';
+  const gs = CREATE_GAUGE_STYLE[st.gauge || 0] || CREATE_GAUGE_STYLE[0];
+  return `<span class="${gs.tagCls}">${gs.tagLabel}</span>`;
+}
+
 function renderStationInfo(st) {
   const isMtr = st.kind === 'mtr';
-  const tag = isMtr ? '<span class="tag-mtr">MTR</span>' : '<span class="tag-create">Create</span>';
+  const tag = stationTagHtml(st);
   const adjMap = isMtr ? mtrAdj : createAdj;
   const stList = isMtr ? mtrStations : createStations;
   const neighbors = (adjMap.get(st.id) || [])
@@ -1200,7 +1232,7 @@ function updateSearchDropdown() {
   } else {
     searchResults.innerHTML = matches
       .map((s) => {
-        const tag = s.kind === 'mtr' ? '<span class="tag-mtr">MTR</span>' : '<span class="tag-create">Create</span>';
+        const tag = stationTagHtml(s);
         return `<div class="dd-item" data-key="${s.key}"><span class="dd-left">${tag}<span class="dd-name">${escHtml(s.shortName)}</span></span><span class="dd-coord">${s.cx},${s.cz}</span></div>`;
       })
       .join('');
