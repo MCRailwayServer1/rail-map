@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=8';
+import { RailMap3D } from './view3d.js?v=9';
 
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
@@ -23,6 +23,10 @@ const tabMeasure = document.getElementById('tab-measure');
 const tabRoutes = document.getElementById('tab-routes');
 const selFrom = document.getElementById('m-from');
 const selTo = document.getElementById('m-to');
+const mViasEl = document.getElementById('m-vias');
+const selMode = document.getElementById('m-mode');
+const selRouteWrap = document.getElementById('m-route-wrap');
+const selRoute = document.getElementById('m-route');
 const mResult = document.getElementById('m-result');
 const routeFilter = document.getElementById('route-filter');
 const routeList = document.getElementById('route-list');
@@ -60,9 +64,9 @@ const createAdj = new Map(); // id -> [[neighborId, dist], ...]
 // Highlight / selection state
 let selectedStation = null;
 let highlightedRoute = null;
-let measurePathPts = null;      // [[x, z], ...] drawn on map
-let measureIsRail = false;      // true = exact curved rail path, false = straight-line fallback
-let measureViaStations = [];    // [stationObj, ...] highlighted with start/transfer/end rings
+let measureVias = [];            // ['m:12', ...] intermediate waypoint station keys
+let measureDirectIdx = 0;        // selected direct candidate index when multiple direct routes match
+let measureHighlight = null;     // { segments: [{ pts, color, dashed }], markers: [{ x, z, kind, tag }] }
 
 // Camera
 let camX = 0;
@@ -668,55 +672,68 @@ function frame() {
     ctx.restore();
   }
 
-  // 8. Distance measurement highlight path (exact curved rails + start/transfer/goal station rings!)
-  if (measurePathPts && measurePathPts.length >= 2) {
-    ctx.save();
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.beginPath();
-    measurePathPts.forEach(([x, z], i) => {
-      const sx = w2sX(x), sy = w2sZ(z);
-      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
-    });
-    if (measureIsRail) {
-      ctx.strokeStyle = 'rgba(34, 197, 94, 0.28)';
-      ctx.lineWidth = 12;
-      ctx.stroke();
-      ctx.strokeStyle = 'rgba(13, 17, 23, 0.90)';
-      ctx.lineWidth = 7.5;
-      ctx.stroke();
-      ctx.strokeStyle = '#4ade80';
-      ctx.lineWidth = 4.2;
-      ctx.stroke();
-    } else {
-      ctx.strokeStyle = 'rgba(13, 17, 23, 0.88)';
-      ctx.lineWidth = 6.5;
-      ctx.stroke();
-      ctx.strokeStyle = '#4ade80';
-      ctx.lineWidth = 3.2;
-      ctx.setLineDash([10, 6]);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-  if (measureViaStations.length >= 2) {
-    ctx.save();
-    for (let i = 0; i < measureViaStations.length; i++) {
-      const st = measureViaStations[i];
-      const sx = w2sX(st.cx), sy = w2sZ(st.cz);
-      const isStart = i === 0;
-      const isEnd = i === measureViaStations.length - 1;
-      const col = isStart ? '#22c55e' : (isEnd ? '#f43f5e' : '#facc15');
-      const r = (isStart || isEnd) ? 8.5 : 6.5;
+  // 8. Distance measurement highlight (exact curved route/rail segments + start/transfer/waypoint/end markers!)
+  if (measureHighlight) {
+    for (const seg of measureHighlight.segments) {
+      if (!seg.pts || seg.pts.length < 2) continue;
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       ctx.beginPath();
-      ctx.arc(sx, sy, r, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(13, 17, 23, 0.72)';
-      ctx.fill();
-      ctx.lineWidth = 2.6;
-      ctx.strokeStyle = col;
-      ctx.stroke();
+      for (let i = 0; i < seg.pts.length; i++) {
+        const sx = w2sX(seg.pts[i][0]), sy = w2sZ(seg.pts[i][1]);
+        if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+      }
+      if (seg.dashed) {
+        ctx.strokeStyle = 'rgba(13, 17, 23, 0.88)';
+        ctx.lineWidth = 6;
+        ctx.stroke();
+        ctx.strokeStyle = seg.color || '#fbbf24';
+        ctx.lineWidth = 3;
+        ctx.setLineDash([8, 5]);
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.20)';
+        ctx.lineWidth = 11.5;
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(13, 17, 23, 0.92)';
+        ctx.lineWidth = 7.8;
+        ctx.stroke();
+        ctx.strokeStyle = seg.color || '#4ade80';
+        ctx.lineWidth = 4.4;
+        ctx.stroke();
+      }
+      ctx.restore();
     }
-    ctx.restore();
+    if (measureHighlight.markers && measureHighlight.markers.length > 0) {
+      ctx.save();
+      ctx.font = 'bold 10.5px system-ui, sans-serif';
+      for (const mk of measureHighlight.markers) {
+        const sx = w2sX(mk.x), sy = w2sZ(mk.z);
+        const col = mk.kind === 'start' ? '#22c55e'
+          : (mk.kind === 'end' ? '#f43f5e'
+            : (mk.kind === 'transfer' ? '#fbbf24' : '#38bdf8'));
+        const r = (mk.kind === 'start' || mk.kind === 'end' || mk.kind === 'transfer') ? 8.5 : 6.5;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(13, 17, 23, 0.78)';
+        ctx.fill();
+        ctx.lineWidth = 2.6;
+        ctx.strokeStyle = col;
+        ctx.stroke();
+        if (mk.tag) {
+          const pw = mk.tag.length >= 2 ? 32 : 20;
+          const ph = 15;
+          const px = sx - pw * 0.5;
+          const py = sy - r - ph - 3;
+          ctx.fillStyle = col;
+          ctx.fillRect(px, py, pw, ph);
+          ctx.fillStyle = '#0f172a';
+          ctx.fillText(mk.tag, px + 5, py + 11);
+        }
+      }
+      ctx.restore();
+    }
   }
 
   // 9. MTR & Create Stations + zero-measureText non-overlapping labels
@@ -860,7 +877,8 @@ function renderStationInfo(st) {
     <div class="sp-title">${tag}<span>${escHtml(st.shortName)}</span></div>
     <div class="sp-sub">${escHtml(st.name)}<br>X=${st.cx}, Z=${st.cz}</div>
     <div class="sp-btn-row">
-      <button class="icon-btn primary" id="btn-set-from">ここから距離を測る</button>
+      <button class="icon-btn primary" id="btn-set-from">起点にセット</button>
+      <button class="icon-btn" id="btn-add-via-st">経由に追加</button>
       <button class="icon-btn" id="btn-set-to">終点にセット</button>
       <button class="icon-btn" id="btn-copy-tp">/tp コピー</button>
     </div>
@@ -907,11 +925,20 @@ function renderStationInfo(st) {
 
   document.getElementById('btn-set-from').onclick = () => {
     selFrom.value = st.key;
+    measureDirectIdx = 0;
+    openPanel('measure');
+    recalcMeasure();
+  };
+  document.getElementById('btn-add-via-st').onclick = () => {
+    if (!measureVias.includes(st.key)) measureVias.push(st.key);
+    measureDirectIdx = 0;
+    renderMeasureVias();
     openPanel('measure');
     recalcMeasure();
   };
   document.getElementById('btn-set-to').onclick = () => {
     selTo.value = st.key;
+    measureDirectIdx = 0;
     openPanel('measure');
     recalcMeasure();
   };
@@ -934,9 +961,7 @@ function showRouteDetail(rIdx) {
   const rt = overlay.routes[rIdx];
   if (!rt) return;
   highlightedRoute = rt;
-  measurePathPts = null;
-  measureIsRail = false;
-  measureViaStations = [];
+  measureHighlight = null;
   openPanel('routes');
 
   let html = `
@@ -1016,6 +1041,8 @@ function renderRouteList() {
   });
 }
 
+let stationOptionsHtml = '';
+
 function populateMeasureSelects() {
   const opts = ['<option value="">駅を選択...</option>'];
   opts.push('<optgroup label="MTR 駅">');
@@ -1023,38 +1050,606 @@ function populateMeasureSelects() {
   opts.push('</optgroup><optgroup label="Create 駅">');
   for (const s of createStations) opts.push(`<option value="${s.key}">[Create] ${escHtml(s.shortName)}</option>`);
   opts.push('</optgroup>');
-  const html = opts.join('');
-  selFrom.innerHTML = html;
-  selTo.innerHTML = html;
+  stationOptionsHtml = opts.join('');
+  selFrom.innerHTML = stationOptionsHtml;
+  selTo.innerHTML = stationOptionsHtml;
+  renderMeasureVias();
+  populateMeasureRouteSelect();
+}
+
+function renderMeasureVias() {
+  if (!mViasEl) return;
+  if (measureVias.length === 0) {
+    mViasEl.innerHTML = '';
+    return;
+  }
+  mViasEl.innerHTML = measureVias
+    .map(
+      (key, idx) => `<div class="m-via-row">
+        <span class="m-via-tag">経由${idx + 1}</span>
+        <select data-via-idx="${idx}">${stationOptionsHtml}</select>
+        <button class="m-via-del" data-del-via="${idx}" title="経由駅を削除">×</button>
+      </div>`
+    )
+    .join('');
+  mViasEl.querySelectorAll('select[data-via-idx]').forEach((el) => {
+    const idx = Number(el.dataset.viaIdx);
+    el.value = measureVias[idx] || '';
+    el.onchange = () => {
+      measureVias[idx] = el.value;
+      measureDirectIdx = 0;
+      recalcMeasure();
+    };
+  });
+  mViasEl.querySelectorAll('button[data-del-via]').forEach((el) => {
+    el.onclick = () => {
+      measureVias.splice(Number(el.dataset.delVia), 1);
+      measureDirectIdx = 0;
+      renderMeasureVias();
+      recalcMeasure();
+    };
+  });
+}
+
+function populateMeasureRouteSelect(seqMtrIds = null) {
+  if (!selRoute) return;
+  const prevVal = selRoute.value;
+  const rts = overlay?.routes || [];
+  const items = rts.map((rt, idx) => {
+    const { title } = routeTitleAndSub(rt);
+    let matches = false;
+    if (seqMtrIds && seqMtrIds.length >= 2) {
+      matches = Boolean(matchRouteSubsequence(rt, idx, seqMtrIds));
+    }
+    return { idx, title, matches, stopsLen: (rt.stops || []).length };
+  });
+  items.sort((a, b) => (b.matches ? 1 : 0) - (a.matches ? 1 : 0) || a.title.localeCompare(b.title, 'ja'));
+  const opts = ['<option value="">路線を選択...</option>'];
+  for (const it of items) {
+    const prefix = it.matches ? '★ ' : '';
+    opts.push(`<option value="${it.idx}">${prefix}${escHtml(it.title)} (${it.stopsLen}駅)</option>`);
+  }
+  selRoute.innerHTML = opts.join('');
+  if (prevVal !== '' && Number(prevVal) >= 0 && Number(prevVal) < rts.length) {
+    selRoute.value = prevVal;
+  } else if (seqMtrIds && items.length > 0 && items[0].matches) {
+    selRoute.value = String(items[0].idx);
+  }
+}
+
+function sliceRoutePts(rt, i0, i1) {
+  const s0 = rt.stops[i0], s1 = rt.stops[i1];
+  if (s0 && s1 && Number.isFinite(s0.pi) && Number.isFinite(s1.pi) && s1.pi > s0.pi && rt.pts && rt.pts.length > s1.pi) {
+    return rt.pts.slice(s0.pi, s1.pi + 1);
+  }
+  return rt.stops.slice(i0, i1 + 1).map((s) => [s.x, s.z]);
+}
+
+// Find shortest ordered subsequence [s0, s1, ..., sm] on a single MTR route
+function matchRouteSubsequence(rt, routeIdx, stationIds) {
+  const stops = rt.stops || [];
+  if (stops.length < 2 || stationIds.length < 2) return null;
+  let best = null;
+  for (let i0 = 0; i0 < stops.length; i0++) {
+    if (stops[i0].sid !== stationIds[0]) continue;
+    let cur = i0;
+    let ok = true;
+    const hitIdxs = [i0];
+    for (let k = 1; k < stationIds.length; k++) {
+      let found = -1;
+      for (let j = cur + 1; j < stops.length; j++) {
+        if (stops[j].sid === stationIds[k]) { found = j; break; }
+      }
+      if (found < 0) { ok = false; break; }
+      cur = found;
+      hitIdxs.push(cur);
+    }
+    if (!ok) continue;
+    const dist = Math.max(0, (stops[cur].cumDist || 0) - (stops[i0].cumDist || 0));
+    if (!best || dist < best.dist) {
+      best = {
+        routeIdx,
+        route: rt,
+        startIdx: i0,
+        endIdx: cur,
+        hitIdxs,
+        dist,
+        pts: sliceRoutePts(rt, i0, cur),
+        stops: stops.slice(i0, cur + 1),
+      };
+    }
+  }
+  return best;
+}
+
+function findDirectRoutes(stationIds) {
+  const out = [];
+  const rts = overlay?.routes || [];
+  for (let i = 0; i < rts.length; i++) {
+    const m = matchRouteSubsequence(rts[i], i, stationIds);
+    if (m) out.push(m);
+  }
+  out.sort((a, b) => a.dist - b.dist);
+  return out;
+}
+
+// Route-aware multi-waypoint Dijkstra over MTR routes (explicitly tracks transfers & platform walk gaps!)
+function findRouteTransferPath(stationIds) {
+  const rts = overlay?.routes || [];
+  if (rts.length === 0 || stationIds.length < 2) return null;
+  const m = stationIds.length - 1;
+
+  // Map stationId -> list of { rIdx, sIdx }
+  const stOcc = new Map();
+  for (let rIdx = 0; rIdx < rts.length; rIdx++) {
+    const stops = rts[rIdx].stops || [];
+    for (let sIdx = 0; sIdx < stops.length; sIdx++) {
+      const sid = stops[sIdx].sid;
+      if (sid === null || sid === undefined) continue;
+      if (!stOcc.has(sid)) stOcc.set(sid, []);
+      stOcc.get(sid).push({ rIdx, sIdx });
+    }
+  }
+
+  const TRANSFER_PENALTY = 120; // prefer direct routes over unnecessary short transfers
+  const distCost = new Map();
+  const prev = new Map();
+  const visited = new Set();
+  // pq item: [cost, railDist, transfers, walkDist, wpIdx, rIdx, sIdx, justTransferred]
+  const pq = [];
+  const stateKey = (wp, r, s) => `${wp}:${r}:${s}`;
+
+  for (const occ of (stOcc.get(stationIds[0]) || [])) {
+    const k = stateKey(0, occ.rIdx, occ.sIdx);
+    distCost.set(k, 0);
+    pq.push([0, 0, 0, 0, 0, occ.rIdx, occ.sIdx, false]);
+  }
+
+  let goalItem = null;
+  while (pq.length > 0) {
+    let bi = 0;
+    for (let i = 1; i < pq.length; i++) {
+      if (pq[i][0] < pq[bi][0]) bi = i;
+    }
+    const item = pq.splice(bi, 1)[0];
+    const [cost, railDist, transfers, walkDist, wpIdx, rIdx, sIdx, justTr] = item;
+    const k = stateKey(wpIdx, rIdx, sIdx);
+    if (visited.has(k)) continue;
+    visited.add(k);
+
+    if (wpIdx === m) {
+      goalItem = item;
+      break;
+    }
+
+    const rt = rts[rIdx];
+    const curStop = rt.stops[sIdx];
+
+    // 1. Advance along the same route (0 transfers, exact trackDist)
+    if (sIdx + 1 < rt.stops.length) {
+      const nextStop = rt.stops[sIdx + 1];
+      const hopD = nextStop.trackDist || 0;
+      const nextWp = (wpIdx < m && nextStop.sid === stationIds[wpIdx + 1]) ? wpIdx + 1 : wpIdx;
+      const nk = stateKey(nextWp, rIdx, sIdx + 1);
+      const nCost = cost + hopD;
+      if (nCost < (distCost.get(nk) ?? Infinity)) {
+        distCost.set(nk, nCost);
+        prev.set(nk, { prevKey: k, type: 'ride', rIdx, fromStop: sIdx, toStop: sIdx + 1, hopD });
+        pq.push([nCost, railDist + hopD, transfers, walkDist, nextWp, rIdx, sIdx + 1, false]);
+      }
+    }
+
+    // 2. Transfer to another route serving the same station
+    if (!justTr && curStop.sid !== null && curStop.sid !== undefined) {
+      for (const occ of (stOcc.get(curStop.sid) || [])) {
+        if (occ.rIdx === rIdx) continue;
+        const targetStop = rts[occ.rIdx].stops[occ.sIdx];
+        const walk = Math.hypot(targetStop.x - curStop.x, targetStop.z - curStop.z);
+        const nk = stateKey(wpIdx, occ.rIdx, occ.sIdx);
+        const nCost = cost + walk + TRANSFER_PENALTY;
+        if (nCost < (distCost.get(nk) ?? Infinity)) {
+          distCost.set(nk, nCost);
+          prev.set(nk, {
+            prevKey: k,
+            type: 'transfer',
+            sid: curStop.sid,
+            fromRIdx: rIdx,
+            toRIdx: occ.rIdx,
+            fromPt: [curStop.x, curStop.z],
+            toPt: [targetStop.x, targetStop.z],
+            walk,
+          });
+          pq.push([nCost, railDist, transfers + 1, walkDist + walk, wpIdx, occ.rIdx, occ.sIdx, true]);
+        }
+      }
+    }
+  }
+
+  if (!goalItem) return null;
+  const [, totalRailDist, transfers, totalWalkDist, gWp, gR, gS] = goalItem;
+
+  // Reconstruct step sequence
+  const steps = [];
+  let curK = stateKey(gWp, gR, gS);
+  while (prev.has(curK)) {
+    const p = prev.get(curK);
+    steps.push(p);
+    curK = p.prevKey;
+  }
+  steps.reverse();
+
+  // Group consecutive 'ride' steps into route legs
+  const legs = [];
+  const transferList = [];
+  for (const st of steps) {
+    if (st.type === 'ride') {
+      const last = legs[legs.length - 1];
+      if (last && last.routeIdx === st.rIdx && last.endIdx === st.fromStop) {
+        last.endIdx = st.toStop;
+        last.dist += st.hopD;
+      } else {
+        legs.push({
+          routeIdx: st.rIdx,
+          route: rts[st.rIdx],
+          startIdx: st.fromStop,
+          endIdx: st.toStop,
+          dist: st.hopD,
+        });
+      }
+    } else if (st.type === 'transfer') {
+      transferList.push({
+        sid: st.sid,
+        station: mtrStations[st.sid],
+        fromRoute: rts[st.fromRIdx],
+        toRoute: rts[st.toRIdx],
+        fromPt: st.fromPt,
+        toPt: st.toPt,
+        walk: st.walk,
+      });
+    }
+  }
+  for (const leg of legs) {
+    leg.pts = sliceRoutePts(leg.route, leg.startIdx, leg.endIdx);
+    leg.stops = leg.route.stops.slice(leg.startIdx, leg.endIdx + 1);
+  }
+  return { totalRailDist, transfers, totalWalkDist, legs, transferList };
+}
+
+function findWaypointedRailPath(adjMap, stList, stationIds) {
+  let totalDist = 0;
+  const fullPath = [];
+  const fullLegs = [];
+  const fullPts = [];
+  for (let i = 0; i < stationIds.length - 1; i++) {
+    const sp = shortestStationPath(adjMap, stationIds[i], stationIds[i + 1]);
+    if (!sp) return null;
+    totalDist += sp.dist;
+    for (let k = 0; k < sp.path.length; k++) {
+      if (fullPath.length > 0 && k === 0) continue;
+      fullPath.push(sp.path[k]);
+    }
+    fullLegs.push(...sp.legs);
+    const segPts = (sp.pts && sp.pts.length >= 2) ? sp.pts : sp.path.map((id) => [stList[id].cx, stList[id].cz]);
+    for (let k = 0; k < segPts.length; k++) {
+      if (fullPts.length > 0 && fullPts[fullPts.length - 1][0] === segPts[k][0] && fullPts[fullPts.length - 1][1] === segPts[k][1]) continue;
+      fullPts.push(segPts[k]);
+    }
+  }
+  return { dist: totalDist, path: fullPath, legs: fullLegs, pts: fullPts };
+}
+
+function fitViewportToHighlight(a, b, highlight) {
+  let x0 = Math.min(a.cx, b.cx), x1 = Math.max(a.cx, b.cx);
+  let z0 = Math.min(a.cz, b.cz), z1 = Math.max(a.cz, b.cz);
+  if (highlight) {
+    for (const seg of highlight.segments) {
+      for (const [x, z] of (seg.pts || [])) {
+        if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (z < z0) z0 = z; if (z > z1) z1 = z;
+      }
+    }
+  }
+  camX = (x0 + x1) * 0.5;
+  camZ = (z0 + z1) * 0.5;
+  scale = Math.max(0.02, Math.min(1.1, Math.min((viewW * 0.62) / Math.max(350, x1 - x0), (viewH * 0.72) / Math.max(350, z1 - z0))));
+  updateHash();
 }
 
 function recalcMeasure() {
+  const mode = selMode ? selMode.value : 'auto';
+  if (selRouteWrap) selRouteWrap.classList.toggle('hidden', mode !== 'route');
+
   const a = stationByKey.get(selFrom.value);
   const b = stationByKey.get(selTo.value);
+  const viaObjs = measureVias.map((k) => stationByKey.get(k)).filter(Boolean);
+
   if (!a || !b) {
-    measurePathPts = null;
-    measureIsRail = false;
-    measureViaStations = [];
-    mResult.innerHTML = '<div class="sp-empty">起点駅と終点駅を選ぶと、直線距離と線路経由の最短距離を計算し、経路をマップ上にハイライトします。</div>';
+    measureHighlight = null;
+    mResult.innerHTML = '<div class="sp-empty">起点駅と終点駅を選ぶと、制約条件（同一路線限定・路線指定・経由駅・乗換判定）に沿って距離を計測し、経路をマップ上にハイライトします。</div>';
     scheduleRender();
     return;
   }
 
   highlightedRoute = null;
+  const seqObjs = [a, ...viaObjs, b];
+  const allSameKind = seqObjs.every((s) => s.kind === a.kind);
   const straight = Math.hypot(b.cx - a.cx, b.cz - a.cz);
+
+  if (allSameKind && a.kind === 'mtr') {
+    populateMeasureRouteSelect(seqObjs.map((s) => s.id));
+  }
+
   let railHtml = '';
-  if (a.kind === b.kind) {
+  let highlight = null;
+
+  if (!allSameKind) {
+    highlight = {
+      segments: [{ pts: seqObjs.map((s) => [s.cx, s.cz]), color: '#94a3b8', dashed: true }],
+      markers: [
+        { x: a.cx, z: a.cz, kind: 'start', tag: '発' },
+        ...viaObjs.map((v) => ({ x: v.cx, z: v.cz, kind: 'via', tag: '経由' })),
+        { x: b.cx, z: b.cz, kind: 'end', tag: '着' },
+      ],
+    };
+    railHtml = `<div class="m-box">
+      <div class="m-head-row"><span class="sp-sec-h">線路経由</span><span class="m-badge m-badge-approx">異種路線（接続なし）</span></div>
+      <div class="sp-empty">MTR と Create が混在しているため直線距離のみ表示しています。</div>
+    </div>`;
+  } else if (a.kind === 'mtr' && (mode === 'direct' || mode === 'route')) {
+    const seqIds = seqObjs.map((s) => s.id);
+    if (mode === 'direct') {
+      const cands = findDirectRoutes(seqIds);
+      if (cands.length > 0) {
+        if (measureDirectIdx >= cands.length) measureDirectIdx = 0;
+        const pick = cands[measureDirectIdx];
+        const { title } = routeTitleAndSub(pick.route);
+        highlight = {
+          segments: [{ pts: pick.pts, color: pick.route.color || '#4ade80', dashed: false }],
+          markers: [
+            { x: pick.stops[0].x, z: pick.stops[0].z, kind: 'start', tag: '発' },
+            ...viaObjs.map((v) => ({ x: v.cx, z: v.cz, kind: 'via', tag: '経由' })),
+            { x: pick.stops[pick.stops.length - 1].x, z: pick.stops[pick.stops.length - 1].z, kind: 'end', tag: '着' },
+          ],
+        };
+        const stopRows = pick.stops.map((sp, i) => {
+          const hop = i === 0 ? '起点' : `+${fmtDistShort(sp.trackDist)} / 計${fmtDistShort((sp.cumDist || 0) - (pick.stops[0].cumDist || 0))}`;
+          return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
+            <span class="stop-dot" style="background:${pick.route.color}"></span>
+            <span>${escHtml(sp.name.split('|')[0])}</span>
+            <span class="stop-hop">${hop}</span>
+          </div>`;
+        }).join('');
+        const candHtml = cands.length > 1
+          ? `<div class="sp-sec-h" style="margin-top:8px">該当する直通路線 (${cands.length}件・クリックで切替)</div>
+             <div class="m-cand-list">${cands.map((c, idx) => {
+               const ct = routeTitleAndSub(c.route).title;
+               return `<button class="m-cand-btn ${idx === measureDirectIdx ? 'active' : ''}" style="border-left-color:${c.route.color}" data-cand="${idx}">
+                 <span>${escHtml(ct)}</span><span class="dist-val">${fmtDistShort(c.dist)}</span>
+               </button>`;
+             }).join('')}</div>`
+          : '';
+        railHtml = `<div class="m-box">
+          <div class="m-head-row">
+            <span class="sp-sec-h">同一路線 厳密距離 (MTR)</span>
+            <span class="m-badge m-badge-exact">✓ 同一路線・厳密</span>
+          </div>
+          <div class="m-big">${fmtDist(pick.dist)}</div>
+          <div class="m-leg-card" style="border-left-color:${pick.route.color}">
+            <div class="m-leg-head"><span>${escHtml(title)}</span><span>${pick.stops.length}駅</span></div>
+            ${stopRows}
+          </div>
+          ${candHtml}
+        </div>`;
+      } else {
+        highlight = {
+          segments: [{ pts: seqObjs.map((s) => [s.cx, s.cz]), color: '#fbbf24', dashed: true }],
+          markers: [
+            { x: a.cx, z: a.cz, kind: 'start', tag: '発' },
+            ...viaObjs.map((v) => ({ x: v.cx, z: v.cz, kind: 'via', tag: '経由' })),
+            { x: b.cx, z: b.cz, kind: 'end', tag: '着' },
+          ],
+        };
+        railHtml = `<div class="m-box">
+          <div class="m-head-row">
+            <span class="sp-sec-h">同一路線限定</span>
+            <span class="m-badge m-badge-transfer">直通なし（要乗換）</span>
+          </div>
+          <div class="sp-empty">指定した駅順を1本で直通する MTR 路線が見つかりません（逆方向のみ運行、または乗換が必要です）。</div>
+          <div class="sp-btn-row" style="margin-top:8px">
+            <button class="icon-btn primary" id="btn-switch-auto">乗換ありで探索</button>
+            <button class="icon-btn" id="btn-inline-swap">起終点を入替</button>
+          </div>
+        </div>`;
+      }
+    } else {
+      // mode === 'route'
+      const rIdx = selRoute && selRoute.value !== '' ? Number(selRoute.value) : -1;
+      const rt = rIdx >= 0 ? overlay.routes[rIdx] : null;
+      if (!rt) {
+        railHtml = `<div class="m-box"><div class="sp-empty">上の「対象路線」ドロップダウンから MTR 路線を選択してください。</div></div>`;
+      } else {
+        const m = matchRouteSubsequence(rt, rIdx, seqIds);
+        const { title } = routeTitleAndSub(rt);
+        if (m) {
+          highlight = {
+            segments: [{ pts: m.pts, color: rt.color || '#38bdf8', dashed: false }],
+            markers: [
+              { x: m.stops[0].x, z: m.stops[0].z, kind: 'start', tag: '発' },
+              ...viaObjs.map((v) => ({ x: v.cx, z: v.cz, kind: 'via', tag: '経由' })),
+              { x: m.stops[m.stops.length - 1].x, z: m.stops[m.stops.length - 1].z, kind: 'end', tag: '着' },
+            ],
+          };
+          const stopRows = m.stops.map((sp, i) => {
+            const hop = i === 0 ? '起点' : `+${fmtDistShort(sp.trackDist)} / 計${fmtDistShort((sp.cumDist || 0) - (m.stops[0].cumDist || 0))}`;
+            return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
+              <span class="stop-dot" style="background:${rt.color}"></span>
+              <span>${escHtml(sp.name.split('|')[0])}</span>
+              <span class="stop-hop">${hop}</span>
+            </div>`;
+          }).join('');
+          railHtml = `<div class="m-box">
+            <div class="m-head-row">
+              <span class="sp-sec-h">指定路線 厳密距離</span>
+              <span class="m-badge m-badge-exact">✓ 指定路線・厳密</span>
+            </div>
+            <div class="m-big">${fmtDist(m.dist)}</div>
+            <div class="m-leg-card" style="border-left-color:${rt.color}">
+              <div class="m-leg-head"><span>${escHtml(title)}</span><span>${m.stops.length}駅</span></div>
+              ${stopRows}
+            </div>
+          </div>`;
+        } else {
+          const revMatch = matchRouteSubsequence(rt, rIdx, seqIds.slice().reverse());
+          highlight = {
+            segments: [{ pts: rt.pts, color: rt.color || '#38bdf8', dashed: true }],
+            markers: [
+              { x: a.cx, z: a.cz, kind: 'start', tag: '発' },
+              { x: b.cx, z: b.cz, kind: 'end', tag: '着' },
+            ],
+          };
+          railHtml = `<div class="m-box">
+            <div class="m-head-row">
+              <span class="sp-sec-h">指定路線: ${escHtml(title)}</span>
+              <span class="m-badge m-badge-approx">経路不一致</span>
+            </div>
+            <div class="sp-empty">${revMatch ? 'この路線は逆方向（終点→起点）の運行です。起終点を入れ替えると計測できます。' : '指定路線は選択した全駅をこの順序で経由しません。'}</div>
+            ${revMatch ? '<div class="sp-btn-row" style="margin-top:8px"><button class="icon-btn primary" id="btn-inline-swap">起終点を入替</button></div>' : ''}
+          </div>`;
+        }
+      }
+    }
+  } else if (a.kind === 'mtr' && mode === 'auto') {
+    // Route-aware transfer search (exact if 0 transfers, explicitly flags transfers if >= 1!)
+    const seqIds = seqObjs.map((s) => s.id);
+    const rp = findRouteTransferPath(seqIds);
+    if (rp && rp.legs.length > 0) {
+      const segs = [];
+      const markers = [];
+      const firstStop = rp.legs[0].stops[0];
+      const lastLeg = rp.legs[rp.legs.length - 1];
+      const lastStop = lastLeg.stops[lastLeg.stops.length - 1];
+      markers.push({ x: firstStop.x, z: firstStop.z, kind: 'start', tag: '発' });
+      for (const v of viaObjs) markers.push({ x: v.cx, z: v.cz, kind: 'via', tag: '経由' });
+      markers.push({ x: lastStop.x, z: lastStop.z, kind: 'end', tag: '着' });
+
+      let legsHtml = '';
+      for (let i = 0; i < rp.legs.length; i++) {
+        const leg = rp.legs[i];
+        const lt = routeTitleAndSub(leg.route).title;
+        segs.push({ pts: leg.pts, color: leg.route.color || '#38bdf8', dashed: false });
+        const stopRows = leg.stops.map((sp, si) => {
+          const hop = si === 0 ? '乗車' : `+${fmtDistShort(sp.trackDist)}`;
+          return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
+            <span class="stop-dot" style="background:${leg.route.color}"></span>
+            <span>${escHtml(sp.name.split('|')[0])}</span>
+            <span class="stop-hop">${hop}</span>
+          </div>`;
+        }).join('');
+        legsHtml += `<div class="m-leg-card" style="border-left-color:${leg.route.color}">
+          <div class="m-leg-head"><span>${escHtml(lt)}</span><span class="dist-val">${fmtDistShort(leg.dist)}</span></div>
+          ${stopRows}
+        </div>`;
+        if (i < rp.transferList.length) {
+          const tr = rp.transferList[i];
+          const trName = tr.station ? tr.station.shortName : '乗換駅';
+          if (Math.hypot(tr.toPt[0] - tr.fromPt[0], tr.toPt[1] - tr.fromPt[1]) >= 1) {
+            segs.push({ pts: [tr.fromPt, tr.toPt], color: '#fbbf24', dashed: true });
+          }
+          markers.push({
+            x: (tr.fromPt[0] + tr.toPt[0]) * 0.5,
+            z: (tr.fromPt[1] + tr.toPt[1]) * 0.5,
+            kind: 'transfer',
+            tag: '乗換',
+          });
+          legsHtml += `<div class="m-transfer-sep" data-jump-xy="${tr.fromPt[0]},${tr.fromPt[1]}">
+            <span>⇅ 乗換: ${escHtml(trName)}</span>
+            <span>ホーム間 ${Math.round(tr.walk)} m</span>
+          </div>`;
+        }
+      }
+      highlight = { segments: segs, markers };
+      const isExact = rp.transfers === 0;
+      const badgeHtml = isExact
+        ? '<span class="m-badge m-badge-exact">✓ 同一路線・厳密</span>'
+        : `<span class="m-badge m-badge-transfer">⚠ 乗換 ${rp.transfers}回・概算</span>`;
+      const warnHtml = isExact
+        ? ''
+        : `<div class="m-warn">路線乗換を ${rp.transfers} 回含むため厳密値ではありません（乗車線路の合計距離を表示。ホーム間移動 計${Math.round(rp.totalWalkDist)} m は含まれません）。</div>`;
+      railHtml = `<div class="m-box">
+        <div class="m-head-row">
+          <span class="sp-sec-h">路線ベース 乗車距離 (MTR)</span>
+          ${badgeHtml}
+        </div>
+        <div class="m-big">${fmtDist(rp.totalRailDist)}</div>
+        ${warnHtml}
+        ${legsHtml}
+      </div>`;
+    } else {
+      // Fallback to physical rail graph when stations are connected by rails without an MTR route
+      const sp = findWaypointedRailPath(mtrAdj, mtrStations, seqIds);
+      if (sp) {
+        highlight = {
+          segments: [{ pts: sp.pts, color: '#fb923c', dashed: false }],
+          markers: [
+            { x: a.cx, z: a.cz, kind: 'start', tag: '発' },
+            ...viaObjs.map((v) => ({ x: v.cx, z: v.cz, kind: 'via', tag: '経由' })),
+            { x: b.cx, z: b.cz, kind: 'end', tag: '着' },
+          ],
+        };
+        let cum = 0;
+        const rows = sp.path.map((id, i) => {
+          const st = mtrStations[id];
+          const dotCol = i === 0 ? '#22c55e' : (i === sp.path.length - 1 ? '#f43f5e' : '#fb923c');
+          let hopText = '起点';
+          if (i > 0) {
+            const ld = sp.legs[i - 1]?.dist || 0;
+            cum += ld;
+            hopText = `+${fmtDistShort(ld)} / 計${fmtDistShort(cum)}`;
+          }
+          return `<div class="stop-row" data-jump-key="${st.key}">
+            <span class="stop-dot" style="background:${dotCol}"></span>
+            <span>${escHtml(st.shortName)}</span>
+            <span class="stop-hop">${hopText}</span>
+          </div>`;
+        }).join('');
+        railHtml = `<div class="m-box">
+          <div class="m-head-row">
+            <span class="sp-sec-h">線路グラフ最短 (MTR)</span>
+            <span class="m-badge m-badge-approx">⚠ 路線未設定・概算</span>
+          </div>
+          <div class="m-big">${fmtDist(sp.dist)}</div>
+          <div class="m-warn">MTR 路線では結ばれていないため、物理線路グラフ（駅中心基準の概算）で計測しました。</div>
+          <div>${rows}</div>
+        </div>`;
+      } else {
+        highlight = {
+          segments: [{ pts: seqObjs.map((s) => [s.cx, s.cz]), color: '#94a3b8', dashed: true }],
+          markers: [
+            { x: a.cx, z: a.cz, kind: 'start', tag: '発' },
+            { x: b.cx, z: b.cz, kind: 'end', tag: '着' },
+          ],
+        };
+        railHtml = `<div class="m-box"><div class="sp-sec-h">線路経由</div><div class="sp-empty">同一線路網では接続されていません（直線のみ表示）</div></div>`;
+      }
+    }
+  } else {
+    // Physical rail graph mode (mode === 'rail' OR Create stations)
     const adjMap = a.kind === 'mtr' ? mtrAdj : createAdj;
     const stList = a.kind === 'mtr' ? mtrStations : createStations;
-    const sp = shortestStationPath(adjMap, a.id, b.id);
+    const seqIds = seqObjs.map((s) => s.id);
+    const sp = findWaypointedRailPath(adjMap, stList, seqIds);
     if (sp) {
-      measureViaStations = sp.path.map((id) => stList[id]).filter(Boolean);
-      measurePathPts = (sp.pts && sp.pts.length >= 2)
-        ? sp.pts
-        : measureViaStations.map((st) => [st.cx, st.cz]);
-      measureIsRail = true;
+      const col = a.kind === 'create' ? '#c084fc' : '#4ade80';
+      highlight = {
+        segments: [{ pts: sp.pts, color: col, dashed: false }],
+        markers: [
+          { x: a.cx, z: a.cz, kind: 'start', tag: '発' },
+          ...viaObjs.map((v) => ({ x: v.cx, z: v.cz, kind: 'via', tag: '経由' })),
+          { x: b.cx, z: b.cz, kind: 'end', tag: '着' },
+        ],
+      };
       let cum = 0;
-      const legRows = sp.path.map((id, i) => {
+      const rows = sp.path.map((id, i) => {
         const st = stList[id];
         const dotCol = i === 0 ? '#22c55e' : (i === sp.path.length - 1 ? '#f43f5e' : '#facc15');
         let hopText = '起点';
@@ -1069,31 +1664,34 @@ function recalcMeasure() {
           <span class="stop-hop">${hopText}</span>
         </div>`;
       }).join('');
-      railHtml = `
-        <div class="m-box">
-          <div class="sp-sec-h">線路経由 最短距離 (${a.kind.toUpperCase()} / 実カーブ長)</div>
-          <div class="m-big ${a.kind === 'create' ? 'purple' : ''}">${fmtDist(sp.dist)}</div>
-          <div class="sp-sec-h" style="margin-top:8px">計測経路 (${sp.path.length}駅・マップ上にハイライト中)</div>
-          <div>${legRows}</div>
+      const hasMid = sp.path.length > 2;
+      railHtml = `<div class="m-box">
+        <div class="m-head-row">
+          <span class="sp-sec-h">線路グラフ最短 (${a.kind.toUpperCase()})</span>
+          <span class="m-badge m-badge-approx">${hasMid ? '⚠ 駅経由・概算' : '線路グラフ計測'}</span>
         </div>
-      `;
+        <div class="m-big ${a.kind === 'create' ? 'purple' : ''}">${fmtDist(sp.dist)}</div>
+        ${hasMid ? '<div class="m-warn">途中駅構内を通過する物理線路グラフ計測のため、駅中心基準の概算値です。</div>' : ''}
+        <div>${rows}</div>
+      </div>`;
     } else {
-      measurePathPts = [[a.cx, a.cz], [b.cx, b.cz]];
-      measureIsRail = false;
-      measureViaStations = [a, b];
+      highlight = {
+        segments: [{ pts: seqObjs.map((s) => [s.cx, s.cz]), color: '#94a3b8', dashed: true }],
+        markers: [
+          { x: a.cx, z: a.cz, kind: 'start', tag: '発' },
+          { x: b.cx, z: b.cz, kind: 'end', tag: '着' },
+        ],
+      };
       railHtml = `<div class="m-box"><div class="sp-sec-h">線路経由</div><div class="sp-empty">同一線路網では接続されていません（直線のみ表示）</div></div>`;
     }
-  } else {
-    measurePathPts = [[a.cx, a.cz], [b.cx, b.cz]];
-    measureIsRail = false;
-    measureViaStations = [a, b];
-    railHtml = `<div class="m-box"><div class="sp-sec-h">線路経由</div><div class="sp-empty">MTR と Create 間のため直線距離を表示しています</div></div>`;
   }
+
+  measureHighlight = highlight;
 
   mResult.innerHTML = `
     ${railHtml}
     <div class="m-box">
-      <div class="sp-sec-h">直線距離</div>
+      <div class="sp-sec-h">直線距離 (A → B)</div>
       <div class="m-big" style="color:#e6edf3;font-size:15px">${fmtDist(straight)}</div>
       <div class="sp-sub" style="margin:4px 0 0">ΔX=${b.cx - a.cx}, ΔZ=${b.cz - a.cz}</div>
     </div>
@@ -1103,29 +1701,45 @@ function recalcMeasure() {
     el.onclick = () => {
       const st = stationByKey.get(el.dataset.jumpKey);
       if (st) {
-        camX = st.cx;
-        camZ = st.cz;
+        camX = st.cx; camZ = st.cz;
         if (scale < 0.7) scale = 0.9;
-        updateHash();
-        scheduleRender();
+        updateHash(); scheduleRender();
       }
     };
   });
+  mResult.querySelectorAll('[data-jump-xy]').forEach((el) => {
+    el.onclick = () => {
+      const [x, z] = el.dataset.jumpXy.split(',').map(Number);
+      if (Number.isFinite(x) && Number.isFinite(z)) {
+        camX = x; camZ = z;
+        if (scale < 0.7) scale = 0.9;
+        updateHash(); scheduleRender();
+      }
+    };
+  });
+  mResult.querySelectorAll('[data-cand]').forEach((el) => {
+    el.onclick = () => {
+      measureDirectIdx = Number(el.dataset.cand);
+      recalcMeasure();
+    };
+  });
+  const btnSwAuto = document.getElementById('btn-switch-auto');
+  if (btnSwAuto) btnSwAuto.onclick = () => { if (selMode) selMode.value = 'auto'; recalcMeasure(); };
+  const btnInSwap = document.getElementById('btn-inline-swap');
+  if (btnInSwap) btnInSwap.onclick = swapMeasureEndpoints;
 
-  // Fit entire highlighted route (including curves & detours!) into view
-  let x0 = Math.min(a.cx, b.cx), x1 = Math.max(a.cx, b.cx);
-  let z0 = Math.min(a.cz, b.cz), z1 = Math.max(a.cz, b.cz);
-  if (measurePathPts) {
-    for (const [x, z] of measurePathPts) {
-      if (x < x0) x0 = x; if (x > x1) x1 = x;
-      if (z < z0) z0 = z; if (z > z1) z1 = z;
-    }
-  }
-  camX = (x0 + x1) * 0.5;
-  camZ = (z0 + z1) * 0.5;
-  scale = Math.max(0.02, Math.min(1.1, Math.min((viewW * 0.62) / Math.max(350, x1 - x0), (viewH * 0.72) / Math.max(350, z1 - z0))));
-  updateHash();
+  fitViewportToHighlight(a, b, highlight);
   scheduleRender();
+}
+
+function swapMeasureEndpoints() {
+  const tmp = selFrom.value;
+  selFrom.value = selTo.value;
+  selTo.value = tmp;
+  measureVias.reverse();
+  measureDirectIdx = 0;
+  renderMeasureVias();
+  recalcMeasure();
 }
 
 function findStationAtScreen(mx, my) {
@@ -1385,13 +1999,25 @@ document.getElementById('btn-close-panel').onclick = () => sidePanel.classList.a
 document.querySelectorAll('.sp-tab').forEach((b) => {
   b.onclick = () => openPanel(b.dataset.tab);
 });
-selFrom.onchange = recalcMeasure;
-selTo.onchange = recalcMeasure;
-document.getElementById('btn-swap').onclick = () => {
-  const tmp = selFrom.value; selFrom.value = selTo.value; selTo.value = tmp; recalcMeasure();
-};
+selFrom.onchange = () => { measureDirectIdx = 0; recalcMeasure(); };
+selTo.onchange = () => { measureDirectIdx = 0; recalcMeasure(); };
+if (selMode) selMode.onchange = () => { measureDirectIdx = 0; recalcMeasure(); };
+if (selRoute) selRoute.onchange = recalcMeasure;
+const btnAddVia = document.getElementById('btn-add-via');
+if (btnAddVia) {
+  btnAddVia.onclick = () => {
+    measureVias.push('');
+    renderMeasureVias();
+  };
+}
+document.getElementById('btn-swap').onclick = swapMeasureEndpoints;
 document.getElementById('btn-clear-measure').onclick = () => {
-  selFrom.value = ''; selTo.value = ''; recalcMeasure();
+  selFrom.value = '';
+  selTo.value = '';
+  measureVias = [];
+  measureDirectIdx = 0;
+  renderMeasureVias();
+  recalcMeasure();
 };
 routeFilter.addEventListener('input', renderRouteList);
 

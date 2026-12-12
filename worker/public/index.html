@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Rail Map</title>
-  <link rel="stylesheet" href="/style.css?v=8">
+  <link rel="stylesheet" href="/style.css?v=9">
 </head>
 <body>
   <div id="app">
@@ -63,10 +63,23 @@
           <label class="m-label">起点駅 (A)
             <select id="m-from"></select>
           </label>
+          <div id="m-vias" class="m-vias"></div>
           <label class="m-label">終点駅 (B)
             <select id="m-to"></select>
           </label>
+          <label class="m-label">計測モード / 制約
+            <select id="m-mode">
+              <option value="auto">最短（乗換可・路線ベース）</option>
+              <option value="direct">同一路線のみ（直通・厳密）</option>
+              <option value="route">路線を指定（厳密）</option>
+              <option value="rail">線路グラフ最短（路線無視・概算）</option>
+            </select>
+          </label>
+          <label class="m-label hidden" id="m-route-wrap">対象路線 (MTR)
+            <select id="m-route"></select>
+          </label>
           <div class="m-actions">
+            <button id="btn-add-via" class="icon-btn">+ 経由駅</button>
             <button id="btn-swap" class="icon-btn">入替</button>
             <button id="btn-clear-measure" class="icon-btn">クリア</button>
           </div>
@@ -118,6 +131,6 @@
 
     <div id="toast" class="toast hidden"></div>
   </div>
-  <script type="module" src="/app.js?v=8"></script>
+  <script type="module" src="/app.js?v=9"></script>
 </body>
 </html>

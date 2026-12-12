@@ -665,6 +665,7 @@ def main():
                             if not targets and sid is not None:
                                 targets = set(mtr_station_nodes.get(sid, ()))
                             best_d, node_path = dijkstra_rail_path(mtr_adj, mtr_edge_pts, starts, targets) if (starts and targets) else (None, [])
+                            hop_raw = []
                             if best_d is not None and len(node_path) >= 2:
                                 # Add half platform lengths so distance reflects platform-center to platform-center
                                 track_d = best_d + 0.5 * (prev_pf["len"] + pf["len"])
@@ -674,21 +675,26 @@ def main():
                                 if prev_end_node is not None and prev_end_node != node_path[0]:
                                     pf_bridge = mtr_edge_pts.get((prev_end_node, node_path[0]))
                                     if pf_bridge:
-                                        route_pts.extend(pf_bridge)
+                                        hop_raw.extend(pf_bridge)
                                 for k in range(len(node_path) - 1):
                                     ep = mtr_edge_pts.get((node_path[k], node_path[k + 1]))
                                     if ep:
-                                        route_pts.extend(ep)
+                                        hop_raw.extend(ep)
                                     else:
                                         a_n, b_n = node_path[k], node_path[k + 1]
-                                        route_pts.append([a_n[0], a_n[2]])
-                                        route_pts.append([b_n[0], b_n[2]])
+                                        hop_raw.append([a_n[0], a_n[2]])
+                                        hop_raw.append([b_n[0], b_n[2]])
                                 prev_end_node = node_path[-1]
                             else:
                                 track_d = straight_d
-                                route_pts.append([prev_pf["mx"], prev_pf["mz"]])
-                                route_pts.append([pf["mx"], pf["mz"]])
+                                hop_raw.append([prev_pf["mx"], prev_pf["mz"]])
+                                hop_raw.append([pf["mx"], pf["mz"]])
                                 prev_end_node = None
+                            hop_pts = simplify_polyline_2d(hop_raw)
+                            for pt in hop_pts:
+                                if route_pts and route_pts[-1] == pt:
+                                    continue
+                                route_pts.append(pt)
                             cum_track += track_d
                         stops.append({
                             "sid": sid,
@@ -698,14 +704,23 @@ def main():
                             "trackDist": round(track_d, 1),
                             "straightDist": round(straight_d, 1),
                             "cumDist": round(cum_track, 1),
+                            "pi": max(0, len(route_pts) - 1),
                         })
                     # Include final platform span so the colored line reaches the end of the last platform
                     last_pf = pf_list[-1]
                     if prev_end_node is not None:
                         other = last_pf["n2"] if prev_end_node == last_pf["n1"] else (last_pf["n1"] if prev_end_node == last_pf["n2"] else None)
                         if other is not None and (prev_end_node, other) in mtr_edge_pts:
-                            route_pts.extend(mtr_edge_pts[(prev_end_node, other)])
-                    route_pts = simplify_polyline_2d(route_pts) if len(route_pts) >= 2 else [[s["x"], s["z"]] for s in stops]
+                            for pt in simplify_polyline_2d(mtr_edge_pts[(prev_end_node, other)]):
+                                if route_pts and route_pts[-1] == pt:
+                                    continue
+                                route_pts.append(pt)
+                            if stops:
+                                stops[-1]["pi"] = max(0, len(route_pts) - 1)
+                    if len(route_pts) < 2:
+                        route_pts = [[s["x"], s["z"]] for s in stops]
+                        for s_idx, s in enumerate(stops):
+                            s["pi"] = s_idx
                     routes.append({
                         "name": d.get("name", ""),
                         "number": d.get("routeNumber", ""),
