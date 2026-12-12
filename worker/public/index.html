@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Rail Map</title>
-  <link rel="stylesheet" href="/style.css?v=16">
+  <link rel="stylesheet" href="/style.css?v=17">
 </head>
 <body>
   <div id="app">
@@ -51,14 +51,19 @@
       <div class="sp-header">
         <div class="sp-tabs">
           <button class="sp-tab active" data-tab="info">駅情報</button>
-          <button class="sp-tab" data-tab="measure">駅間距離</button>
-          <button class="sp-tab" data-tab="routes">路線一覧</button>
+          <button class="sp-tab" data-tab="trains">列車</button>
+          <button class="sp-tab" data-tab="measure">距離</button>
+          <button class="sp-tab" data-tab="routes">路線</button>
         </div>
         <button id="btn-close-panel" class="sp-close" title="閉じる">×</button>
       </div>
 
       <div id="tab-info" class="sp-body">
         <div class="sp-empty">マップ上の MTR 駅（白丸）または Create 駅（紫ひし形）をクリックすると、隣接駅との距離や発着路線を表示します。</div>
+      </div>
+
+      <div id="tab-trains" class="sp-body hidden">
+        <div id="train-view"></div>
       </div>
 
       <div id="tab-measure" class="sp-body hidden">
@@ -144,6 +149,6 @@
 
     <div id="toast" class="toast hidden"></div>
   </div>
-  <script type="module" src="/app.js?v=16"></script></script></script></script>
+  <script type="module" src="/app.js?v=17"></script></script></script></script></script>
 </body>
 </html>

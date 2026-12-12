@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=14';
+import { RailMap3D } from './view3d.js?v=17';
 
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
@@ -20,6 +20,8 @@ const toastEl = document.getElementById('toast');
 
 const sidePanel = document.getElementById('side-panel');
 const tabInfo = document.getElementById('tab-info');
+const tabTrains = document.getElementById('tab-trains');
+const trainViewEl = document.getElementById('train-view');
 const tabMeasure = document.getElementById('tab-measure');
 const tabRoutes = document.getElementById('tab-routes');
 const pickerFromEl = document.getElementById('picker-from');
@@ -79,6 +81,10 @@ let liveFetchedPerf = 0;     // performance.now() when snapshot was received
 let liveTrainsCache = [];    // latest computed active trains for hover/click hit-testing
 let livePlayersCache = [];   // pre-measured players { name, x, z, labelW, routeId }
 let liveAnimTimer = 0;
+let selectedTrainUid = null; // currently inspected live train in JR East view
+let followTrainUid = null;   // camera auto-follow target train uid
+let trainFilterText = '';    // filter text inside running trains list
+let trainUiTimer = 0;
 
 // Highlight / selection state
 let selectedStation = null;
@@ -473,18 +479,37 @@ function computeLiveTrains(nowPerf = performance.now()) {
     const accel = Number(rt.accel || 1.0);
     const decel = Number(rt.decel || 1.3);
     const totalTrainLen = carsN * carLen;
+    const destName = (stops[stops.length - 1]?.name || '').split('|')[0];
 
-    for (const grp of (rLive.departures || [])) {
+    // Precompute arrival/departure offsets from stop 0 departure (ms) for JR East timeline
+    const stopArrOff = new Float64Array(stops.length);
+    const stopDepOff = new Float64Array(stops.length);
+    stopArrOff[0] = -dwell0;
+    stopDepOff[0] = 0;
+    let tCursor = 0;
+    for (let k = 0; k < nHops; k++) {
+      tCursor += durs[k];
+      stopArrOff[k + 1] = tCursor;
+      tCursor += (dwells[k + 1] || 0);
+      stopDepOff[k + 1] = tCursor;
+    }
+
+    const depGroups = rLive.departures || [];
+    for (let gi = 0; gi < depGroups.length; gi++) {
+      const grp = depGroups[gi];
       const dev = grp.dev || 0;
       for (const rel of (grp.rels || [])) {
         // elapsed = ms since this train departed stop 0
         const elapsed = dtSinceFetch - (rel + dev);
         if (elapsed < -dwell0 || elapsed > totalDur) continue;
 
+        const uid = `${rid}:${Math.round(((liveSnapshot.serverTime || 0) + rel) / 30000)}`;
         let centerDist = 0;
         let stopped = false;
         let speedKmh = 0;
         let phase = 'stopped';
+        let curStopIdx = 0;
+        let hopFrac = 0;
         let atStopName = '';
         let nextStopName = (stops[1]?.name || '').split('|')[0];
         let etaSec = 0;
@@ -492,6 +517,7 @@ function computeLiveTrains(nowPerf = performance.now()) {
         if (elapsed < 0) {
           centerDist = rt._stopDists[0];
           stopped = true;
+          curStopIdx = 0;
           atStopName = (stops[0].name || '').split('|')[0];
           etaSec = Math.max(0, Math.round(-elapsed / 1000));
         } else {
@@ -507,6 +533,8 @@ function computeLiveTrains(nowPerf = performance.now()) {
               speedKmh = Math.round(kin.speedMps * 3.6);
               phase = kin.phase;
               stopped = false;
+              curStopIdx = k;
+              hopFrac = hopDist > 1e-4 ? Math.max(0, Math.min(1, kin.dist / hopDist)) : (rem / hopDur);
               nextStopName = (stops[k + 1]?.name || '').split('|')[0];
               etaSec = Math.max(0, Math.round((hopDur - rem) / 1000));
               break;
@@ -516,6 +544,7 @@ function computeLiveTrains(nowPerf = performance.now()) {
             if (rem <= dw || k === nHops - 1) {
               centerDist = rt._stopDists[k + 1];
               stopped = true;
+              curStopIdx = k + 1;
               atStopName = (stops[k + 1]?.name || '').split('|')[0];
               nextStopName = (stops[k + 2]?.name || '終点').split('|')[0];
               etaSec = Math.max(0, Math.round((dw - rem) / 1000));
@@ -542,10 +571,12 @@ function computeLiveTrains(nowPerf = performance.now()) {
         }
 
         out.push({
+          uid,
           routeId: rid,
           route: rt,
           color: rt.color || '#38bdf8',
           name: rt._title || rt.name,
+          destName,
           cars: carsN,
           carLen,
           carSegs,
@@ -553,6 +584,11 @@ function computeLiveTrains(nowPerf = performance.now()) {
           stopped,
           speedKmh,
           phase,
+          curStopIdx,
+          hopFrac,
+          elapsed,
+          stopArrOff,
+          stopDepOff,
           atStopName,
           nextStopName,
           etaSec,
@@ -652,13 +688,28 @@ function ensureLiveAnimLoop() {
   }, 50); // smooth 20fps live train motion (60fps whenever dragging/zooming) with ultra-low battery usage!
 }
 
+function pointToSegDist(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
+}
+
 function findLiveTrainAtScreen(mx, my) {
   if (!layers.trains || liveTrainsCache.length === 0) return null;
   let best = null;
   let bestD = 15;
   for (let i = 0; i < liveTrainsCache.length; i++) {
     const tr = liveTrainsCache[i];
-    const d = Math.hypot(w2sX(tr.x) - mx, w2sZ(tr.z) - my);
+    let d = Math.hypot(w2sX(tr.x) - mx, w2sZ(tr.z) - my);
+    if (layers.trainCars && tr.carSegs && tr.carSegs.length > 0) {
+      for (let ci = 0; ci < tr.carSegs.length; ci++) {
+        const seg = tr.carSegs[ci];
+        const sd = pointToSegDist(mx, my, w2sX(seg.x1), w2sZ(seg.z1), w2sX(seg.x2), w2sZ(seg.z2));
+        if (sd < d) d = sd;
+      }
+    }
     if (d < bestD) { bestD = d; best = tr; }
   }
   return best;
@@ -1228,6 +1279,13 @@ function frame() {
   // 10. Live MTR Trains (real-scale articulated multi-car consists OR directional icons!)
   if (layers.trains && liveSnapshot?.ok) {
     liveTrainsCache = computeLiveTrains(performance.now());
+    if (followTrainUid) {
+      const ftr = liveTrainsCache.find((t) => t.uid === followTrainUid);
+      if (ftr) {
+        camX = ftr.x;
+        camZ = ftr.z;
+      }
+    }
     const capLen = Math.max(5.5, Math.min(11, 8 * Math.sqrt(Math.max(0.15, scale))));
     const capW = Math.max(3.2, Math.min(5.5, capLen * 0.52));
     const carBodyW = Math.max(3.8, Math.min(10, 3.4 * scale));
@@ -1235,6 +1293,7 @@ function frame() {
     for (let i = 0; i < liveTrainsCache.length; i++) {
       const tr = liveTrainsCache[i];
       if (tr.x < vx0 - 260 || tr.x > vx1 + 260 || tr.z < vz0 - 260 || tr.z > vz1 + 260) continue;
+      const isSelTr = selectedTrainUid && tr.uid === selectedTrainUid;
 
       const totalPx = tr.cars * tr.carLen * scale;
       if (layers.trainCars && tr.carSegs && tr.carSegs.length > 0 && totalPx >= 7) {
@@ -1248,7 +1307,12 @@ function frame() {
           ctx.beginPath();
           ctx.moveTo(sx1, sy1);
           ctx.lineTo(sx2, sy2);
-          ctx.strokeStyle = '#0f172a';
+          if (isSelTr) {
+            ctx.strokeStyle = 'rgba(250, 204, 21, 0.55)';
+            ctx.lineWidth = carBodyW + 7.5;
+            ctx.stroke();
+          }
+          ctx.strokeStyle = isSelTr ? '#fde047' : '#0f172a';
           ctx.lineWidth = carBodyW + 2.4;
           ctx.stroke();
           ctx.strokeStyle = tr.color;
@@ -1280,7 +1344,15 @@ function frame() {
         ctx.save();
         ctx.translate(sx, sy);
         ctx.rotate(tr.angle);
-        if (tr.stopped) {
+        if (isSelTr) {
+          ctx.beginPath();
+          ctx.arc(0, 0, Math.max(13, cL + 5), 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.28)';
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = '#fde047';
+          ctx.stroke();
+        } else if (tr.stopped) {
           ctx.beginPath();
           ctx.arc(0, 0, capLen * 0.95, 0, Math.PI * 2);
           ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
@@ -1295,8 +1367,8 @@ function frame() {
         ctx.closePath();
         ctx.fillStyle = tr.color;
         ctx.fill();
-        ctx.lineWidth = 1.6;
-        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = isSelTr ? 2.2 : 1.6;
+        ctx.strokeStyle = isSelTr ? '#fde047' : '#0f172a';
         ctx.stroke();
         ctx.beginPath();
         ctx.arc(cL * 0.55, 0, Math.max(1.1, capW * 0.34), 0, Math.PI * 2);
@@ -1345,8 +1417,240 @@ function openPanel(tabName) {
   sidePanel.classList.remove('hidden');
   document.querySelectorAll('.sp-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
   tabInfo.classList.toggle('hidden', tabName !== 'info');
+  if (tabTrains) tabTrains.classList.toggle('hidden', tabName !== 'trains');
   tabMeasure.classList.toggle('hidden', tabName !== 'measure');
   tabRoutes.classList.toggle('hidden', tabName !== 'routes');
+  if (tabName === 'trains') {
+    renderTrainTab();
+    ensureTrainUiTimer();
+  }
+}
+
+function inferTrainServiceType(rt) {
+  const s = `${rt.name || ''} ${rt.number || ''}`;
+  if (rt.mode === 1) return { label: 'ロープウェイ', bg: '#f59e0b' };
+  if (rt.mode === 2) return { label: '航路', bg: '#2dd4bf' };
+  if (/新幹線|express|astral/i.test(s)) return { label: '新幹線 / 特急', bg: '#f43f5e' };
+  if (/特急|limited/i.test(s)) return { label: '特急', bg: '#ef4444' };
+  if (/急行/.test(s)) return { label: '急行', bg: '#f97316' };
+  if (/快速|rapid/i.test(s)) return { label: '快速', bg: '#3b82f6' };
+  if (/普通|各停|local/i.test(s)) return { label: '普通', bg: '#22c55e' };
+  return { label: '列車', bg: rt.color || '#38bdf8' };
+}
+
+function selectLiveTrain(tr, panTo = false) {
+  if (!tr) return;
+  selectedTrainUid = tr.uid;
+  highlightedRoute = tr.route || null;
+  measureHighlight = null;
+  if (panTo) {
+    camX = tr.x;
+    camZ = tr.z;
+    if (scale < 0.75) scale = 1.05;
+    updateHash();
+  }
+  openPanel('trains');
+  scheduleRender();
+}
+
+function ensureTrainUiTimer() {
+  if (trainUiTimer) return;
+  trainUiTimer = setInterval(() => {
+    if (document.hidden || sidePanel.classList.contains('hidden') || tabTrains?.classList.contains('hidden')) return;
+    // Don't rebuild DOM while user is typing in train list search input
+    if (document.activeElement?.id === 'train-filter') return;
+    renderTrainTab();
+  }, 500);
+}
+
+function renderTrainTab() {
+  if (!trainViewEl) return;
+  const trains = liveSnapshot?.ok ? computeLiveTrains(performance.now()) : [];
+  liveTrainsCache = trains;
+
+  if (selectedTrainUid) {
+    const tr = trains.find((t) => t.uid === selectedTrainUid);
+    if (tr) {
+      const rt = tr.route;
+      const { title, sub } = routeTitleAndSub(rt);
+      const svc = inferTrainServiceType(rt);
+      const isFollowing = followTrainUid === tr.uid;
+      const delayCls = tr.devSec >= 10 ? 'late' : 'ontime';
+      const delayTxt = tr.devSec >= 60
+        ? `約+${Math.round(tr.devSec / 60)}分遅れ`
+        : (tr.devSec >= 10 ? `+${tr.devSec}秒遅れ` : 'ほぼ定刻');
+      const phaseJa = tr.stopped
+        ? `${tr.atStopName} 停車中（発車まで ${tr.etaSec}秒）`
+        : `${tr.speedKmh} km/h・${tr.phase === 'accel' ? '加速中' : (tr.phase === 'brake' ? '減速中' : '巡航中')}`;
+
+      // JR East-style car consist diagram (Car 1 on left = lead car)
+      let carsHtml = '';
+      for (let c = 1; c <= tr.cars; c++) {
+        const cls = c === 1 ? 'lead' : (c === tr.cars ? 'tail' : '');
+        carsHtml += `<div class="jr-car ${cls}" style="--car-col:${tr.color}"><span>${c}</span></div>`;
+      }
+
+      // JR East-style vertical station-to-station running timeline
+      const stops = rt.stops || [];
+      let tlHtml = '';
+      for (let i = 0; i < stops.length; i++) {
+        const sp = stops[i];
+        const stName = sp.name.split('|')[0];
+        const isPassed = tr.stopped ? i < tr.curStopIdx : i <= tr.curStopIdx;
+        const isHere = tr.stopped && i === tr.curStopIdx;
+        let etaHtml = '';
+        if (isHere) {
+          etaHtml = `<span class="jr-stop-eta here">停車中 · 発車${tr.etaSec}秒</span>`;
+        } else if (isPassed) {
+          etaHtml = `<span class="jr-stop-eta" style="color:#64748b">通過済</span>`;
+        } else {
+          const arrInMs = (tr.stopArrOff[i] || 0) - tr.elapsed;
+          etaHtml = `<span class="jr-stop-eta">${arrInMs > 1000 ? `あと ${fmtDur(arrInMs)}` : 'まもなく'}</span>`;
+        }
+        tlHtml += `<div class="jr-stop-block">
+          <div class="jr-stop-item ${isPassed ? 'passed' : ''} ${isHere ? 'current' : ''}" data-tx="${sp.x}" data-tz="${sp.z}">
+            <div class="jr-node-col"><span class="jr-node" style="--rt-col:${tr.color}"></span></div>
+            <span class="jr-stop-name">${escHtml(stName)}</span>
+            ${etaHtml}
+          </div>`;
+
+        if (i < stops.length - 1) {
+          const segPassed = i < tr.curStopIdx;
+          const segActive = !tr.stopped && i === tr.curStopIdx;
+          const nextSp = stops[i + 1];
+          const rtTm = getRouteTiming(rt);
+          const hopMs = rtTm?.d ? Number(rtTm.d[i] || 0) : 0;
+          const topPct = Math.round(14 + tr.hopFrac * 72);
+          tlHtml += `<div class="jr-seg-track ${segPassed ? 'passed' : ''} ${segActive ? 'active' : ''}" style="--rt-col:${tr.color}">
+            <div class="jr-seg-info">${fmtDistShort(nextSp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''}</div>
+            ${segActive ? `<div class="jr-running-pill" style="top:${topPct}%;--rt-col:${tr.color}"><span class="jr-running-dot"></span><span>🚆 走行中 ${tr.speedKmh}km/h</span></div>` : ''}
+          </div>`;
+        }
+        tlHtml += `</div>`;
+      }
+
+      const rIdx = overlay.routes.indexOf(rt);
+      trainViewEl.innerHTML = `
+        <div class="jr-top-bar">
+          <button class="icon-btn" id="btn-back-trains">← 運行中列車 (${trains.length})</button>
+          <button class="icon-btn ${isFollowing ? 'primary' : ''}" id="btn-follow-train">${isFollowing ? '📍 追尾中' : '📍 追尾'}</button>
+        </div>
+        <div class="jr-card">
+          <div class="jr-card-band" style="background:${tr.color}"></div>
+          <div class="jr-card-head">
+            <div class="jr-badges">
+              <span class="jr-type" style="background:${svc.bg}">${escHtml(svc.label)}</span>
+              <span class="jr-delay ${delayCls}">${delayTxt}</span>
+              <span class="dist-val">${tr.cars}両編成 (${Math.round(tr.cars * tr.carLen)}m)</span>
+            </div>
+            <div class="jr-dest-row">
+              <div class="jr-dest">${escHtml(tr.destName)}<small>行き</small></div>
+            </div>
+            <div class="jr-route-sub">${escHtml(title)}${sub ? ` / ${escHtml(sub)}` : ''}</div>
+          </div>
+          <div class="jr-consist-box">
+            <div class="jr-consist-meta">
+              <span class="jr-speed ${tr.stopped ? 'stopped' : ''}">${phaseJa}</span>
+            </div>
+            <div class="jr-cars-strip">${carsHtml}</div>
+            <div class="jr-dir-hint"><span>◀ 進行方向 (1号車)</span><span>最後尾 (${tr.cars}号車)</span></div>
+          </div>
+          <div class="jr-actions">
+            <button class="icon-btn" id="btn-center-train">地図中央へ</button>
+            <button class="icon-btn" id="btn-open-rt" data-ridx="${rIdx}">路線詳細を見る →</button>
+          </div>
+        </div>
+        <div class="sp-sec-h">列車走行位置（クリックで駅へ移動）</div>
+        <div class="jr-timeline">${tlHtml}</div>
+      `;
+
+      document.getElementById('btn-back-trains').onclick = () => {
+        selectedTrainUid = null;
+        followTrainUid = null;
+        highlightedRoute = null;
+        renderTrainTab();
+        scheduleRender();
+      };
+      document.getElementById('btn-follow-train').onclick = () => {
+        followTrainUid = (followTrainUid === tr.uid) ? null : tr.uid;
+        if (followTrainUid) {
+          camX = tr.x; camZ = tr.z;
+          if (scale < 0.7) scale = 1.05;
+        }
+        renderTrainTab();
+        scheduleRender();
+      };
+      document.getElementById('btn-center-train').onclick = () => {
+        camX = tr.x; camZ = tr.z;
+        if (scale < 0.75) scale = 1.05;
+        updateHash(); scheduleRender();
+      };
+      const btnOpenRt = document.getElementById('btn-open-rt');
+      if (btnOpenRt) btnOpenRt.onclick = () => { followTrainUid = null; showRouteDetail(Number(btnOpenRt.dataset.ridx)); };
+      trainViewEl.querySelectorAll('.jr-stop-item').forEach((el) => {
+        el.onclick = () => {
+          followTrainUid = null;
+          camX = Number(el.dataset.tx);
+          camZ = Number(el.dataset.tz);
+          if (scale < 0.7) scale = 0.95;
+          updateHash();
+          renderTrainTab();
+          scheduleRender();
+        };
+      });
+      return;
+    } else {
+      // Train reached terminus
+      selectedTrainUid = null;
+      followTrainUid = null;
+    }
+  }
+
+  // Running trains list view (preserve #train-filter focus while typing!)
+  const q = trainFilterText.trim().toLowerCase();
+  const filtered = trains.filter((t) => !q || t.name.toLowerCase().includes(q) || t.destName.toLowerCase().includes(q));
+  const listHtml = filtered.length === 0
+    ? `<div class="sp-empty">${liveSnapshot?.ok ? '該当する運行中列車がありません。' : 'リアルタイム列車データ未接続です。'}</div>`
+    : filtered
+      .map((t) => {
+        const status = t.stopped
+          ? `${t.atStopName} 停車中`
+          : `${t.speedKmh}km/h → ${t.nextStopName}`;
+        return `<div class="jr-list-card" style="border-left-color:${t.color}" data-tuid="${escHtml(t.uid)}">
+          <div class="route-main">
+            <div class="route-name">${escHtml(t.name)} <span style="color:#9ca3af;font-weight:500">→ ${escHtml(t.destName)}行</span></div>
+            <div class="route-sub">${t.cars}両 · ${escHtml(status)}</div>
+          </div>
+          <span class="dist-val">${t.stopped ? `発${t.etaSec}s` : `着${t.etaSec}s`}</span>
+        </div>`;
+      })
+      .join('');
+
+  let listBody = document.getElementById('train-list-body');
+  if (!listBody) {
+    trainViewEl.innerHTML = `
+      <input id="train-filter" type="search" class="sp-input" value="${escHtml(trainFilterText)}" placeholder="運行中列車 (${trains.length}本) を絞り込み...">
+      <div id="train-list-body" style="margin-top:8px"></div>
+    `;
+    listBody = document.getElementById('train-list-body');
+    const tf = document.getElementById('train-filter');
+    if (tf) {
+      tf.addEventListener('input', (e) => {
+        trainFilterText = e.target.value;
+        renderTrainTab();
+      });
+    }
+  } else {
+    const tf = document.getElementById('train-filter');
+    if (tf) tf.placeholder = `運行中列車 (${trains.length}本) を絞り込み...`;
+  }
+  listBody.innerHTML = listHtml;
+  listBody.querySelectorAll('[data-tuid]').forEach((el) => {
+    el.onclick = () => {
+      const target = trains.find((t) => t.uid === el.dataset.tuid);
+      if (target) selectLiveTrain(target, true);
+    };
+  });
 }
 
 function selectStation(st, panTo = false) {
@@ -2554,7 +2858,10 @@ canvas.addEventListener('pointermove', (e) => {
     if (pointers.size === 1) {
       const dx = cur.x - prev.x;
       const dy = cur.y - prev.y;
-      if (downPos && Math.hypot(cur.x - downPos.x, cur.y - downPos.y) > 4) dragMoved = true;
+      if (downPos && Math.hypot(cur.x - downPos.x, cur.y - downPos.y) > 4) {
+        dragMoved = true;
+        if (followTrainUid) followTrainUid = null;
+      }
       camX -= dx / scale;
       camZ -= dy / scale;
       scheduleRender();
@@ -2621,13 +2928,8 @@ function endPointer(e) {
         selectStation(st, false);
       } else {
         const tr = findLiveTrainAtScreen(e.clientX, e.clientY);
-        if (tr && tr.route) {
-          const rIdx = overlay.routes.indexOf(tr.route);
-          if (rIdx >= 0) showRouteDetail(rIdx);
-          const msg = tr.stopped
-            ? `🚆 ${tr.name} (${tr.cars}両・${tr.atStopName} 停車中)`
-            : `🚆 ${tr.name} (${tr.cars}両) → 次:${tr.nextStopName} (あと${tr.etaSec}秒)`;
-          showToast(msg);
+        if (tr) {
+          selectLiveTrain(tr, false);
         }
       }
     } else {
@@ -2757,6 +3059,11 @@ document.getElementById('btn-panel').onclick = () => {
   else sidePanel.classList.add('hidden');
 };
 document.getElementById('btn-close-panel').onclick = () => sidePanel.classList.add('hidden');
+if (liveBadge) {
+  liveBadge.style.cursor = 'pointer';
+  liveBadge.title = '運行中列車一覧を開く';
+  liveBadge.onclick = () => openPanel('trains');
+}
 document.querySelectorAll('.sp-tab').forEach((b) => {
   b.onclick = () => openPanel(b.dataset.tab);
 });

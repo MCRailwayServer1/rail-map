@@ -470,6 +470,264 @@ html, body {
 .m-cand-btn.active { background: rgba(56,189,248,0.18); border-color: rgba(56,189,248,0.5); }
 .route-list { margin-top: 8px; }
 
+/* JR East App-inspired Live Train Info & Running Position Timeline */
+.jr-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.jr-card {
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(255,255,255,0.14);
+  background: rgba(22, 27, 34, 0.92);
+  margin-bottom: 10px;
+}
+.jr-card-band {
+  height: 6px;
+  background: #38bdf8;
+}
+.jr-card-head {
+  padding: 10px 12px 8px;
+  border-bottom: 1px solid rgba(255,255,255,0.08);
+}
+.jr-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 5px;
+}
+.jr-type {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #0f172a;
+  background: #38bdf8;
+}
+.jr-delay {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.jr-delay.ontime { background: rgba(34,197,94,0.18); color: #4ade80; border: 1px solid rgba(74,222,128,0.45); }
+.jr-delay.late { background: rgba(239,68,68,0.20); color: #fca5a5; border: 1px solid rgba(248,113,113,0.50); }
+.jr-dest-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.jr-dest {
+  font-size: 16px;
+  font-weight: 800;
+  color: #f8fafc;
+  letter-spacing: 0.01em;
+}
+.jr-dest small { font-size: 11.5px; font-weight: 600; color: #9ca3af; margin-left: 3px; }
+.jr-route-sub {
+  font-size: 11px;
+  color: #9ca3af;
+  margin-top: 2px;
+}
+.jr-consist-box {
+  padding: 10px 12px;
+  background: rgba(13, 17, 23, 0.55);
+  border-bottom: 1px solid rgba(255,255,255,0.08);
+}
+.jr-consist-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #c9d1d9;
+  margin-bottom: 7px;
+  font-family: ui-monospace, monospace;
+}
+.jr-speed {
+  font-weight: 800;
+  color: #38bdf8;
+}
+.jr-speed.stopped { color: #facc15; }
+.jr-cars-strip {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.jr-car {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 24px;
+  max-width: 44px;
+  height: 22px;
+  background: #e2e8f0;
+  color: #0f172a;
+  border-radius: 3px 3px 2px 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 800;
+  font-family: ui-monospace, monospace;
+  overflow: hidden;
+  box-shadow: inset 0 -4px 0 var(--car-col, #38bdf8);
+}
+.jr-car.lead {
+  border-top-left-radius: 10px;
+  box-shadow: inset 0 -4px 0 var(--car-col, #38bdf8), inset 3px 0 0 #ffffff;
+}
+.jr-car.tail {
+  border-top-right-radius: 7px;
+}
+.jr-car::before {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  right: 3px;
+  height: 4px;
+  background: rgba(15, 23, 42, 0.25);
+  border-radius: 1px;
+}
+.jr-car span {
+  position: relative;
+  top: 2px;
+}
+.jr-dir-hint {
+  font-size: 10px;
+  color: #9ca3af;
+  margin-top: 4px;
+  display: flex;
+  justify-content: space-between;
+}
+.jr-actions {
+  display: flex;
+  gap: 6px;
+  padding: 8px 12px;
+  flex-wrap: wrap;
+}
+.jr-timeline {
+  position: relative;
+  padding: 6px 4px 10px 6px;
+}
+.jr-stop-block {
+  position: relative;
+}
+.jr-stop-item {
+  display: grid;
+  grid-template-columns: 24px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 2px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.jr-stop-item:hover { background: rgba(255,255,255,0.06); }
+.jr-stop-item.passed { opacity: 0.45; }
+.jr-stop-item.current { background: rgba(56, 189, 248, 0.14); }
+.jr-node-col {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 20px;
+}
+.jr-node {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #f8fafc;
+  border: 2.5px solid var(--rt-col, #38bdf8);
+  z-index: 2;
+}
+.jr-stop-item.passed .jr-node {
+  background: #475569;
+  border-color: #64748b;
+}
+.jr-stop-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #f1f5f9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jr-stop-eta {
+  font-size: 11px;
+  font-family: ui-monospace, monospace;
+  color: #7dd3fc;
+  white-space: nowrap;
+}
+.jr-stop-eta.here {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(250, 204, 21, 0.22);
+  border: 1px solid rgba(250, 204, 21, 0.55);
+  color: #fde047;
+  font-weight: 700;
+}
+.jr-seg-track {
+  position: relative;
+  margin-left: 11px;
+  border-left: 4px solid var(--rt-col, #38bdf8);
+  min-height: 16px;
+  padding: 2px 0 2px 18px;
+}
+.jr-seg-track.passed { border-left-color: rgba(148, 163, 184, 0.35); }
+.jr-seg-track.active { min-height: 46px; }
+.jr-seg-info {
+  font-size: 10px;
+  color: #64748b;
+  font-family: ui-monospace, monospace;
+}
+.jr-running-pill {
+  position: absolute;
+  left: -13px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px 3px 6px;
+  border-radius: 999px;
+  background: #0f172a;
+  border: 2px solid var(--rt-col, #38bdf8);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  z-index: 5;
+}
+.jr-running-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--rt-col, #38bdf8);
+}
+.jr-list-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.08);
+  border-left: 4px solid #38bdf8;
+  cursor: pointer;
+}
+.jr-list-card:hover { background: rgba(255,255,255,0.09); }
+.jr-list-card.selected { background: rgba(56,189,248,0.16); border-color: rgba(56,189,248,0.45); }
+
 .zoom-controls {
   position: absolute;
   right: 12px;
