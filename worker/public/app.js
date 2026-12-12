@@ -656,13 +656,17 @@ let vecDpr = 1;
 let vecRebuildTimer = 0;
 
 function invalidateVectorLayer() {
+  clearTimeout(vecRebuildTimer);
+  vecRebuildTimer = 0;
   vecValid = false;
   scheduleRender();
 }
 
-function scheduleVectorRefresh(delayMs = 110) {
+function scheduleVectorRefresh(delayMs = 110, forceReset = false) {
+  if (vecRebuildTimer && !forceReset) return;
   clearTimeout(vecRebuildTimer);
   vecRebuildTimer = setTimeout(() => {
+    vecRebuildTimer = 0;
     vecValid = false;
     scheduleRender();
   }, delayMs);
@@ -695,6 +699,8 @@ function strokeFlatCoords(targetCtx, coords, toX, toZ, strokeStyle, lineWidth, d
 
 function rebuildVectorLayer() {
   if (!overlay) return;
+  clearTimeout(vecRebuildTimer);
+  vecRebuildTimer = 0;
   const padX = Math.ceil(viewW * VEC_PAD);
   const padY = Math.ceil(viewH * VEC_PAD);
   const bw = viewW + padX * 2;
@@ -896,12 +902,16 @@ function drawCachedVectorLayer() {
     rebuildVectorLayer();
   } else if (outOfBounds) {
     if (isInteracting && ratio > 0.35 && ratio < 2.8) {
-      scheduleVectorRefresh(80);
+      scheduleVectorRefresh(80, false);
     } else {
       rebuildVectorLayer();
     }
   } else if (zoomChanged) {
-    scheduleVectorRefresh(isInteracting ? 90 : 110);
+    if (!isInteracting && (ratio >= 2.0 || ratio <= 0.5)) {
+      rebuildVectorLayer();
+    } else {
+      scheduleVectorRefresh(isInteracting ? 90 : 110, false);
+    }
   }
 
   // Blit cached vector layer in ONE single GPU drawImage call!
