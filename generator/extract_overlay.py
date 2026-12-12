@@ -732,7 +732,10 @@ def main():
                         route_pts = [[s["x"], s["z"]] for s in stops]
                         for s_idx, s in enumerate(stops):
                             s["pi"] = s_idx
+                    rid_raw = d.get("id", 0)
+                    rid_hex = format(int(rid_raw) & ((1 << 64) - 1), "016X") if isinstance(rid_raw, int) else str(rid_raw)
                     routes.append({
+                        "id": rid_hex,
                         "name": d.get("name", ""),
                         "number": d.get("routeNumber", ""),
                         "color": f"#{(d.get('color', 0) & 0xFFFFFF):06x}",

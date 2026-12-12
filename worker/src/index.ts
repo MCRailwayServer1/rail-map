@@ -5,6 +5,9 @@ export interface Env extends AuthEnv {
   MAP_BUCKET: R2Bucket;
   R2_PREFIX?: string;
   TILE_CACHE_SECONDS?: string;
+  LIVE_UPSTREAM_URL?: string;    // Optional Cloudflare Tunnel URL serving /api/live
+  LIVE_UPSTREAM_SECRET?: string; // Optional shared header secret for tunnel origin
+  LIVE_CACHE_SECONDS?: string;   // Edge cache TTL for /api/live (default 10s)
 }
 
 const TILE_RE = /^\/tiles\/(\d+)\/(-?\d+)\/(-?\d+)\.(jxl|webp|auto)$/;
@@ -70,6 +73,44 @@ export default {
     if (denied) return denied;
 
     const tileCache = Number(env.TILE_CACHE_SECONDS || 3600);
+
+    if (url.pathname === '/api/live') {
+      const liveCacheSec = Math.max(3, Number(env.LIVE_CACHE_SECONDS || 10));
+      if (env.LIVE_UPSTREAM_URL) {
+        // Method 1: Cloudflare Tunnel / upstream origin with Cloudflare Edge Cache (0 R2 writes!)
+        const cache = (caches as unknown as { default: Cache }).default;
+        const cacheKey = new Request(`${url.origin}/__internal_live_cache`, { method: 'GET' });
+        const cached = await cache.match(cacheKey);
+        if (cached) return cached;
+
+        try {
+          const hdrs: Record<string, string> = { Accept: 'application/json' };
+          if (env.LIVE_UPSTREAM_SECRET) hdrs['X-Live-Secret'] = env.LIVE_UPSTREAM_SECRET;
+          const upRes = await fetch(env.LIVE_UPSTREAM_URL, { headers: hdrs });
+          if (upRes.ok) {
+            const body = await upRes.text();
+            const out = new Response(body, {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': `public, max-age=${liveCacheSec}`,
+              },
+            });
+            await cache.put(cacheKey, out.clone());
+            return out;
+          }
+        } catch {
+          // Fall through to R2 or offline payload
+        }
+      }
+      // Method 2: R2 live.json pushed by generator/push_live_r2.mjs
+      const r2Res = await serveFromR2(request, env, 'live.json', liveCacheSec);
+      if (r2Res.status !== 404) return r2Res;
+      return new Response(JSON.stringify({ ok: false, routes: {}, players: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+      });
+    }
 
     if (url.pathname === '/manifest.json') {
       return serveFromR2(request, env, 'manifest.json', 60);

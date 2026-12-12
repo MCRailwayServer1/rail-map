@@ -7,11 +7,12 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=12';
+import { RailMap3D } from './view3d.js?v=13';
 
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
 const hudCoords = document.getElementById('hud-coords');
+const liveBadge = document.getElementById('live-badge');
 const fmtBadge = document.getElementById('fmt-badge');
 const searchInput = document.getElementById('station-search');
 const searchResults = document.getElementById('search-results');
@@ -70,6 +71,14 @@ let allStations = [];
 const stationByKey = new Map();
 const mtrAdj = new Map();    // id -> [[neighborId, dist], ...]
 const createAdj = new Map(); // id -> [[neighborId, dist], ...]
+const routeById = new Map(); // routeIdHex -> route object (with precomputed _hopArcs)
+
+// Live MTR trains & online players state
+let liveSnapshot = null;     // latest /api/live JSON
+let liveFetchedPerf = 0;     // performance.now() when snapshot was received
+let liveTrainsCache = [];    // latest computed active trains for hover/click hit-testing
+let livePlayersCache = [];   // pre-measured players { name, x, z, labelW, routeId }
+let liveAnimTimer = 0;
 
 // Highlight / selection state
 let selectedStation = null;
@@ -92,6 +101,8 @@ let dpr = 1;
 const layers = {
   terrain: true,
   mtr: true,
+  trains: true,
+  players: true,
   depth: false,
   routes: false,
   create: true,
@@ -296,6 +307,236 @@ function buildSpatialIndexes() {
     createAdj.get(a).push([b, d, pts || null]);
     createAdj.get(b).push([a, d, pts ? pts.slice().reverse() : null]);
   }
+
+  // Precompute routeId lookup + cumulative arc lengths per hop for O(log N) 60fps live train interpolation!
+  routeById.clear();
+  for (const rt of (overlay.routes || [])) {
+    if (!rt.id) continue;
+    const stops = rt.stops || [];
+    const pts = rt.pts || [];
+    const hopArcs = [];
+    for (let k = 0; k < stops.length - 1; k++) {
+      const i0 = stops[k].pi ?? 0;
+      const i1 = stops[k + 1].pi ?? (pts.length - 1);
+      const segPts = (i1 > i0 && i1 < pts.length) ? pts.slice(i0, i1 + 1) : [[stops[k].x, stops[k].z], [stops[k + 1].x, stops[k + 1].z]];
+      const cum = new Float32Array(segPts.length);
+      let acc = 0;
+      for (let j = 1; j < segPts.length; j++) {
+        acc += Math.hypot(segPts[j][0] - segPts[j - 1][0], segPts[j][1] - segPts[j - 1][1]);
+        cum[j] = acc;
+      }
+      hopArcs.push({ pts: segPts, cum, totalLen: acc });
+    }
+    rt._hopArcs = hopArcs;
+    rt._title = routeTitleAndSub(rt).title;
+    routeById.set(rt.id, rt);
+  }
+}
+
+function sampleHopPolyline(hop, frac) {
+  const { pts, cum, totalLen } = hop;
+  if (!pts || pts.length === 0) return { x: 0, z: 0, angle: 0 };
+  if (pts.length === 1 || totalLen <= 1e-6) return { x: pts[0][0], z: pts[0][1], angle: 0 };
+  const target = Math.max(0, Math.min(totalLen, frac * totalLen));
+  let lo = 0, hi = cum.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (cum[mid] <= target) lo = mid; else hi = mid;
+  }
+  const segLen = Math.max(1e-6, cum[hi] - cum[lo]);
+  const t = (target - cum[lo]) / segLen;
+  const x = pts[lo][0] + (pts[hi][0] - pts[lo][0]) * t;
+  const z = pts[lo][1] + (pts[hi][1] - pts[lo][1]) * t;
+  const angle = Math.atan2(pts[hi][1] - pts[lo][1], pts[hi][0] - pts[lo][0]);
+  return { x, z, angle };
+}
+
+function computeLiveTrains(nowPerf = performance.now()) {
+  if (!liveSnapshot || !liveSnapshot.ok || !liveSnapshot.routes) return [];
+  const dtSinceFetch = nowPerf - liveFetchedPerf;
+  const out = [];
+
+  for (const [rid, rLive] of Object.entries(liveSnapshot.routes)) {
+    const rt = routeById.get(rid);
+    if (!rt || !rt._hopArcs || rt._hopArcs.length === 0) continue;
+    const stops = rt.stops;
+    const durs = rLive.durations || [];
+    const dwells = rLive.dwells || [];
+    const nHops = Math.min(rt._hopArcs.length, durs.length);
+    if (nHops <= 0) continue;
+
+    let totalDur = 0;
+    for (let k = 0; k < nHops; k++) totalDur += durs[k] + (dwells[k + 1] || 0);
+    const dwell0 = dwells[0] || 0;
+
+    for (const grp of (rLive.departures || [])) {
+      const dev = grp.dev || 0;
+      for (const rel of (grp.rels || [])) {
+        // elapsed = ms since this train departed stop 0
+        const elapsed = dtSinceFetch - (rel + dev);
+        if (elapsed < -dwell0 || elapsed > totalDur) continue;
+
+        let x = stops[0].x, z = stops[0].z, angle = 0;
+        let y = mtrStations[stops[0].sid]?.cy ?? 70;
+        let stopped = false;
+        let atStopName = '';
+        let nextStopName = (stops[1]?.name || '').split('|')[0];
+        let etaSec = 0;
+
+        if (elapsed < 0) {
+          // Boarding at origin stop 0
+          const p0 = sampleHopPolyline(rt._hopArcs[0], 0);
+          x = p0.x; z = p0.z; angle = p0.angle;
+          stopped = true;
+          atStopName = (stops[0].name || '').split('|')[0];
+          etaSec = Math.max(0, Math.round(-elapsed / 1000));
+        } else {
+          let rem = elapsed;
+          for (let k = 0; k < nHops; k++) {
+            const hopDur = Math.max(1, durs[k]);
+            if (rem < hopDur) {
+              const rawFrac = rem / hopDur;
+              // Gentle ease-in/out for station braking & acceleration while keeping exact ETA
+              const smooth = rawFrac * rawFrac * (3 - 2 * rawFrac);
+              const frac = 0.82 * rawFrac + 0.18 * smooth;
+              const pos = sampleHopPolyline(rt._hopArcs[k], frac);
+              x = pos.x; z = pos.z; angle = pos.angle;
+              const yA = mtrStations[stops[k].sid]?.cy ?? 70;
+              const yB = mtrStations[stops[k + 1].sid]?.cy ?? 70;
+              y = yA + (yB - yA) * frac;
+              stopped = false;
+              nextStopName = (stops[k + 1]?.name || '').split('|')[0];
+              etaSec = Math.max(0, Math.round((hopDur - rem) / 1000));
+              break;
+            }
+            rem -= hopDur;
+            const dw = dwells[k + 1] || 0;
+            if (rem <= dw || k === nHops - 1) {
+              const pos = sampleHopPolyline(rt._hopArcs[k], 1);
+              x = pos.x; z = pos.z; angle = pos.angle;
+              y = mtrStations[stops[k + 1].sid]?.cy ?? 70;
+              stopped = true;
+              atStopName = (stops[k + 1]?.name || '').split('|')[0];
+              nextStopName = (stops[k + 2]?.name || '終点').split('|')[0];
+              etaSec = Math.max(0, Math.round((dw - rem) / 1000));
+              break;
+            }
+            rem -= dw;
+          }
+        }
+
+        out.push({
+          routeId: rid,
+          route: rt,
+          color: rt.color || '#38bdf8',
+          name: rt._title || rt.name,
+          x, y, z, angle,
+          stopped,
+          atStopName,
+          nextStopName,
+          etaSec,
+          devSec: Math.round(dev / 1000),
+        });
+      }
+    }
+  }
+  return out;
+}
+
+function getStationLiveArrivals(stationId, limit = 6) {
+  if (!liveSnapshot || !liveSnapshot.ok || !liveSnapshot.routes) return [];
+  const dtSinceFetch = performance.now() - liveFetchedPerf;
+  const hits = [];
+  for (const [rid, rLive] of Object.entries(liveSnapshot.routes)) {
+    const rt = routeById.get(rid);
+    if (!rt) continue;
+    const stops = rt.stops || [];
+    const durs = rLive.durations || [];
+    const dwells = rLive.dwells || [];
+    for (let si = 0; si < stops.length; si++) {
+      if (stops[si].sid !== stationId) continue;
+      let offsetArr = 0;
+      for (let k = 0; k < si && k < durs.length; k++) {
+        offsetArr += durs[k] + (k > 0 ? (dwells[k] || 0) : 0);
+      }
+      const dw = dwells[si] || 0;
+      const dest = (stops[stops.length - 1]?.name || '').split('|')[0];
+      for (const grp of (rLive.departures || [])) {
+        const dev = grp.dev || 0;
+        for (const rel of (grp.rels || [])) {
+          const arrInMs = (rel + dev + offsetArr) - dtSinceFetch;
+          const depInMs = arrInMs + dw;
+          if (depInMs >= -2000 && arrInMs <= 900_000) {
+            hits.push({
+              route: rt,
+              rIdx: overlay.routes.indexOf(rt),
+              title: rt._title || rt.name,
+              dest,
+              arrSec: Math.round(arrInMs / 1000),
+              depSec: Math.round(depInMs / 1000),
+              devSec: Math.round(dev / 1000),
+            });
+          }
+        }
+      }
+    }
+  }
+  hits.sort((a, b) => a.arrSec - b.arrSec);
+  return hits.slice(0, limit);
+}
+
+async function pollLiveMtr() {
+  if (document.hidden) return;
+  try {
+    const res = await fetch('/api/live', { cache: 'no-store' });
+    if (res.status === 401 || !res.ok) return;
+    const data = await res.json();
+    liveSnapshot = data;
+    liveFetchedPerf = performance.now();
+
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    livePlayersCache = (data.players || []).map((p) => ({
+      ...p,
+      labelW: Math.ceil(ctx.measureText(p.name || 'Player').width) + 12,
+    }));
+
+    if (liveBadge) {
+      if (data.ok) {
+        const trs = computeLiveTrains(liveFetchedPerf);
+        liveTrainsCache = trs;
+        liveBadge.textContent = `● LIVE 列車:${trs.length} 人:${livePlayersCache.length}`;
+        liveBadge.classList.remove('hidden');
+      } else {
+        liveBadge.classList.add('hidden');
+      }
+    }
+    scheduleRender();
+    ensureLiveAnimLoop();
+  } catch {
+    // Offline or no live upstream — silently keep static map working
+  }
+}
+
+function ensureLiveAnimLoop() {
+  if (liveAnimTimer) return;
+  liveAnimTimer = setInterval(() => {
+    if (document.hidden || (view3d && view3d.active)) return;
+    if (liveSnapshot?.ok && (layers.trains || layers.players)) {
+      scheduleRender();
+    }
+  }, 50); // smooth 20fps live train motion (60fps whenever dragging/zooming) with ultra-low battery usage!
+}
+
+function findLiveTrainAtScreen(mx, my) {
+  if (!layers.trains || liveTrainsCache.length === 0) return null;
+  let best = null;
+  let bestD = 15;
+  for (let i = 0; i < liveTrainsCache.length; i++) {
+    const tr = liveTrainsCache[i];
+    const d = Math.hypot(w2sX(tr.x) - mx, w2sZ(tr.z) - my);
+    if (d < bestD) { bestD = d; best = tr; }
+  }
+  return best;
 }
 
 // Dijkstra on compact station adjacency graph (<0.5ms in browser!)
@@ -838,14 +1079,86 @@ function frame() {
       ctx.strokeStyle = '#0f172a';
       ctx.stroke();
 
-      if (layers.labels) {
-        tryDrawLabel(
-          sx, sy, st.shortName, st.labelW,
-          isSel ? 'rgba(250,204,21,0.95)' : gs.bg,
-          isSel ? '#fde047' : gs.border,
-          isSel ? '#0f172a' : gs.fg
-        );
+        if (layers.labels) {
+          tryDrawLabel(
+            sx, sy, st.shortName, st.labelW,
+            isSel ? 'rgba(250,204,21,0.95)' : gs.bg,
+            isSel ? '#fde047' : gs.border,
+            isSel ? '#0f172a' : gs.fg
+          );
+        }
       }
+    }
+
+  // 10. Live MTR Trains (smoothly interpolated along exact curved tracks!)
+  if (layers.trains && liveSnapshot?.ok) {
+    liveTrainsCache = computeLiveTrains(performance.now());
+    const capLen = Math.max(5.5, Math.min(11, 8 * Math.sqrt(Math.max(0.15, scale))));
+    const capW = Math.max(3.2, Math.min(5.5, capLen * 0.52));
+    for (let i = 0; i < liveTrainsCache.length; i++) {
+      const tr = liveTrainsCache[i];
+      if (tr.x < vx0 - 80 || tr.x > vx1 + 80 || tr.z < vz0 - 80 || tr.z > vz1 + 80) continue;
+      const sx = w2sX(tr.x), sy = w2sZ(tr.z);
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(tr.angle);
+      if (tr.stopped) {
+        ctx.beginPath();
+        ctx.arc(0, 0, capLen * 0.95, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+        ctx.fill();
+      }
+      // Directional train capsule (pointed front at +X)
+      ctx.beginPath();
+      ctx.moveTo(capLen, 0);
+      ctx.lineTo(capLen * 0.35, -capW);
+      ctx.lineTo(-capLen * 0.85, -capW);
+      ctx.lineTo(-capLen * 0.85, capW);
+      ctx.lineTo(capLen * 0.35, capW);
+      ctx.closePath();
+      ctx.fillStyle = tr.color;
+      ctx.fill();
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = '#0f172a';
+      ctx.stroke();
+      // Crisp white headlight dot at nose
+      ctx.beginPath();
+      ctx.arc(capLen * 0.45, 0, Math.max(1.1, capW * 0.34), 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.restore();
+    }
+  } else {
+    liveTrainsCache = [];
+  }
+
+  // 11. Online Players (pre-measured label widths — zero measureText in frame!)
+  if (layers.players && livePlayersCache.length > 0) {
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    for (let i = 0; i < livePlayersCache.length; i++) {
+      const pl = livePlayersCache[i];
+      if (pl.x < vx0 - 150 || pl.x > vx1 + 150 || pl.z < vz0 - 150 || pl.z > vz1 + 150) continue;
+      const sx = w2sX(pl.x), sy = w2sZ(pl.z);
+      ctx.beginPath();
+      ctx.arc(sx, sy, 9, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(34, 197, 94, 0.24)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(sx, sy, 4.8, 0, Math.PI * 2);
+      ctx.fillStyle = '#22c55e';
+      ctx.fill();
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = '#052e16';
+      ctx.stroke();
+
+      const lx = sx + 8, ly = sy - 8, lw = pl.labelW, lh = 16;
+      ctx.fillStyle = 'rgba(5, 46, 22, 0.90)';
+      ctx.fillRect(lx, ly, lw, lh);
+      ctx.strokeStyle = 'rgba(74, 222, 128, 0.65)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(lx, ly, lw, lh);
+      ctx.fillStyle = '#dcfce7';
+      ctx.fillText(pl.name, lx + 6, ly + 12);
     }
   }
 }
@@ -919,6 +1232,28 @@ function renderStationInfo(st) {
       <button class="icon-btn" id="btn-copy-tp">/tp コピー</button>
     </div>
   `;
+
+  // Live MTR arrivals board (when /api/live is active!)
+  if (isMtr && liveSnapshot?.ok) {
+    const arrs = getStationLiveArrivals(st.id, 6);
+    if (arrs.length > 0) {
+      html += `<div class="sp-sec"><div class="sp-sec-h">● リアルタイム発車案内 (${arrs.length})</div>`;
+      html += arrs
+        .map((a) => {
+          const eta = a.arrSec <= 2 ? '停車中' : (a.arrSec >= 60 ? `${Math.floor(a.arrSec / 60)}分${a.arrSec % 60}秒` : `あと${a.arrSec}秒`);
+          const dev = a.devSec > 1 ? ` (+${a.devSec}s)` : '';
+          return `<div class="route-pill" style="border-left-color:${a.route.color}" data-ridx="${a.rIdx}">
+            <div class="route-main">
+              <div class="route-name">${routeModeBadgeHtml(a.route)}${escHtml(a.title)}</div>
+              <div class="route-sub">→ ${escHtml(a.dest)} 方面${escHtml(dev)}</div>
+            </div>
+            <span class="dist-val">${eta}</span>
+          </div>`;
+        })
+        .join('');
+      html += `</div>`;
+    }
+  }
 
   // Neighboring stations along actual rail network
   html += `<div class="sp-sec"><div class="sp-sec-h">線路で隣接する駅 (${neighbors.length})</div>`;
@@ -2038,8 +2373,16 @@ canvas.addEventListener('pointermove', (e) => {
   const bx = Math.round(s2wX(e.clientX));
   const bz = Math.round(s2wZ(e.clientY));
   const st = findStationAtScreen(e.clientX, e.clientY);
-  const near = st ? ` | [${st.kind.toUpperCase()}] ${st.name} (${mapPickTarget ? 'クリックで選択' : 'クリックで詳細・距離'})` : '';
-  canvas.style.cursor = st ? 'pointer' : (mapPickTarget ? 'crosshair' : 'grab');
+  const tr = (!st && !mapPickTarget) ? findLiveTrainAtScreen(e.clientX, e.clientY) : null;
+  let near = '';
+  if (st) {
+    near = ` | [${st.kind.toUpperCase()}] ${st.name} (${mapPickTarget ? 'クリックで選択' : 'クリックで詳細・距離'})`;
+  } else if (tr) {
+    const stateTxt = tr.stopped ? `${tr.atStopName} 停車中 (発車まで${tr.etaSec}秒)` : `次: ${tr.nextStopName} (あと${tr.etaSec}秒)`;
+    const devTxt = tr.devSec > 1 ? ` / +${tr.devSec}秒` : '';
+    near = ` | 🚆 ${tr.name} | ${stateTxt}${devTxt}`;
+  }
+  canvas.style.cursor = (st || tr) ? 'pointer' : (mapPickTarget ? 'crosshair' : 'grab');
   hudCoords.textContent = `X=${bx}, Z=${bz} (r.${bx >> 9}.${bz >> 9}, z${pickZoomLevel()})${near}`;
 });
 
@@ -2066,6 +2409,16 @@ function endPointer(e) {
         }
       } else if (st) {
         selectStation(st, false);
+      } else {
+        const tr = findLiveTrainAtScreen(e.clientX, e.clientY);
+        if (tr && tr.route) {
+          const rIdx = overlay.routes.indexOf(tr.route);
+          if (rIdx >= 0) showRouteDetail(rIdx);
+          const msg = tr.stopped
+            ? `🚆 ${tr.name} (${tr.atStopName} 停車中)`
+            : `🚆 ${tr.name} → 次:${tr.nextStopName} (あと${tr.etaSec}秒)`;
+          showToast(msg);
+        }
       }
     } else {
       updateHash();
@@ -2125,6 +2478,10 @@ function ensureView3d() {
     if (manifest && overlay) {
       view3d.setData(manifest, overlay, mtrStations, createStations, tileExt);
     }
+    view3d.setLiveProvider(() => ({
+      trains: (layers.trains && liveSnapshot?.ok) ? computeLiveTrains(performance.now()) : [],
+      players: layers.players ? livePlayersCache : [],
+    }));
     return view3d;
   } catch (err) {
     showToast(`3D初期化エラー: ${err.message}`);
@@ -2210,7 +2567,8 @@ document.getElementById('btn-clear-measure').onclick = () => {
 routeFilter.addEventListener('input', renderRouteList);
 
 for (const [id, key] of [
-  ['t-terrain', 'terrain'], ['t-mtr', 'mtr'], ['t-depth', 'depth'], ['t-routes', 'routes'],
+  ['t-terrain', 'terrain'], ['t-mtr', 'mtr'], ['t-trains', 'trains'], ['t-players', 'players'],
+  ['t-depth', 'depth'], ['t-routes', 'routes'],
   ['t-create', 'create'], ['t-create-st', 'createSt'],
   ['t-ftb', 'ftb'], ['t-labels', 'labels'], ['t-grid', 'grid'],
 ]) {
@@ -2305,6 +2663,9 @@ async function bootstrap() {
   else scheduleRender();
 
   hudCoords.textContent = `準備完了 | MTR駅:${mtrStations.length} Create駅:${createStations.length} 路線:${overlay.routes.length} | 駅クリックで距離・路線表示`;
+
+  pollLiveMtr();
+  setInterval(pollLiveMtr, 15_000);
 }
 
 bootstrap().catch((err) => {

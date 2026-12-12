@@ -9,6 +9,7 @@
     "generate:webp": "node generator/run_pipeline.mjs --format webp",
     "generate:jxl": "node generator/run_pipeline.mjs --format jxl",
     "sync:r2": "node generator/sync_r2.mjs",
+    "push:live": "node generator/push_live_r2.mjs",
     "serve:local": "node generator/local_preview_server.mjs",
     "worker:dev": "wrangler dev --config worker/wrangler.toml",
     "worker:deploy": "wrangler deploy --config worker/wrangler.toml",

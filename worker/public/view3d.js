@@ -177,6 +177,8 @@ export class RailMap3D {
     this.yExag = 2.0;
     this.terrainAlpha = 0.68;
     this.showLabels = true;
+    this.liveProvider = null;
+    this.liveTimer = 0;
 
     this.active = false;
     this.dirty = true;
@@ -426,10 +428,16 @@ export class RailMap3D {
     this.container.classList.remove('hidden');
     this.resize();
     this.scheduleRender();
+    clearInterval(this.liveTimer);
+    this.liveTimer = setInterval(() => {
+      if (this.active && this.liveProvider) this.scheduleRender();
+    }, 100);
   }
 
   close() {
     this.active = false;
+    clearInterval(this.liveTimer);
+    this.liveTimer = 0;
     this.container.classList.add('hidden');
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
@@ -458,6 +466,10 @@ export class RailMap3D {
   setShowLabels(val) {
     this.showLabels = !!val;
     this.scheduleRender();
+  }
+
+  setLiveProvider(fn) {
+    this.liveProvider = fn;
   }
 
   resize() {
@@ -593,8 +605,67 @@ export class RailMap3D {
       drawTerrain();
     }
 
-    // 3. Project Station Pins & Labels onto crisp Retina 2D overlay
+    // 3. Project Station Pins & Labels + Live Trains & Players onto crisp Retina 2D overlay
     this._drawStationLabels(mvp);
+    this._drawLiveOverlay(mvp);
+  }
+
+  _drawLiveOverlay(mvp) {
+    if (!this.liveProvider) return;
+    const live = this.liveProvider();
+    if (!live) return;
+    const c = this.lblCtx;
+    const maxDist = Math.max(2400, this.dist * 4.0);
+
+    const project = (wx, wy, wz) => {
+      const lx = wx - this.targetX;
+      const lz = wz - this.targetZ;
+      if (Math.abs(lx) > maxDist || Math.abs(lz) > maxDist) return null;
+      const ly = (wy - 63.0) * this.yExag + 3.5;
+      const w = mvp[3] * lx + mvp[7] * ly + mvp[11] * lz + mvp[15];
+      if (w <= 1.0) return null;
+      const ndcX = (mvp[0] * lx + mvp[4] * ly + mvp[8] * lz + mvp[12]) / w;
+      const ndcY = (mvp[1] * lx + mvp[5] * ly + mvp[9] * lz + mvp[13]) / w;
+      if (ndcX < -1.05 || ndcX > 1.05 || ndcY < -1.05 || ndcY > 1.05) return null;
+      return {
+        sx: (ndcX * 0.5 + 0.5) * this.viewW,
+        sy: (-ndcY * 0.5 + 0.5) * this.viewH,
+      };
+    };
+
+    for (const tr of (live.trains || [])) {
+      const p = project(tr.x, tr.y ?? 70, tr.z);
+      if (!p) continue;
+      c.beginPath();
+      c.arc(p.sx, p.sy, tr.stopped ? 5.5 : 4.8, 0, Math.PI * 2);
+      c.fillStyle = tr.color || '#38bdf8';
+      c.fill();
+      c.lineWidth = 2;
+      c.strokeStyle = '#ffffff';
+      c.stroke();
+    }
+
+    c.font = 'bold 11px system-ui, sans-serif';
+    for (const pl of (live.players || [])) {
+      const p = project(pl.x, 76, pl.z);
+      if (!p) continue;
+      c.beginPath();
+      c.arc(p.sx, p.sy, 5.5, 0, Math.PI * 2);
+      c.fillStyle = '#22c55e';
+      c.fill();
+      c.lineWidth = 2;
+      c.strokeStyle = '#052e16';
+      c.stroke();
+      const label = pl.name || 'Player';
+      const lw = label.length * 7 + 12;
+      c.fillStyle = 'rgba(5, 46, 22, 0.90)';
+      c.fillRect(p.sx + 7, p.sy - 8, lw, 16);
+      c.strokeStyle = 'rgba(74, 222, 128, 0.7)';
+      c.lineWidth = 1;
+      c.strokeRect(p.sx + 7, p.sy - 8, lw, 16);
+      c.fillStyle = '#dcfce7';
+      c.fillText(label, p.sx + 12, p.sy + 4);
+    }
   }
 
   _drawStationLabels(mvp) {

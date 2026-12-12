@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Rail Map</title>
-  <link rel="stylesheet" href="/style.css?v=12">
+  <link rel="stylesheet" href="/style.css?v=13">
 </head>
 <body>
   <div id="app">
@@ -21,6 +21,8 @@
       <div class="toggles" id="layers-bar">
         <label class="chip"><input type="checkbox" id="t-terrain" checked>地形</label>
         <label class="chip"><input type="checkbox" id="t-mtr" checked>MTR</label>
+        <label class="chip"><input type="checkbox" id="t-trains" checked>列車</label>
+        <label class="chip"><input type="checkbox" id="t-players" checked>プレイヤー</label>
         <label class="chip"><input type="checkbox" id="t-depth">高架/地下</label>
         <label class="chip"><input type="checkbox" id="t-routes">路線色</label>
         <label class="chip"><input type="checkbox" id="t-create" checked>Create</label>
@@ -99,7 +101,10 @@
     </aside>
 
     <footer class="hud-bar">
-      <div id="hud-coords" class="hud-text">読込中...</div>
+      <div class="hud-left">
+        <span id="live-badge" class="live-badge hidden">● LIVE</span>
+        <div id="hud-coords" class="hud-text">読込中...</div>
+      </div>
       <div class="legend-inline">
         <span class="leg"><i class="l-surf"></i>MTR</span>
         <span class="leg"><i class="l-cable"></i>ロープウェイ</span>
@@ -137,6 +142,6 @@
 
     <div id="toast" class="toast hidden"></div>
   </div>
-  <script type="module" src="/app.js?v=12"></script>
+  <script type="module" src="/app.js?v=13"></script>
 </body>
 </html>
