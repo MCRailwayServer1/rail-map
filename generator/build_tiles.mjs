@@ -145,7 +145,10 @@ async function main() {
   const webpEffort = Number(cfg.webpEffort || 4);
   const zoomMax = Number(args.zoomMax || cfg.zoomMax || 4);
   const force = Boolean(args.force);
-  const nWorkers = Number(cfg.workers) > 0 ? Number(cfg.workers) : Math.max(1, os.cpus().length);
+  const nWorkers = Number(args.workers) > 0
+    ? Number(args.workers)
+    : (Number(cfg.workers) > 0 ? Number(cfg.workers) : Math.max(1, os.cpus().length));
+  sharp.concurrency(nWorkers);
 
   const summaryPath = path.join(cacheDir, 'render_summary.json');
   if (!fs.existsSync(summaryPath)) {
@@ -234,10 +237,15 @@ async function main() {
   );
 
   const z0Jobs = Array.from(z0Dirty).map((k) => k.split(',').map(Number));
+  let z0Done = 0;
   await runPool(z0Jobs, nWorkers, async ([rx, rz]) => {
     const src = path.join(rawPngDir, `r.${rx}.${rz}.png`);
     if (fs.existsSync(src)) {
       await encodeTile(src, 0, rx, rz);
+    }
+    z0Done++;
+    if (z0Jobs.length >= 200 && (z0Done % 200 === 0 || z0Done === z0Jobs.length)) {
+      console.log(`[build_tiles]   z0 progress: ${z0Done}/${z0Jobs.length} (${((performance.now() - t0) / 1000).toFixed(1)}s)`);
     }
   });
 

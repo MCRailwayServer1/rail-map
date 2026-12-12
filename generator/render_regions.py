@@ -546,12 +546,16 @@ def main():
     rendered_chunks = 0
     if todo:
         print(f"[render_regions] Rendering {len(todo)}/{len(all_regions)} changed regions on {n_workers} cores...", flush=True)
+        done_cnt = 0
         with mp.Pool(processes=n_workers) as pool:
             for res in pool.imap_unordered(render_one, todo, chunksize=2):
+                done_cnt += 1
                 if res:
                     rx, rz, cc = res
                     changed.append([rx, rz])
                     rendered_chunks += cc
+                if len(todo) >= 200 and (done_cnt % 200 == 0 or done_cnt == len(todo)):
+                    print(f"[render_regions]   progress: {done_cnt}/{len(todo)} ({time.monotonic() - t0:.1f}s)", flush=True)
     else:
         print(f"[render_regions] All {len(all_regions)} regions up to date (0 changed).", flush=True)
 

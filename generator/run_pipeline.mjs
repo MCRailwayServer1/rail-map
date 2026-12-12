@@ -56,13 +56,14 @@ const cacheDir = path.resolve(ROOT, args.cache || cfg.cacheDir || './.cache');
 const outputDir = path.resolve(ROOT, args.output || cfg.outputDir || './dist');
 const box = args.box || (Array.isArray(cfg.regionBox) ? cfg.regionBox.join(',') : '');
 
+const workers = args.workers ? Number(args.workers) : (Number(cfg.workers) || 0);
 const renderArgs = [
   path.join(__dirname, 'render_regions.py'),
   '--world', worldPath,
   '--cache', cacheDir,
 ];
 if (box) renderArgs.push(`--box=${box}`);
-if (cfg.workers) renderArgs.push('--workers', String(cfg.workers));
+if (workers > 0) renderArgs.push('--workers', String(workers));
 if (args.force) renderArgs.push('--force');
 
 run('python3', renderArgs);
@@ -84,6 +85,7 @@ if (args.format) tileArgs.push('--format', args.format);
 if (args.quality) tileArgs.push('--quality', String(args.quality));
 if (args.lossless) tileArgs.push('--lossless', String(args.lossless));
 if (args.zoomMax) tileArgs.push('--zoomMax', String(args.zoomMax));
+if (workers > 0) tileArgs.push('--workers', String(workers));
 if (args.force) tileArgs.push('--force');
 
 run('node', tileArgs);
