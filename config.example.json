@@ -1,0 +1,20 @@
+{
+  "worldPath": "/home/user/minecraft/rail/world",
+  "dimension": "minecraft:overworld",
+  "outputDir": "./dist",
+  "cacheDir": "./.cache",
+  "tileFormat": "jxl",
+  "tileQuality": 85,
+  "tileLossless": false,
+  "jxlEffort": 5,
+  "webpEffort": 4,
+  "zoomMax": 4,
+  "workers": 0,
+  "regionBox": null,
+  "r2": {
+    "bucket": "rail-map-tiles",
+    "accountId": "",
+    "prefix": "",
+    "concurrency": 16
+  }
+}

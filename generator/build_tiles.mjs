@@ -1,0 +1,377 @@
+#!/usr/bin/env node
+/**
+ * Incremental zoom-pyramid tile builder supporting:
+ *   - "jxl"  (default, smallest + sharpest 1px edges)
+ *   - "webp" (compatibility priority, ultra-fast encode)
+ *   - "both" (outputs both .jxl and .webp for Accept negotiation)
+ *
+ * Uses native `cjxl` when present on PATH; otherwise runs a multi-threaded
+ * @jsquash/jxl WASM worker pool across CPU cores.
+ */
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { Worker } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
+import sharp from 'sharp';
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const k = a.slice(2);
+      const next = argv[i + 1];
+      if (next && !next.startsWith('--')) {
+        out[k] = next;
+        i++;
+      } else {
+        out[k] = true;
+      }
+    }
+  }
+  return out;
+}
+
+async function hasNativeCjxl() {
+  try {
+    await execFileAsync('cjxl', ['--version']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+class JxlPool {
+  constructor(size, wasmPath) {
+    this.workers = [];
+    this.queue = [];
+    this.pending = new Map();
+    this.nextId = 1;
+    for (let i = 0; i < size; i++) {
+      const w = new Worker(path.join(__dirname, 'jxl_worker.mjs'), { workerData: { wasmPath } });
+      const slot = { w, busy: false };
+      w.on('message', (msg) => {
+        const p = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        slot.busy = false;
+        if (p) {
+          if (msg.ok) p.resolve(Buffer.from(msg.buf));
+          else p.reject(new Error(msg.error));
+        }
+        this._drain();
+      });
+      this.workers.push(slot);
+    }
+  }
+  encode(raw, width, height, options) {
+    return new Promise((resolve, reject) => {
+      const id = this.nextId++;
+      this.pending.set(id, { resolve, reject });
+      this.queue.push({ id, raw, width, height, options });
+      this._drain();
+    });
+  }
+  _drain() {
+    for (const slot of this.workers) {
+      if (!slot.busy && this.queue.length > 0) {
+        const job = this.queue.shift();
+        slot.busy = true;
+        slot.w.postMessage(job);
+      }
+    }
+  }
+  async close() {
+    await Promise.all(this.workers.map((s) => s.w.terminate()));
+  }
+}
+
+async function encodeWithCjxl(pngPath, outPath, quality, lossless, effort) {
+  const args = [pngPath, outPath, '-e', String(effort)];
+  if (lossless) {
+    args.push('-d', '0');
+  } else {
+    args.push('-q', String(quality));
+  }
+  await execFileAsync('cjxl', args);
+}
+
+function tilePath(outDir, z, tx, ty, ext) {
+  return path.join(outDir, 'tiles', String(z), String(tx), `${ty}.${ext}`);
+}
+
+function ensureDir(p) {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+}
+
+function writeAtomic(filePath, buf) {
+  ensureDir(filePath);
+  const tmp = filePath + '.tmp';
+  fs.writeFileSync(tmp, buf);
+  fs.renameSync(tmp, filePath);
+}
+
+async function runPool(items, concurrency, fn) {
+  let idx = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (idx < items.length) {
+      const cur = items[idx++];
+      await fn(cur);
+    }
+  });
+  await Promise.all(workers);
+}
+
+async function main() {
+  const args = parseArgs(process.argv);
+  const configPath = path.resolve(ROOT, args.config || 'config.json');
+  const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+
+  const cacheDir = path.resolve(ROOT, args.cache || cfg.cacheDir || './.cache');
+  const outDir = path.resolve(ROOT, args.output || cfg.outputDir || './dist');
+  const format = (args.format || cfg.tileFormat || 'jxl').toLowerCase();
+  if (!['jxl', 'webp', 'both'].includes(format)) {
+    throw new Error(`Invalid tileFormat "${format}". Must be "jxl", "webp", or "both".`);
+  }
+  const quality = Number(args.quality || cfg.tileQuality || 85);
+  const lossless = args.lossless !== undefined ? args.lossless === 'true' || args.lossless === true : Boolean(cfg.tileLossless);
+  const jxlEffort = Number(cfg.jxlEffort || 5);
+  const webpEffort = Number(cfg.webpEffort || 4);
+  const zoomMax = Number(args.zoomMax || cfg.zoomMax || 4);
+  const force = Boolean(args.force);
+  const nWorkers = Number(cfg.workers) > 0 ? Number(cfg.workers) : Math.max(1, os.cpus().length);
+
+  const summaryPath = path.join(cacheDir, 'render_summary.json');
+  if (!fs.existsSync(summaryPath)) {
+    throw new Error(`Missing ${summaryPath}. Run render_regions.py first.`);
+  }
+  const summary = JSON.parse(fs.readFileSync(summaryPath, 'utf8'));
+  const allRegions = summary.allRegions; // [[rx, rz], ...]
+  const changedRegions = summary.changedRegions; // [[rx, rz], ...]
+
+  const rawPngDir = path.join(cacheDir, 'raw_png');
+  const pyrPngDir = path.join(cacheDir, 'pyr_png');
+  fs.mkdirSync(pyrPngDir, { recursive: true });
+
+  // Check if encoding settings changed since last tile build
+  const encSig = JSON.stringify({ format, quality, lossless, jxlEffort, webpEffort, zoomMax });
+  const encStatePath = path.join(cacheDir, 'tile_encode_state.json');
+  const prevSig = fs.existsSync(encStatePath) ? fs.readFileSync(encStatePath, 'utf8') : '';
+  const rebuildAll = force || prevSig !== encSig;
+
+  const exts = format === 'both' ? ['jxl', 'webp'] : [format];
+  const needJxl = exts.includes('jxl');
+  const needWebp = exts.includes('webp');
+  const nativeCjxl = needJxl ? await hasNativeCjxl() : false;
+
+  let jxlPool = null;
+  if (needJxl && !nativeCjxl) {
+    const wasmPath = path.resolve(ROOT, 'node_modules/@jsquash/jxl/codec/enc/jxl_enc.wasm');
+    jxlPool = new JxlPool(nWorkers, wasmPath);
+  }
+
+  async function encodeTile(srcPngPath, z, tx, ty) {
+    let rawCache = null;
+    async function getRaw() {
+      if (!rawCache) {
+        rawCache = await sharp(srcPngPath).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+      }
+      return rawCache;
+    }
+
+    if (needWebp) {
+      const dst = tilePath(outDir, z, tx, ty, 'webp');
+      const opts = lossless
+        ? { lossless: true, effort: webpEffort }
+        : { quality, alphaQuality: 100, effort: webpEffort };
+      const buf = await sharp(srcPngPath).webp(opts).toBuffer();
+      writeAtomic(dst, buf);
+    }
+
+    if (needJxl) {
+      const dst = tilePath(outDir, z, tx, ty, 'jxl');
+      ensureDir(dst);
+      if (nativeCjxl) {
+        const tmp = dst + '.tmp.jxl';
+        await encodeWithCjxl(srcPngPath, tmp, quality, lossless, jxlEffort);
+        fs.renameSync(tmp, dst);
+      } else {
+        const { data, info } = await getRaw();
+        const opts = lossless ? { lossless: true, effort: jxlEffort } : { quality, effort: jxlEffort };
+        const buf = await jxlPool.encode(data, info.width, info.height, opts);
+        writeAtomic(dst, buf);
+      }
+    }
+  }
+
+  const t0 = performance.now();
+  // Level 0 tiles (each region = 1 tile of 512x512 = 1 block/px)
+  const levelTiles = new Map(); // z -> Set("tx,ty")
+  const z0Set = new Set(allRegions.map(([rx, rz]) => `${rx},${rz}`));
+  levelTiles.set(0, z0Set);
+
+  const z0Dirty = new Set();
+  for (const [rx, rz] of allRegions) {
+    const k = `${rx},${rz}`;
+    const missing = exts.some((ext) => !fs.existsSync(tilePath(outDir, 0, rx, rz, ext)));
+    if (rebuildAll || missing) {
+      z0Dirty.add(k);
+    }
+  }
+  for (const [rx, rz] of changedRegions) {
+    z0Dirty.add(`${rx},${rz}`);
+  }
+
+  console.log(
+    `[build_tiles] Format=${format} (q=${quality}, lossless=${lossless}, jxl=${nativeCjxl ? 'native cjxl' : 'wasm pool'}), ` +
+      `z0 dirty=${z0Dirty.size}/${z0Set.size} on ${nWorkers} workers...`
+  );
+
+  const z0Jobs = Array.from(z0Dirty).map((k) => k.split(',').map(Number));
+  await runPool(z0Jobs, nWorkers, async ([rx, rz]) => {
+    const src = path.join(rawPngDir, `r.${rx}.${rz}.png`);
+    if (fs.existsSync(src)) {
+      await encodeTile(src, 0, rx, rz);
+    }
+  });
+
+  // Build zoom pyramid z=1..zoomMax (each tile merges 2x2 tiles from z-1)
+  let prevDirty = z0Dirty;
+  for (let z = 1; z <= zoomMax; z++) {
+    const childSet = levelTiles.get(z - 1);
+    const curSet = new Set();
+    for (const ck of childSet) {
+      const [cx, cz] = ck.split(',').map(Number);
+      curSet.add(`${Math.floor(cx / 2)},${Math.floor(cz / 2)}`);
+    }
+    levelTiles.set(z, curSet);
+
+    const curDirty = new Set();
+    for (const ck of prevDirty) {
+      const [cx, cz] = ck.split(',').map(Number);
+      curDirty.add(`${Math.floor(cx / 2)},${Math.floor(cz / 2)}`);
+    }
+    for (const pk of curSet) {
+      const [px, pz] = pk.split(',').map(Number);
+      const missing = exts.some((ext) => !fs.existsSync(tilePath(outDir, z, px, pz, ext)));
+      if (rebuildAll || missing) {
+        curDirty.add(pk);
+      }
+    }
+
+    const jobs = Array.from(curDirty).map((k) => k.split(',').map(Number));
+    const zPyrDir = path.join(pyrPngDir, `z${z}`);
+    fs.mkdirSync(zPyrDir, { recursive: true });
+
+    await runPool(jobs, nWorkers, async ([px, pz]) => {
+      const comps = [];
+      for (let dx = 0; dx < 2; dx++) {
+        for (let dy = 0; dy < 2; dy++) {
+          const cx = px * 2 + dx;
+          const cy = pz * 2 + dy;
+          const cPng =
+            z === 1
+              ? path.join(rawPngDir, `r.${cx}.${cy}.png`)
+              : path.join(pyrPngDir, `z${z - 1}`, `${cx}_${cy}.png`);
+          if (fs.existsSync(cPng)) {
+            const resized = await sharp(cPng)
+              .resize(256, 256, { kernel: sharp.kernel.lanczos3 })
+              .toBuffer();
+            comps.push({ input: resized, left: dx * 256, top: dy * 256 });
+          }
+        }
+      }
+      if (comps.length === 0) return;
+      const mergedPng = path.join(zPyrDir, `${px}_${pz}.png`);
+      await sharp({
+        create: { width: 512, height: 512, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+      })
+        .composite(comps)
+        .png({ compressionLevel: 3 })
+        .toFile(mergedPng + '.tmp');
+      fs.renameSync(mergedPng + '.tmp', mergedPng);
+      await encodeTile(mergedPng, z, px, pz);
+    });
+
+    console.log(`[build_tiles]   z=${z}: ${jobs.length}/${curSet.size} tiles built`);
+    prevDirty = curDirty;
+  }
+
+  if (jxlPool) await jxlPool.close();
+
+  // Compute bounds and total output sizes + compact tile availability index (avoids 404s!)
+  let minRx = Infinity, maxRx = -Infinity, minRz = Infinity, maxRz = -Infinity;
+  for (const [rx, rz] of allRegions) {
+    if (rx < minRx) minRx = rx;
+    if (rx > maxRx) maxRx = rx;
+    if (rz < minRz) minRz = rz;
+    if (rz > maxRz) maxRz = rz;
+  }
+
+  const tileIndex = {};
+  const formatBytes = {};
+  const formatCounts = {};
+  for (const ext of exts) {
+    formatBytes[ext] = 0;
+    formatCounts[ext] = 0;
+  }
+  for (let z = 0; z <= zoomMax; z++) {
+    const arr = [];
+    for (const k of levelTiles.get(z)) {
+      const [tx, ty] = k.split(',').map(Number);
+      arr.push(tx, ty);
+      for (const ext of exts) {
+        const p = tilePath(outDir, z, tx, ty, ext);
+        if (fs.existsSync(p)) {
+          formatBytes[ext] += fs.statSync(p).size;
+          formatCounts[ext]++;
+        }
+      }
+    }
+    tileIndex[String(z)] = arr;
+  }
+
+  const manifest = {
+    version: 1,
+    generatedAt: new Date().toISOString(),
+    dimension: cfg.dimension || 'minecraft:overworld',
+    tileSize: 512,
+    format,
+    primaryExt: format === 'webp' ? 'webp' : 'jxl',
+    availableExts: exts,
+    quality,
+    lossless,
+    zoomMin: 0,
+    zoomMax,
+    bounds: {
+      minX: minRx * 512,
+      maxX: (maxRx + 1) * 512,
+      minZ: minRz * 512,
+      maxZ: (maxRz + 1) * 512,
+    },
+    stats: {
+      regions: allRegions.length,
+      formatCounts,
+      formatBytes,
+    },
+    tileIndex,
+  };
+
+  fs.mkdirSync(outDir, { recursive: true });
+  writeAtomic(path.join(outDir, 'manifest.json'), Buffer.from(JSON.stringify(manifest)));
+  fs.writeFileSync(encStatePath, encSig);
+
+  const dt = ((performance.now() - t0) / 1000).toFixed(2);
+  console.log(`[build_tiles] Finished in ${dt}s! Output bytes:`, formatBytes);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

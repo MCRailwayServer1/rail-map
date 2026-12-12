@@ -1,0 +1,24 @@
+name = "rail-map"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[r2_buckets]]
+binding = "MAP_BUCKET"
+bucket_name = "rail-map-tiles"
+
+[vars]
+# Auth mode: "discord" | "password" | "none" (use "none" when fronted by Cloudflare Access)
+AUTH_MODE = "discord"
+# Optional: restrict Discord OAuth login to members of this guild ID
+DISCORD_GUILD_ID = ""
+# Optional: further restrict to members holding this role ID (requires DISCORD_BOT_TOKEN or guilds.members.read)
+DISCORD_ROLE_ID = ""
+# Session duration in seconds (default: 14 days)
+SESSION_TTL_SECONDS = "1209600"
+# Tile cache max-age in browser (seconds)
+TILE_CACHE_SECONDS = "3600"

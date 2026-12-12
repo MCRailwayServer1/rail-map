@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Rail Map</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app">
+    <canvas id="map-canvas"></canvas>
+
+    <header class="topbar">
+      <div class="search-wrap">
+        <input id="station-search" type="search" placeholder="駅を検索 (/)" autocomplete="off">
+        <div id="search-results" class="dropdown hidden"></div>
+      </div>
+
+      <div class="toggles">
+        <label class="chip"><input type="checkbox" id="t-terrain" checked>地形</label>
+        <label class="chip"><input type="checkbox" id="t-mtr" checked>MTR</label>
+        <label class="chip"><input type="checkbox" id="t-routes">路線色</label>
+        <label class="chip"><input type="checkbox" id="t-create" checked>Create</label>
+        <label class="chip"><input type="checkbox" id="t-ftb" checked>FTB保護</label>
+        <label class="chip"><input type="checkbox" id="t-labels" checked>駅名</label>
+        <label class="chip"><input type="checkbox" id="t-grid">グリッド</label>
+      </div>
+
+      <div class="meta-right">
+        <span id="fmt-badge" class="badge">...</span>
+        <button id="btn-fit" class="icon-btn" title="全体表示 (0)">全体</button>
+        <a href="/auth/logout" class="icon-btn" title="ログアウト">退出</a>
+      </div>
+    </header>
+
+    <aside class="zoom-controls">
+      <button id="btn-zin" class="zbtn" title="拡大 (+)">+</button>
+      <button id="btn-zout" class="zbtn" title="縮小 (-)">−</button>
+    </aside>
+
+    <footer class="hud-bar">
+      <div id="hud-coords" class="hud-text">読込中...</div>
+      <div class="legend-inline">
+        <span class="leg"><i class="l-surf"></i>地上</span>
+        <span class="leg"><i class="l-elev"></i>高架</span>
+        <span class="leg"><i class="l-ug"></i>地下</span>
+        <span class="leg"><i class="l-cr"></i>Create</span>
+        <span class="leg"><i class="l-ftb"></i>FTB</span>
+      </div>
+    </footer>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

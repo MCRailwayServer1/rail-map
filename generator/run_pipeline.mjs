@@ -1,0 +1,89 @@
+#!/usr/bin/env node
+/**
+ * End-to-end incremental pipeline runner:
+ *   1. render_regions.py (changed .mca -> raw PNG + heightmaps)
+ *   2. extract_overlay.py (MTR4 + Create + FTB Chunks -> dist/data/overlay.json)
+ *   3. build_tiles.mjs (zoom pyramid z0..zN in JXL / WebP / both + dist/manifest.json)
+ */
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+
+function run(cmd, args) {
+  const res = spawnSync(cmd, args, { stdio: 'inherit', cwd: ROOT });
+  if (res.status !== 0) {
+    process.exit(res.status || 1);
+  }
+}
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq !== -1) {
+        out[a.slice(2, eq)] = a.slice(eq + 1);
+      } else {
+        const k = a.slice(2);
+        const next = argv[i + 1];
+        if (next && !next.startsWith('--')) {
+          out[k] = next;
+          i++;
+        } else {
+          out[k] = true;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+const args = parseArgs(process.argv);
+const configPath = path.resolve(ROOT, args.config || 'config.json');
+if (!fs.existsSync(configPath)) {
+  console.error(`Config not found: ${configPath}. Copy config.example.json -> config.json.`);
+  process.exit(1);
+}
+const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+
+const worldPath = path.resolve(ROOT, args.world || cfg.worldPath);
+const cacheDir = path.resolve(ROOT, args.cache || cfg.cacheDir || './.cache');
+const outputDir = path.resolve(ROOT, args.output || cfg.outputDir || './dist');
+const box = args.box || (Array.isArray(cfg.regionBox) ? cfg.regionBox.join(',') : '');
+
+const renderArgs = [
+  path.join(__dirname, 'render_regions.py'),
+  '--world', worldPath,
+  '--cache', cacheDir,
+];
+if (box) renderArgs.push(`--box=${box}`);
+if (cfg.workers) renderArgs.push('--workers', String(cfg.workers));
+if (args.force) renderArgs.push('--force');
+
+run('python3', renderArgs);
+
+run('python3', [
+  path.join(__dirname, 'extract_overlay.py'),
+  '--world', worldPath,
+  '--cache', cacheDir,
+  '--output', outputDir,
+]);
+
+const tileArgs = [
+  path.join(__dirname, 'build_tiles.mjs'),
+  '--config', configPath,
+  '--cache', cacheDir,
+  '--output', outputDir,
+];
+if (args.format) tileArgs.push('--format', args.format);
+if (args.quality) tileArgs.push('--quality', String(args.quality));
+if (args.lossless) tileArgs.push('--lossless', String(args.lossless));
+if (args.zoomMax) tileArgs.push('--zoomMax', String(args.zoomMax));
+if (args.force) tileArgs.push('--force');
+
+run('node', tileArgs);
