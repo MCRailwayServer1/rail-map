@@ -13,6 +13,7 @@ const ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(ROOT, 'worker', 'public');
 const DIST_DIR = path.join(ROOT, 'dist');
 const PORT = Number(process.env.PORT || 8788);
+const HOST = process.env.HOST || '127.0.0.1';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -55,6 +56,6 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(filePath).pipe(res);
 });
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[rail-map] Local preview running at http://127.0.0.1:${PORT}/`);
+server.listen(PORT, HOST, () => {
+  console.log(`[rail-map] Local preview running at http://${HOST}:${PORT}/`);
 });

@@ -95,6 +95,7 @@ Description=Update rail-map tiles and sync to Cloudflare R2
 [Service]
 Type=oneshot
 WorkingDirectory=%h/src/rail-map
+Environment=PATH=%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=%h/.config/rail-map/r2.env
 ExecStart=/usr/bin/env npm run generate
 ExecStart=/usr/bin/env npm run sync:r2
