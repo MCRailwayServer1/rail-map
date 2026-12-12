@@ -290,6 +290,96 @@ def dijkstra_dist(adj, start_nodes, target_nodes_set):
     return found
 
 
+def dijkstra_rail_path(adj, edge_pts, start_nodes, target_nodes_set):
+    """Find shortest smooth rail path (dist, [n0, n1, ...]) avoiding impossible sharp switchback U-turns."""
+    if not start_nodes or not target_nodes_set:
+        return None, []
+
+    def edge_dirs(u, v):
+        pts = edge_pts.get((u, v))
+        if pts and len(pts) >= 2:
+            d0x, d0z = pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]
+            d1x, d1z = pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]
+        else:
+            d0x, d0z = v[0] - u[0], v[2] - u[2]
+            d1x, d1z = d0x, d0z
+        l0 = math.hypot(d0x, d0z) or 1.0
+        l1 = math.hypot(d1x, d1z) or 1.0
+        return (d0x / l0, d0z / l0), (d1x / l1, d1z / l1)
+
+    def run(strict_turn):
+        dist = {}
+        prev = {}
+        pq = []
+        for s in start_nodes:
+            if s in adj:
+                st = (None, s)
+                dist[st] = 0.0
+                heapq.heappush(pq, (0.0, st))
+        while pq:
+            d, st = heapq.heappop(pq)
+            if d > dist.get(st, 1e18):
+                continue
+            p_node, u = st
+            if u in target_nodes_set and (p_node is not None or u in start_nodes):
+                path = [u]
+                cur = st
+                while prev.get(cur) is not None:
+                    cur = prev[cur]
+                    path.append(cur[1])
+                path.reverse()
+                return d, path
+            in_dir = edge_dirs(p_node, u)[1] if p_node is not None else None
+            for v, w in adj.get(u, ()):
+                if p_node is not None and v == p_node:
+                    continue
+                if strict_turn and in_dir is not None:
+                    out_dir = edge_dirs(u, v)[0]
+                    if in_dir[0] * out_dir[0] + in_dir[1] * out_dir[1] < -0.25:
+                        continue
+                nst = (u, v)
+                nd = d + w
+                if nd < dist.get(nst, 1e18):
+                    dist[nst] = nd
+                    prev[nst] = st
+                    heapq.heappush(pq, (nd, nst))
+        return None, []
+
+    d, path = run(True)
+    if d is None:
+        d, path = run(False)
+    return d, path
+
+
+def simplify_polyline_2d(pts, min_dist=0.35, sin_tol=0.012):
+    """Merge nearly-collinear/duplicate 2D route vertices while keeping curves silky smooth."""
+    if len(pts) <= 2:
+        return pts
+    out = [pts[0]]
+    for pt in pts[1:]:
+        dx = pt[0] - out[-1][0]
+        dz = pt[1] - out[-1][1]
+        if dx * dx + dz * dz < min_dist * min_dist:
+            continue
+        if len(out) >= 2:
+            ax, az = out[-2]
+            bx, bz = out[-1]
+            vx1, vz1 = bx - ax, bz - az
+            vx2, vz2 = pt[0] - bx, pt[1] - bz
+            l1 = math.hypot(vx1, vz1)
+            l2 = math.hypot(vx2, vz2)
+            if l1 > 1e-6 and l2 > 1e-6:
+                cross = abs(vx1 * vz2 - vz1 * vx2) / (l1 * l2)
+                dot = (vx1 * vx2 + vz1 * vz2) / (l1 * l2)
+                if cross < sin_tol and dot > 0.9:
+                    out[-1] = pt
+                    continue
+        out.append(pt)
+    if out[-1] != pts[-1]:
+        out.append(pts[-1])
+    return out
+
+
 def build_station_adjacency(rail_adj, station_nodes_map):
     """Condense a full rail graph into a compact station-to-station adjacency list.
 
@@ -404,9 +494,10 @@ def main():
                 except Exception:
                     pass
 
-    # 3. MTR Rails (curved tessellation + rail graph for exact track distances!)
+    # 3. MTR Rails (curved tessellation + rail graph for exact track distances & curved routes!)
     mtr_rails = []
-    mtr_adj = {}  # (x,y,z) -> [(v, arc_len), ...]
+    mtr_adj = {}       # (x,y,z) -> [(v, arc_len), ...]
+    mtr_edge_pts = {}  # (u, v) -> [[x, z], ...] exact curved polyline
     depth_counts = {"surface": 0, "underground": 0, "elevated": 0}
     raw_mtr_count = 0
     rl_dir = os.path.join(mtr_base, "rails")
@@ -426,6 +517,9 @@ def main():
                     u, v = (x1, y1, z1), (x2, y2, z2)
                     mtr_adj.setdefault(u, []).append((v, arc_len))
                     mtr_adj.setdefault(v, []).append((u, arc_len))
+                    pts2d = [[round(p[0], 1), round(p[2], 1)] for p in pts]
+                    mtr_edge_pts[(u, v)] = pts2d
+                    mtr_edge_pts[(v, u)] = pts2d[::-1]
 
                     # Classify depth per sub-segment with isolated-flicker smoothing (removes tree-canopy / pier noise)
                     raw_cls = [
@@ -512,6 +606,8 @@ def main():
                     if len(pf_list) < 2:
                         continue
                     stops = []
+                    route_pts = []
+                    prev_end_node = None
                     cum_track = 0.0
                     for idx, pf in enumerate(pf_list):
                         sid = pf["stationId"]
@@ -521,21 +617,38 @@ def main():
                         if idx > 0:
                             prev_pf = pf_list[idx - 1]
                             straight_d = math.hypot(pf["mx"] - prev_pf["mx"], pf["mz"] - prev_pf["mz"])
-                            # Try exact platform-to-platform Dijkstra on MTR rail graph
+                            # Exact platform-to-platform curved rail path via Dijkstra
                             starts = [n for n in (prev_pf["n1"], prev_pf["n2"]) if n in mtr_adj]
                             targets = {n for n in (pf["n1"], pf["n2"]) if n in mtr_adj}
                             if not starts and prev_pf["stationId"] is not None:
                                 starts = list(mtr_station_nodes.get(prev_pf["stationId"], ()))
                             if not targets and sid is not None:
                                 targets = set(mtr_station_nodes.get(sid, ()))
-                            res = dijkstra_dist(mtr_adj, starts, targets) if (starts and targets) else {}
-                            if res:
+                            best_d, node_path = dijkstra_rail_path(mtr_adj, mtr_edge_pts, starts, targets) if (starts and targets) else (None, [])
+                            if best_d is not None and len(node_path) >= 2:
                                 # Add half platform lengths so distance reflects platform-center to platform-center
-                                track_d = min(res.values()) + 0.5 * (prev_pf["len"] + pf["len"])
+                                track_d = best_d + 0.5 * (prev_pf["len"] + pf["len"])
                                 if track_d < straight_d:
                                     track_d = straight_d
+                                # Stitch platform segment if previous hop ended at the opposite end of prev_pf
+                                if prev_end_node is not None and prev_end_node != node_path[0]:
+                                    pf_bridge = mtr_edge_pts.get((prev_end_node, node_path[0]))
+                                    if pf_bridge:
+                                        route_pts.extend(pf_bridge)
+                                for k in range(len(node_path) - 1):
+                                    ep = mtr_edge_pts.get((node_path[k], node_path[k + 1]))
+                                    if ep:
+                                        route_pts.extend(ep)
+                                    else:
+                                        a_n, b_n = node_path[k], node_path[k + 1]
+                                        route_pts.append([a_n[0], a_n[2]])
+                                        route_pts.append([b_n[0], b_n[2]])
+                                prev_end_node = node_path[-1]
                             else:
                                 track_d = straight_d
+                                route_pts.append([prev_pf["mx"], prev_pf["mz"]])
+                                route_pts.append([pf["mx"], pf["mz"]])
+                                prev_end_node = None
                             cum_track += track_d
                         stops.append({
                             "sid": sid,
@@ -546,12 +659,19 @@ def main():
                             "straightDist": round(straight_d, 1),
                             "cumDist": round(cum_track, 1),
                         })
+                    # Include final platform span so the colored line reaches the end of the last platform
+                    last_pf = pf_list[-1]
+                    if prev_end_node is not None:
+                        other = last_pf["n2"] if prev_end_node == last_pf["n1"] else (last_pf["n1"] if prev_end_node == last_pf["n2"] else None)
+                        if other is not None and (prev_end_node, other) in mtr_edge_pts:
+                            route_pts.extend(mtr_edge_pts[(prev_end_node, other)])
+                    route_pts = simplify_polyline_2d(route_pts) if len(route_pts) >= 2 else [[s["x"], s["z"]] for s in stops]
                     routes.append({
                         "name": d.get("name", ""),
                         "number": d.get("routeNumber", ""),
                         "color": f"#{(d.get('color', 0) & 0xFFFFFF):06x}",
                         "totalDist": round(cum_track, 1),
-                        "pts": [[s["x"], s["z"]] for s in stops],
+                        "pts": route_pts,
                         "stops": stops,
                     })
                 except Exception:

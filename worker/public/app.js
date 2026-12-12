@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=6';
+import { RailMap3D } from './view3d.js?v=7';
 
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
@@ -418,25 +418,6 @@ function rebuildVectorLayer() {
     }
   }
 
-  // Optional MTR Route overview lines
-  if (layers.routes && overlay.routes.length > 0) {
-    vecCtx.lineCap = 'round';
-    vecCtx.lineJoin = 'round';
-    vecCtx.lineWidth = Math.max(2, Math.min(4, 6 * vecScale));
-    vecCtx.globalAlpha = 0.72;
-    for (const rt of overlay.routes) {
-      vecCtx.strokeStyle = rt.color;
-      vecCtx.beginPath();
-      const pts = rt.pts;
-      for (let i = 0; i < pts.length; i++) {
-        const sx = toX(pts[i][0]), sy = toZ(pts[i][1]);
-        if (i === 0) vecCtx.moveTo(sx, sy); else vecCtx.lineTo(sx, sy);
-      }
-      vecCtx.stroke();
-    }
-    vecCtx.globalAlpha = 1.0;
-  }
-
   const gx0 = Math.floor(vx0 / CELL_SIZE), gx1 = Math.floor(vx1 / CELL_SIZE);
   const gz0 = Math.floor(vz0 / CELL_SIZE), gz1 = Math.floor(vz1 / CELL_SIZE);
 
@@ -524,6 +505,31 @@ function rebuildVectorLayer() {
           }
         }
       }
+    }
+  }
+
+  // Optional MTR Route color overlay (follows exact curved tracks on top of base rail layer)
+  if (layers.routes && overlay.routes.length > 0) {
+    const rtLw = Math.max(2.0, Math.min(4.6, 6.2 * vecScale));
+    const drawCase = vecScale >= 0.14;
+    vecCtx.lineCap = 'round';
+    vecCtx.lineJoin = 'round';
+    for (const rt of overlay.routes) {
+      const pts = rt.pts;
+      if (!pts || pts.length < 2) continue;
+      vecCtx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const sx = toX(pts[i][0]), sy = toZ(pts[i][1]);
+        if (i === 0) vecCtx.moveTo(sx, sy); else vecCtx.lineTo(sx, sy);
+      }
+      if (drawCase) {
+        vecCtx.strokeStyle = 'rgba(13, 17, 23, 0.72)';
+        vecCtx.lineWidth = rtLw + 2.2;
+        vecCtx.stroke();
+      }
+      vecCtx.strokeStyle = rt.color;
+      vecCtx.lineWidth = rtLw;
+      vecCtx.stroke();
     }
   }
 }
@@ -1262,6 +1268,13 @@ document.querySelectorAll('.exag-btn').forEach((btn) => {
     view3d?.setYExag(Number(btn.dataset.exag));
   };
 });
+const btn3dLabels = document.getElementById('btn-3d-labels');
+if (btn3dLabels) {
+  btn3dLabels.onclick = () => {
+    const isOn = btn3dLabels.classList.toggle('active');
+    view3d?.setShowLabels(isOn);
+  };
+}
 const btn3dReset = document.getElementById('btn-3d-reset');
 if (btn3dReset) btn3dReset.onclick = () => view3d?.resetAngle();
 document.getElementById('btn-panel').onclick = () => {

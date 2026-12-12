@@ -170,6 +170,7 @@ export class RailMap3D {
     this.dist = 650;       // blocks
     this.yExag = 2.0;
     this.terrainAlpha = 0.68;
+    this.showLabels = true;
 
     this.active = false;
     this.dirty = true;
@@ -442,6 +443,11 @@ export class RailMap3D {
     this.scheduleRender();
   }
 
+  setShowLabels(val) {
+    this.showLabels = !!val;
+    this.scheduleRender();
+  }
+
   resize() {
     if (!this.active) return;
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -582,6 +588,7 @@ export class RailMap3D {
   _drawStationLabels(mvp) {
     const c = this.lblCtx;
     c.clearRect(0, 0, this.viewW, this.viewH);
+    if (!this.showLabels) return;
     const maxDist = Math.max(1800, this.dist * 3.5);
     const projected = [];
 
