@@ -18,6 +18,7 @@ let cachedRoutesMeta = null;
 let cachedRoutesMetaAt = 0;
 let cachedSnapshot = null;
 let cachedSnapshotAt = 0;
+let nextFetchAllowedAt = 0;
 let inflightPromise = null;
 
 async function fetchMtrJson(endpointPath) {
@@ -135,18 +136,21 @@ export async function buildLiveMtrSnapshot() {
 
 export async function getLiveMtrSnapshot(ttlMs = 8000) {
   const now = Date.now();
-  if (cachedSnapshot && now - cachedSnapshotAt < ttlMs) {
+  if (cachedSnapshot && now < nextFetchAllowedAt) {
     return cachedSnapshot;
   }
   if (!inflightPromise) {
     inflightPromise = buildLiveMtrSnapshot()
       .then((snap) => {
+        const okNow = Date.now();
         cachedSnapshot = snap;
-        cachedSnapshotAt = Date.now();
+        cachedSnapshotAt = okNow;
+        nextFetchAllowedAt = okNow + ttlMs;
         return snap;
       })
       .catch((err) => {
         const failNow = Date.now();
+        nextFetchAllowedAt = failNow + ttlMs;
         if (cachedSnapshot && cachedSnapshot.ok && failNow - cachedSnapshotAt < 60_000) {
           return { ...cachedSnapshot, stale: true };
         }

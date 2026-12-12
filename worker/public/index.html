@@ -160,13 +160,20 @@
     <div id="license-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="license-modal-title">
       <div class="modal-card">
         <div class="modal-head">
-          <h2 id="license-modal-title">サードパーティライセンス・帰属表示</h2>
+          <h2 id="license-modal-title">このマップについて・ライセンス</h2>
           <button id="btn-close-license" class="sp-close" title="閉じる (Esc)">×</button>
         </div>
         <div class="modal-body">
-          <p class="lic-intro">
-            <strong>rail-map</strong> は <strong>MIT License</strong> で公開されています。Webビューアおよび Cloudflare Worker 実行本体は<strong>外部ライブラリ依存ゼロ</strong>（標準 Canvas 2D / WebGL / Web Crypto API のみ）で構築されています。以下は参照アルゴリズムおよびオフライン生成・デプロイパイプラインで使用しているサードパーティソフトウェアです。
-          </p>
+          <div class="lic-card">
+            <div class="lic-head">
+              <a href="https://github.com/liquidcatmofu/rail-map" target="_blank" rel="noopener noreferrer">liquidcatmofu/rail-map</a>
+              <span class="lic-badge mit">MIT License</span>
+            </div>
+            <div class="lic-desc">
+              GitHub リポジトリ: <a href="https://github.com/liquidcatmofu/rail-map" target="_blank" rel="noopener noreferrer">https://github.com/liquidcatmofu/rail-map</a><br>
+              Webビューアおよび Cloudflare Worker 実行本体は外部ライブラリ依存ゼロ（標準 Canvas 2D / WebGL / Web Crypto API のみ）で構築されています。
+            </div>
+          </div>
 
           <div class="lic-sec-h">参照アルゴリズム・Mod 互換</div>
           <div class="lic-card">
