@@ -386,10 +386,17 @@ export class RailMap3D {
     this._retryTimer = setTimeout(() => {
       this._retryTimer = 0;
       this._retryAt = Infinity;
-      if (this.active && !document.hidden) {
-        this.scheduleRender();
-        setTimeout(() => { if (this.active) this._scheduleTerrainRetry(); }, 150);
+      if (!this.active) return;
+      const now = performance.now();
+      let cleared = 0;
+      for (const [k, v] of this.terrainCache) {
+        if (v.state === 'err' && now >= (v.retryAt || 0)) {
+          this.terrainCache.delete(k);
+          cleared++;
+        }
       }
+      if (cleared > 0 && !document.hidden) this.scheduleRender();
+      this._scheduleTerrainRetry();
     }, delay);
   }
 

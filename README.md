@@ -104,10 +104,18 @@ npm run serve:local
    npm run sync:r2
    ```
 5. **（任意）本番環境でリアルタイム列車・プレイヤーを有効化**
-   - **方式 A（R2 プッシュ・簡単）**: サーバ側で `npm run push:live` を常駐（デフォルト 20 秒ごと、`LIVE_PUSH_INTERVAL_SEC` で変更可）して `live.json` を R2 へ更新。Worker は自動的に R2 の `live.json` を配信します（90 秒以上更新が止まると自動でオフライン表示に切り替わります）。
-   - **方式 B（Cloudflare Tunnel）**: Worker の環境変数 `LIVE_UPSTREAM_URL` に Tunnel 経由の MTR Web API URL（任意で `LIVE_UPSTREAM_SECRET`）を設定すると、Worker が内部キャッシュ付きで直接中継します（クライアントへは常に `Cache-Control: private, no-store` で返却）。
+   - **方式 A（Cloudflare Tunnel・R2 書き込みゼロ・推奨）**:
+     1. サーバ側で専用の軽量中継オリジンを起動（`LIVE_UPSTREAM_SECRET` は必須・未設定時は起動拒否）：
+        ```bash
+        LIVE_UPSTREAM_SECRET="your-random-secret" npm run serve:live
+        # -> http://127.0.0.1:8789/api/live で待受
+        ```
+     2. Cloudflare Tunnel（`cloudflared`）で `http://127.0.0.1:8789` を公開ホスト名（例: `railmap-live.example.com`）へ接続。
+     3. Worker 側に `LIVE_UPSTREAM_URL="https://railmap-live.example.com/api/live"` と同じ `LIVE_UPSTREAM_SECRET` を登録すると、Edge Cache 付きで中継します（クライアントへは常に `Cache-Control: private, no-store`）。
+   - **方式 B（R2 プッシュ・独自ドメイン不要）**:
+     - サーバ側で `npm run push:live` を常駐（デフォルト 20 秒ごと、`LIVE_PUSH_INTERVAL_SEC` で変更可）して `live.json` を R2 へ更新。Worker は自動的に R2 の `live.json` を配信します（90 秒以上更新が止まると自動でオフライン表示）。
 
-> **補足**: 現在の抽出・描画パイプラインは Overworld（`minecraft:overworld`）を対象としています。`worker/wrangler.toml` の Discord 認証では安全のため `DISCORD_GUILD_ID` の設定が必須です（ロール制限 `DISCORD_ROLE_ID` は OAuth2 の `guilds.members.read` スコープを使用するため Bot Token は不要です）。
+> **補足**: 現在の抽出・描画パイプラインは Overworld（`minecraft:overworld`）を対象としています。`worker/wrangler.toml` の Discord 認証では安全のため `DISCORD_GUILD_ID` の設定が必須です（ロール制限 `DISCORD_ROLE_ID` は OAuth2 の `guilds.members.read` スコープを使用するため Bot Token は不要です）。本番用の個人設定は `.gitignore` 対象の `worker/wrangler.local.toml` に分離して `npx wrangler deploy --config worker/wrangler.local.toml` でデプロイできます。
 
 ---
 

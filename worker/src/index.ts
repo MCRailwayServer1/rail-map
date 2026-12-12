@@ -93,7 +93,10 @@ export default {
         try {
           const hdrs: Record<string, string> = { Accept: 'application/json' };
           if (env.LIVE_UPSTREAM_SECRET) hdrs['X-Live-Secret'] = env.LIVE_UPSTREAM_SECRET;
-          const upRes = await fetch(env.LIVE_UPSTREAM_URL, { headers: hdrs });
+          const upRes = await fetch(env.LIVE_UPSTREAM_URL, {
+            headers: hdrs,
+            signal: AbortSignal.timeout(4500),
+          });
           if (upRes.ok) {
             const body = await upRes.text();
             const internalCacheRes = new Response(body, {

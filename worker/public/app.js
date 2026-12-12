@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=27';
+import { RailMap3D } from './view3d.js?v=28';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
@@ -360,9 +360,17 @@ function scheduleTileRetry() {
   tileRetryTimer = setTimeout(() => {
     tileRetryTimer = 0;
     tileRetryAt = Infinity;
-    if (!document.hidden && (!view3d || !view3d.active)) scheduleRender();
-    // Re-arm for any remaining staggered failed tiles after render
-    setTimeout(scheduleTileRetry, 150);
+    const now = performance.now();
+    let cleared = 0;
+    for (const [k, v] of tileCache) {
+      if (v.state === 'err' && now >= (v.retryAt || 0)) {
+        tileCache.delete(k);
+        cleared++;
+      }
+    }
+    // Only visible tiles are re-fetched during render; off-screen expired errors stay evicted (no loop!)
+    if (cleared > 0 && !document.hidden && (!view3d || !view3d.active)) scheduleRender();
+    scheduleTileRetry();
   }, delay);
 }
 

@@ -21,14 +21,24 @@ import { S3Client, PutObjectCommand, DeleteObjectsCommand } from '@aws-sdk/clien
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
-function walkFiles(dir, base = dir) {
-  const out = [];
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, ent.name);
-    if (ent.isDirectory()) out.push(...walkFiles(full, base));
-    else if (ent.isFile()) out.push({ full, rel: path.relative(base, full).replace(/\\/g, '/') });
+export function collectManifestFiles(outDir, manifest) {
+  const rels = new Set(['manifest.json', 'data/overlay.json']);
+  const exts = Array.isArray(manifest?.availableExts) && manifest.availableExts.length > 0
+    ? manifest.availableExts
+    : [manifest?.primaryExt || 'jxl'];
+  for (const [zStr, arr] of Object.entries(manifest?.tileIndex || {})) {
+    if (!Array.isArray(arr)) continue;
+    for (let i = 0; i < arr.length; i += 2) {
+      const tx = arr[i], ty = arr[i + 1];
+      for (const ext of exts) {
+        rels.add(`tiles/${zStr}/${tx}/${ty}.${ext}`);
+      }
+      if (zStr === '0') {
+        rels.add(`hm/${tx}/${ty}.bin`);
+      }
+    }
   }
-  return out;
+  return Array.from(rels).map((rel) => ({ full: path.join(outDir, rel), rel }));
 }
 
 function contentTypeFor(rel) {
@@ -149,8 +159,8 @@ async function main() {
     process.exit(1);
   }
 
-  // Safety check: verify manifest.json, overlay.json, and all indexed tiles exist before touching R2!
-  validateDistDir(outDir);
+  // Safety check: verify manifest.json, overlay.json, and all indexed tiles/heightmaps exist before touching R2!
+  const manifest = validateDistDir(outDir);
 
   const s3 = new S3Client({
     region: 'auto',
@@ -174,7 +184,8 @@ async function main() {
   const prevScope = allState[targetScope] || {};
   const nextScope = { ...prevScope };
 
-  const files = walkFiles(outDir);
+  // Build sync list strictly from manifest.json (never sync leftover format/zoom files!)
+  const files = collectManifestFiles(outDir, manifest);
   const currentKeys = new Set();
   const phase1 = []; // tiles, heightmaps, data/overlay.json
   const phase2 = []; // manifest.json (strictly uploaded last!)

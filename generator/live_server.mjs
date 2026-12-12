@@ -1,53 +1,41 @@
 #!/usr/bin/env node
 /**
  * Dedicated minimal HTTP origin for Cloudflare Tunnel -> Worker /api/live relay.
- * Binds to 127.0.0.1:8789 by default, enforces X-Live-Secret via timingSafeEqual,
- * and coalesces MTR4 snapshots in-memory (5s TTL) so the Minecraft server is never spammed.
+ * Binds to 127.0.0.1:8789 by default, requires X-Live-Secret via timingSafeEqual
+ * (fail-closed unless ALLOW_INSECURE_LIVE_SERVER="true"), and delegates caching +
+ * failure backoff to getLiveMtrSnapshot() in live_mtr.mjs.
  *
  * Env vars:
  *   LIVE_HOST            (default: 127.0.0.1)
  *   LIVE_PORT            (default: 8789)
- *   LIVE_UPSTREAM_SECRET (strongly recommended: must match Worker secret LIVE_UPSTREAM_SECRET)
+ *   LIVE_UPSTREAM_SECRET (required: must match Worker secret LIVE_UPSTREAM_SECRET)
+ *   LIVE_SERVER_CACHE_MS (default: 5000)
  *   MTR_API_URL / MTR_CONTAINER / MTR_PORT (see live_mtr.mjs)
  */
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { buildLiveMtrSnapshot } from './live_mtr.mjs';
+import { getLiveMtrSnapshot } from './live_mtr.mjs';
 
 const HOST = process.env.LIVE_HOST || '127.0.0.1';
 const PORT = Number(process.env.LIVE_PORT || 8789);
-const SECRET = process.env.LIVE_UPSTREAM_SECRET || '';
+const SECRET = (process.env.LIVE_UPSTREAM_SECRET || '').trim();
+const ALLOW_INSECURE = (process.env.ALLOW_INSECURE_LIVE_SERVER || '').toLowerCase() === 'true';
 const CACHE_TTL_MS = Math.max(2000, Number(process.env.LIVE_SERVER_CACHE_MS || 5000));
 
+if (!SECRET && !ALLOW_INSECURE) {
+  console.error(
+    '[live_server] Refusing to start without LIVE_UPSTREAM_SECRET. ' +
+    'Set LIVE_UPSTREAM_SECRET (or ALLOW_INSECURE_LIVE_SERVER="true" for local-only debugging).'
+  );
+  process.exit(1);
+}
+
 function verifySecret(provided, expected) {
-  if (!expected) return true;
+  if (!expected) return ALLOW_INSECURE;
   if (!provided) return false;
   const ha = crypto.createHash('sha256').update(String(provided)).digest();
   const hb = crypto.createHash('sha256').update(String(expected)).digest();
   return crypto.timingSafeEqual(ha, hb);
-}
-
-let cachedJson = '';
-let cachedAt = 0;
-let inflight = null;
-
-async function getSnapshotJson() {
-  const now = Date.now();
-  if (cachedJson && now - cachedAt < CACHE_TTL_MS) {
-    return cachedJson;
-  }
-  if (!inflight) {
-    inflight = buildLiveMtrSnapshot()
-      .then((snap) => {
-        cachedJson = JSON.stringify(snap);
-        cachedAt = Date.now();
-        return cachedJson;
-      })
-      .finally(() => {
-        inflight = null;
-      });
-  }
-  return inflight;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -66,12 +54,13 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     try {
-      const body = await getSnapshotJson();
-      res.writeHead(200, {
+      const snap = await getLiveMtrSnapshot(CACHE_TTL_MS);
+      const status = snap.ok ? 200 : 503;
+      res.writeHead(status, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'private, no-store',
       });
-      res.end(body);
+      res.end(JSON.stringify(snap));
     } catch (err) {
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ ok: false, error: err?.message || 'upstream error' }));
@@ -84,5 +73,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`[live_server] Listening on http://${HOST}:${PORT}/api/live (secret=${SECRET ? 'enabled' : 'DISABLED!'})`);
+  console.log(`[live_server] Listening on http://${HOST}:${PORT}/api/live (secret=${SECRET ? 'enabled' : 'INSECURE'})`);
 });

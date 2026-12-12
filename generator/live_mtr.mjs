@@ -146,10 +146,15 @@ export async function getLiveMtrSnapshot(ttlMs = 8000) {
         return snap;
       })
       .catch((err) => {
-        if (cachedSnapshot && Date.now() - cachedSnapshotAt < 60_000) {
+        const failNow = Date.now();
+        if (cachedSnapshot && cachedSnapshot.ok && failNow - cachedSnapshotAt < 60_000) {
           return { ...cachedSnapshot, stale: true };
         }
-        return { ok: false, error: err.message, serverTime: Date.now(), routes: {}, players: [] };
+        // Negative-cache offline result for ttlMs to avoid hammering a stopped Minecraft server
+        const errSnap = { ok: false, error: err.message, serverTime: failNow, routes: {}, players: [] };
+        cachedSnapshot = errSnap;
+        cachedSnapshotAt = failNow;
+        return errSnap;
       })
       .finally(() => {
         inflightPromise = null;
