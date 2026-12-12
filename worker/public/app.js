@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=9';
+import { RailMap3D } from './view3d.js?v=10';
 
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
@@ -21,13 +21,15 @@ const sidePanel = document.getElementById('side-panel');
 const tabInfo = document.getElementById('tab-info');
 const tabMeasure = document.getElementById('tab-measure');
 const tabRoutes = document.getElementById('tab-routes');
-const selFrom = document.getElementById('m-from');
-const selTo = document.getElementById('m-to');
+const pickerFromEl = document.getElementById('picker-from');
+const pickerToEl = document.getElementById('picker-to');
 const mViasEl = document.getElementById('m-vias');
 const selMode = document.getElementById('m-mode');
 const selRouteWrap = document.getElementById('m-route-wrap');
 const selRoute = document.getElementById('m-route');
 const mResult = document.getElementById('m-result');
+const pickBanner = document.getElementById('pick-banner');
+const pickBannerText = document.getElementById('pick-banner-text');
 const routeFilter = document.getElementById('route-filter');
 const routeList = document.getElementById('route-list');
 
@@ -64,9 +66,12 @@ const createAdj = new Map(); // id -> [[neighborId, dist], ...]
 // Highlight / selection state
 let selectedStation = null;
 let highlightedRoute = null;
+let measureFromKey = '';
+let measureToKey = '';
 let measureVias = [];            // ['m:12', ...] intermediate waypoint station keys
 let measureDirectIdx = 0;        // selected direct candidate index when multiple direct routes match
 let measureHighlight = null;     // { segments: [{ pts, color, dashed }], markers: [{ x, z, kind, tag }] }
+let mapPickTarget = null;        // null or { kind: 'from'|'to'|'via', idx?: number, label: string, reopenPanel: boolean }
 
 // Camera
 let camX = 0;
@@ -924,21 +929,23 @@ function renderStationInfo(st) {
   tabInfo.innerHTML = html;
 
   document.getElementById('btn-set-from').onclick = () => {
-    selFrom.value = st.key;
+    measureFromKey = st.key;
     measureDirectIdx = 0;
+    renderMeasurePickers();
     openPanel('measure');
     recalcMeasure();
   };
   document.getElementById('btn-add-via-st').onclick = () => {
     if (!measureVias.includes(st.key)) measureVias.push(st.key);
     measureDirectIdx = 0;
-    renderMeasureVias();
+    renderMeasurePickers();
     openPanel('measure');
     recalcMeasure();
   };
   document.getElementById('btn-set-to').onclick = () => {
-    selTo.value = st.key;
+    measureToKey = st.key;
     measureDirectIdx = 0;
+    renderMeasurePickers();
     openPanel('measure');
     recalcMeasure();
   };
@@ -1041,19 +1048,142 @@ function renderRouteList() {
   });
 }
 
-let stationOptionsHtml = '';
+function mountStationPicker(container, { value, placeholder, onSelect, onMapPick, isPicking }) {
+  if (!container) return;
+  const curSt = value ? stationByKey.get(value) : null;
+  container.classList.toggle('has-val', Boolean(curSt));
+  const displayVal = curSt ? curSt.shortName : '';
+
+  container.innerHTML = `
+    <div class="st-picker-input-wrap">
+      <input type="text" class="st-picker-input" value="${escHtml(displayVal)}" placeholder="${escHtml(placeholder)}" autocomplete="off">
+      ${curSt ? '<button type="button" class="st-picker-clr" title="クリア">×</button>' : ''}
+    </div>
+    <button type="button" class="st-picker-map ${isPicking ? 'picking' : ''}" title="地図上の駅をクリックして選択">📍地図</button>
+    <div class="st-picker-dd hidden"></div>
+  `;
+
+  const input = container.querySelector('.st-picker-input');
+  const dd = container.querySelector('.st-picker-dd');
+  const btnClr = container.querySelector('.st-picker-clr');
+  const btnMap = container.querySelector('.st-picker-map');
+
+  let currentMatches = [];
+  const renderDropdown = (query) => {
+    const q = String(query || '').trim().toLowerCase();
+    currentMatches = (q
+      ? allStations.filter((s) => s.name.toLowerCase().includes(q) || s.shortName.toLowerCase().includes(q))
+      : allStations
+    ).slice(0, 32);
+
+    if (currentMatches.length === 0) {
+      dd.innerHTML = '<div class="dd-item">該当する駅がありません</div>';
+    } else {
+      dd.innerHTML = currentMatches
+        .map((s) => `<div class="dd-item" data-key="${s.key}">
+          <span class="dd-left">${stationTagHtml(s)}<span class="dd-name">${escHtml(s.shortName)}</span></span>
+          <span class="dd-coord">${s.cx},${s.cz}</span>
+        </div>`)
+        .join('');
+      dd.querySelectorAll('[data-key]').forEach((el) => {
+        el.onmousedown = (e) => {
+          e.preventDefault(); // prevent blur before click fires
+          dd.classList.add('hidden');
+          onSelect(el.dataset.key);
+        };
+      });
+    }
+    dd.classList.remove('hidden');
+  };
+
+  input.addEventListener('focus', () => {
+    input.select();
+    renderDropdown('');
+  });
+  input.addEventListener('input', () => renderDropdown(input.value));
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (currentMatches.length > 0) {
+        dd.classList.add('hidden');
+        onSelect(currentMatches[0].key);
+      }
+    } else if (e.key === 'Escape') {
+      dd.classList.add('hidden');
+      input.value = displayVal;
+      input.blur();
+    }
+  });
+  input.addEventListener('blur', () => {
+    setTimeout(() => {
+      dd.classList.add('hidden');
+      const latest = value ? stationByKey.get(value) : null;
+      input.value = latest ? latest.shortName : '';
+    }, 120);
+  });
+
+  if (btnClr) {
+    btnClr.onclick = () => onSelect('');
+  }
+  btnMap.onclick = () => onMapPick();
+}
+
+function startMapPick(target) {
+  const same = mapPickTarget && mapPickTarget.kind === target.kind && mapPickTarget.idx === target.idx;
+  if (same) {
+    cancelMapPick(false);
+    return;
+  }
+  const shouldHidePanel = window.innerWidth <= 760;
+  mapPickTarget = { ...target, reopenPanel: shouldHidePanel };
+  if (shouldHidePanel) sidePanel.classList.add('hidden');
+  canvas.classList.add('pick-mode');
+  if (pickBannerText) pickBannerText.textContent = `📍 「${target.label}」を地図上でクリックしてください`;
+  if (pickBanner) pickBanner.classList.remove('hidden');
+  renderMeasurePickers();
+}
+
+function cancelMapPick(reopen = true) {
+  const wasReopen = mapPickTarget?.reopenPanel;
+  mapPickTarget = null;
+  canvas.classList.remove('pick-mode');
+  if (pickBanner) pickBanner.classList.add('hidden');
+  if (reopen && wasReopen) openPanel('measure');
+  renderMeasurePickers();
+}
+
+function renderMeasurePickers() {
+  mountStationPicker(pickerFromEl, {
+    value: measureFromKey,
+    placeholder: '駅名で検索 / 選択...',
+    isPicking: mapPickTarget?.kind === 'from',
+    onSelect: (key) => {
+      measureFromKey = key;
+      measureDirectIdx = 0;
+      renderMeasurePickers();
+      recalcMeasure();
+    },
+    onMapPick: () => startMapPick({ kind: 'from', label: '起点駅 (A)' }),
+  });
+
+  mountStationPicker(pickerToEl, {
+    value: measureToKey,
+    placeholder: '駅名で検索 / 選択...',
+    isPicking: mapPickTarget?.kind === 'to',
+    onSelect: (key) => {
+      measureToKey = key;
+      measureDirectIdx = 0;
+      renderMeasurePickers();
+      recalcMeasure();
+    },
+    onMapPick: () => startMapPick({ kind: 'to', label: '終点駅 (B)' }),
+  });
+
+  renderMeasureVias();
+}
 
 function populateMeasureSelects() {
-  const opts = ['<option value="">駅を選択...</option>'];
-  opts.push('<optgroup label="MTR 駅">');
-  for (const s of mtrStations) opts.push(`<option value="${s.key}">[MTR] ${escHtml(s.shortName)}</option>`);
-  opts.push('</optgroup><optgroup label="Create 駅">');
-  for (const s of createStations) opts.push(`<option value="${s.key}">[Create] ${escHtml(s.shortName)}</option>`);
-  opts.push('</optgroup>');
-  stationOptionsHtml = opts.join('');
-  selFrom.innerHTML = stationOptionsHtml;
-  selTo.innerHTML = stationOptionsHtml;
-  renderMeasureVias();
+  renderMeasurePickers();
   populateMeasureRouteSelect();
 }
 
@@ -1065,27 +1195,37 @@ function renderMeasureVias() {
   }
   mViasEl.innerHTML = measureVias
     .map(
-      (key, idx) => `<div class="m-via-row">
+      (_, idx) => `<div class="m-via-row">
         <span class="m-via-tag">経由${idx + 1}</span>
-        <select data-via-idx="${idx}">${stationOptionsHtml}</select>
-        <button class="m-via-del" data-del-via="${idx}" title="経由駅を削除">×</button>
+        <div class="st-picker" data-via-picker="${idx}"></div>
+        <button type="button" class="m-via-del" data-del-via="${idx}" title="経由駅を削除">×</button>
       </div>`
     )
     .join('');
-  mViasEl.querySelectorAll('select[data-via-idx]').forEach((el) => {
-    const idx = Number(el.dataset.viaIdx);
-    el.value = measureVias[idx] || '';
-    el.onchange = () => {
-      measureVias[idx] = el.value;
-      measureDirectIdx = 0;
-      recalcMeasure();
-    };
+
+  mViasEl.querySelectorAll('[data-via-picker]').forEach((el) => {
+    const idx = Number(el.dataset.viaPicker);
+    mountStationPicker(el, {
+      value: measureVias[idx] || '',
+      placeholder: '経由駅を検索...',
+      isPicking: mapPickTarget?.kind === 'via' && mapPickTarget?.idx === idx,
+      onSelect: (key) => {
+        measureVias[idx] = key;
+        measureDirectIdx = 0;
+        renderMeasurePickers();
+        recalcMeasure();
+      },
+      onMapPick: () => startMapPick({ kind: 'via', idx, label: `経由駅 ${idx + 1}` }),
+    });
   });
+
   mViasEl.querySelectorAll('button[data-del-via]').forEach((el) => {
     el.onclick = () => {
-      measureVias.splice(Number(el.dataset.delVia), 1);
+      const idx = Number(el.dataset.delVia);
+      if (mapPickTarget?.kind === 'via' && mapPickTarget?.idx === idx) cancelMapPick(false);
+      measureVias.splice(idx, 1);
       measureDirectIdx = 0;
-      renderMeasureVias();
+      renderMeasurePickers();
       recalcMeasure();
     };
   });
@@ -1359,8 +1499,8 @@ function recalcMeasure() {
   const mode = selMode ? selMode.value : 'auto';
   if (selRouteWrap) selRouteWrap.classList.toggle('hidden', mode !== 'route');
 
-  const a = stationByKey.get(selFrom.value);
-  const b = stationByKey.get(selTo.value);
+  const a = stationByKey.get(measureFromKey);
+  const b = stationByKey.get(measureToKey);
   const viaObjs = measureVias.map((k) => stationByKey.get(k)).filter(Boolean);
 
   if (!a || !b) {
@@ -1733,18 +1873,18 @@ function recalcMeasure() {
 }
 
 function swapMeasureEndpoints() {
-  const tmp = selFrom.value;
-  selFrom.value = selTo.value;
-  selTo.value = tmp;
+  const tmp = measureFromKey;
+  measureFromKey = measureToKey;
+  measureToKey = tmp;
   measureVias.reverse();
   measureDirectIdx = 0;
-  renderMeasureVias();
+  renderMeasurePickers();
   recalcMeasure();
 }
 
 function findStationAtScreen(mx, my) {
   let bestSt = null;
-  let bestD = 16;
+  let bestD = mapPickTarget ? 22 : 16;
   for (let i = 0; i < mtrStations.length; i++) {
     const st = mtrStations[i];
     const d = Math.hypot(w2sX(st.cx) - mx, w2sZ(st.cz) - my);
@@ -1867,8 +2007,8 @@ canvas.addEventListener('pointermove', (e) => {
   const bx = Math.round(s2wX(e.clientX));
   const bz = Math.round(s2wZ(e.clientY));
   const st = findStationAtScreen(e.clientX, e.clientY);
-  const near = st ? ` | [${st.kind.toUpperCase()}] ${st.name} (クリックで詳細・距離)` : '';
-  canvas.style.cursor = st ? 'pointer' : 'grab';
+  const near = st ? ` | [${st.kind.toUpperCase()}] ${st.name} (${mapPickTarget ? 'クリックで選択' : 'クリックで詳細・距離'})` : '';
+  canvas.style.cursor = st ? 'pointer' : (mapPickTarget ? 'crosshair' : 'grab');
   hudCoords.textContent = `X=${bx}, Z=${bz} (r.${bx >> 9}.${bz >> 9}, z${pickZoomLevel()})${near}`;
 });
 
@@ -1879,7 +2019,23 @@ function endPointer(e) {
     canvas.classList.remove('dragging');
     if (!dragMoved) {
       const st = findStationAtScreen(e.clientX, e.clientY);
-      if (st) selectStation(st, false);
+      if (mapPickTarget) {
+        if (st) {
+          const tgt = mapPickTarget;
+          if (tgt.kind === 'from') measureFromKey = st.key;
+          else if (tgt.kind === 'to') measureToKey = st.key;
+          else if (tgt.kind === 'via' && tgt.idx !== undefined) measureVias[tgt.idx] = st.key;
+          measureDirectIdx = 0;
+          cancelMapPick(true);
+          openPanel('measure');
+          recalcMeasure();
+          showToast(`${tgt.label}: ${st.shortName}`);
+        } else {
+          showToast('地図上の駅（白丸・ひし形）をクリックしてください');
+        }
+      } else if (st) {
+        selectStation(st, false);
+      }
     } else {
       updateHash();
       scheduleVectorRefresh(50);
@@ -1999,24 +2155,25 @@ document.getElementById('btn-close-panel').onclick = () => sidePanel.classList.a
 document.querySelectorAll('.sp-tab').forEach((b) => {
   b.onclick = () => openPanel(b.dataset.tab);
 });
-selFrom.onchange = () => { measureDirectIdx = 0; recalcMeasure(); };
-selTo.onchange = () => { measureDirectIdx = 0; recalcMeasure(); };
 if (selMode) selMode.onchange = () => { measureDirectIdx = 0; recalcMeasure(); };
 if (selRoute) selRoute.onchange = recalcMeasure;
+const btnCancelPick = document.getElementById('btn-cancel-pick');
+if (btnCancelPick) btnCancelPick.onclick = () => cancelMapPick(true);
 const btnAddVia = document.getElementById('btn-add-via');
 if (btnAddVia) {
   btnAddVia.onclick = () => {
     measureVias.push('');
-    renderMeasureVias();
+    renderMeasurePickers();
   };
 }
 document.getElementById('btn-swap').onclick = swapMeasureEndpoints;
 document.getElementById('btn-clear-measure').onclick = () => {
-  selFrom.value = '';
-  selTo.value = '';
+  if (mapPickTarget) cancelMapPick(false);
+  measureFromKey = '';
+  measureToKey = '';
   measureVias = [];
   measureDirectIdx = 0;
-  renderMeasureVias();
+  renderMeasurePickers();
   recalcMeasure();
 };
 routeFilter.addEventListener('input', renderRouteList);
@@ -2041,7 +2198,12 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') close3dView();
     return;
   }
-  if (document.activeElement === searchInput || document.activeElement === routeFilter) {
+  if (mapPickTarget && e.key === 'Escape') {
+    cancelMapPick(true);
+    return;
+  }
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === 'INPUT' || activeTag === 'SELECT' || activeTag === 'TEXTAREA') {
     if (e.key === 'Escape') { document.activeElement.blur(); searchResults.classList.add('hidden'); }
     return;
   }

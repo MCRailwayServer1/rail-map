@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Rail Map</title>
-  <link rel="stylesheet" href="/style.css?v=9">
+  <link rel="stylesheet" href="/style.css?v=10">
 </head>
 <body>
   <div id="app">
@@ -60,13 +60,13 @@
 
       <div id="tab-measure" class="sp-body hidden">
         <div class="m-form">
-          <label class="m-label">起点駅 (A)
-            <select id="m-from"></select>
-          </label>
+          <div class="m-label">起点駅 (A)
+            <div class="st-picker" id="picker-from"></div>
+          </div>
           <div id="m-vias" class="m-vias"></div>
-          <label class="m-label">終点駅 (B)
-            <select id="m-to"></select>
-          </label>
+          <div class="m-label">終点駅 (B)
+            <div class="st-picker" id="picker-to"></div>
+          </div>
           <label class="m-label">計測モード / 制約
             <select id="m-mode">
               <option value="auto">最短（乗換可・路線ベース）</option>
@@ -129,8 +129,13 @@
       </div>
     </div>
 
+    <div id="pick-banner" class="pick-banner hidden">
+      <span id="pick-banner-text">📍 地図上の駅をクリックしてください</span>
+      <button id="btn-cancel-pick" class="icon-btn">キャンセル</button>
+    </div>
+
     <div id="toast" class="toast hidden"></div>
   </div>
-  <script type="module" src="/app.js?v=9"></script>
+  <script type="module" src="/app.js?v=10"></script>
 </body>
 </html>
