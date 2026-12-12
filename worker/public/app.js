@@ -30,7 +30,7 @@ let tileExt = 'jxl';
 
 // Spatial index for fast viewport-only vector drawing
 const mtrBuckets = [new Map(), new Map(), new Map()]; // [surface, underground, elevated]
-const createBuckets = new Map();
+const createBuckets = [new Map(), new Map(), new Map()]; // [surface, underground, elevated]
 let stationsPrepped = []; // { name, shortName, cx, cz, x1, x2, z1, z2, labelW }
 
 // Camera (world coords at viewport center, scale = CSS pixels per block)
@@ -167,13 +167,13 @@ function insertSegmentBuckets(map, x1, z1, x2, z2) {
 
 function finalizeBuckets(map) {
   for (const [k, arr] of map.entries()) {
-    map.set(k, new Int32Array(arr));
+    map.set(k, new Float32Array(arr));
   }
 }
 
 function buildSpatialIndexes() {
   for (const m of mtrBuckets) m.clear();
-  createBuckets.clear();
+  for (const m of createBuckets) m.clear();
   if (!overlay) return;
 
   for (const r of overlay.mtrRails) {
@@ -183,9 +183,10 @@ function buildSpatialIndexes() {
   for (const m of mtrBuckets) finalizeBuckets(m);
 
   for (const c of overlay.createRails) {
-    insertSegmentBuckets(createBuckets, c[0], c[1], c[2], c[3]);
+    const cls = c[4] === 1 ? 1 : (c[4] === 2 ? 2 : 0);
+    insertSegmentBuckets(createBuckets[cls], c[0], c[1], c[2], c[3]);
   }
-  finalizeBuckets(createBuckets);
+  for (const m of createBuckets) finalizeBuckets(m);
 
   // Pre-measure all station labels ONCE so render loop never calls measureText()
   ctx.font = 'bold 11px system-ui, sans-serif';
@@ -319,11 +320,13 @@ function frame() {
   const gz0 = Math.floor(vz0 / CELL_SIZE);
   const gz1 = Math.floor(vz1 / CELL_SIZE);
 
-  // 5. Create Tracks (spatial culled)
+  // 5. Create Tracks (spatial culled, depth-classified)
   if (layers.create) {
     ctx.lineCap = 'round';
     const lw = Math.max(1.4, Math.min(3.4, 5 * scale));
-    strokeSpatialBuckets(createBuckets, gx0, gx1, gz0, gz1, 'rgba(192, 132, 252, 0.92)', lw);
+    strokeSpatialBuckets(createBuckets[1], gx0, gx1, gz0, gz1, 'rgba(192, 132, 252, 0.80)', lw, [6, 4]);
+    strokeSpatialBuckets(createBuckets[0], gx0, gx1, gz0, gz1, 'rgba(192, 132, 252, 0.94)', lw);
+    strokeSpatialBuckets(createBuckets[2], gx0, gx1, gz0, gz1, '#e879f9', lw + 0.5);
   }
 
   // 6. MTR Rails (spatial culled, depth-classified)

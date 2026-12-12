@@ -204,6 +204,7 @@ def main():
                     pass
 
     # 4. Create Tracks (world/data/create_tracks.dat)
+    # Note: Create TrackNodeLocation stores X, Y, Z in half-block units (real_coord = value / 2.0)
     create_rails = []
     ct_path = os.path.join(args.world, "data/create_tracks.dat")
     if os.path.exists(ct_path):
@@ -219,6 +220,54 @@ def main():
                 elif entry == "minecraft:overworld":
                     ow_idx = idx
                     break
+
+            def classify_depth(mx, my, mz):
+                sy = hm_cache.surface_y(mx, mz)
+                if sy is None:
+                    return 0
+                if my < sy - 3:
+                    return 1
+                if my > sy + 5:
+                    return 2
+                return 0
+
+            def tessellate_create_curve(ed, fallback_p1, fallback_p2):
+                starts = ed.get("Starts")
+                axes = ed.get("Axes")
+                if not starts or not axes or len(starts) < 2 or len(axes) < 2:
+                    return [fallback_p1, fallback_p2]
+                p0 = starts[0].get("V")
+                p3 = starts[1].get("V")
+                a0 = axes[0].get("V")
+                a1 = axes[1].get("V")
+                if not (p0 and p3 and a0 and a1):
+                    return [fallback_p1, fallback_p2]
+                dx = p3[0] - p0[0]
+                dy = p3[1] - p0[1]
+                dz = p3[2] - p0[2]
+                dist = (dx * dx + dy * dy + dz * dz) ** 0.5
+                if dist < 2.0:
+                    return [(p0[0], p0[1], p0[2]), (p3[0], p3[1], p3[2])]
+                # Create BezierConnection handle length (~0.5 * dist or ray-intersection clamped)
+                h = dist * 0.42
+                p1 = (p0[0] + a0[0] * h, p0[1] + a0[1] * h, p0[2] + a0[2] * h)
+                p2 = (p3[0] + a1[0] * h, p3[1] + a1[1] * h, p3[2] + a1[2] * h)
+                steps = max(4, min(16, int(dist / 6)))
+                pts = []
+                for s in range(steps + 1):
+                    t = s / steps
+                    mt = 1.0 - t
+                    b0 = mt * mt * mt
+                    b1 = 3 * mt * mt * t
+                    b2 = 3 * mt * t * t
+                    b3 = t * t * t
+                    pts.append((
+                        b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+                        b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+                        b0 * p0[2] + b1 * p1[2] + b2 * p2[2] + b3 * p3[2],
+                    ))
+                return pts
+
             for g in data.get("RailGraphs", []):
                 nodes = g.get("Nodes", [])
                 coords = []
@@ -226,16 +275,26 @@ def main():
                 for n in nodes:
                     loc = n.get("Location", {})
                     in_ow.append(loc.get("D", ow_idx) == ow_idx)
-                    coords.append((int(loc.get("X", 0)), int(loc.get("Z", 0))))
+                    coords.append((
+                        loc.get("X", 0) * 0.5,
+                        loc.get("Y", 0) * 0.5,
+                        loc.get("Z", 0) * 0.5,
+                    ))
                 for i, n in enumerate(nodes):
                     if not in_ow[i]:
                         continue
-                    x1, z1 = coords[i]
+                    c1 = coords[i]
                     for c in n.get("Connections", []):
                         to = c.get("To", -1)
                         if 0 <= to < len(coords) and to > i and in_ow[to]:
-                            x2, z2 = coords[to]
-                            create_rails.append([x1, z1, x2, z2])
+                            c2 = coords[to]
+                            ed = c.get("EdgeData", {})
+                            pts = tessellate_create_curve(ed, c1, c2)
+                            for k in range(len(pts) - 1):
+                                ax, ay, az = pts[k]
+                                bx, by, bz = pts[k + 1]
+                                cls = classify_depth((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5)
+                                create_rails.append([round(ax, 1), round(az, 1), round(bx, 1), round(bz, 1), cls])
         except Exception as e:
             print(f"[extract_overlay] Warning reading create_tracks.dat: {e}", flush=True)
 
