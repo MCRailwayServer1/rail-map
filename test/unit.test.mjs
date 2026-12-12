@@ -26,6 +26,7 @@ test('all JS modules pass real Node syntax checks', () => {
     'generator/build_tiles.mjs',
     'generator/jxl_worker.mjs',
     'generator/live_mtr.mjs',
+    'generator/live_server.mjs',
     'generator/local_preview_server.mjs',
     'generator/push_live_r2.mjs',
     'generator/run_pipeline.mjs',

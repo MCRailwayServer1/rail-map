@@ -15,6 +15,7 @@
     "generate:jxl": "node generator/run_pipeline.mjs --format jxl",
     "sync:r2": "node generator/sync_r2.mjs",
     "push:live": "node generator/push_live_r2.mjs",
+    "serve:live": "node generator/live_server.mjs",
     "serve:local": "node generator/local_preview_server.mjs",
     "worker:dev": "wrangler dev --config worker/wrangler.toml",
     "worker:deploy": "wrangler deploy --config worker/wrangler.toml",
@@ -29,6 +30,6 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250310.0",
     "typescript": "^5.8.2",
-    "wrangler": "^3.114.0"
+    "wrangler": "^4.173.1"
   }
 }
