@@ -32,7 +32,12 @@ const server = http.createServer((req, res) => {
   if (pathname === '/') pathname = '/index.html';
 
   let filePath;
-  if (pathname.startsWith('/tiles/') || pathname.startsWith('/data/') || pathname === '/manifest.json') {
+  if (
+    pathname.startsWith('/tiles/') ||
+    pathname.startsWith('/hm/') ||
+    pathname.startsWith('/data/') ||
+    pathname === '/manifest.json'
+  ) {
     filePath = path.resolve(DIST_DIR, '.' + pathname);
     if (!filePath.startsWith(DIST_DIR)) {
       res.writeHead(403); return res.end('Forbidden');
@@ -49,7 +54,7 @@ const server = http.createServer((req, res) => {
     return res.end('Not Found');
   }
   const ext = path.extname(filePath);
-  const isTile = pathname.startsWith('/tiles/');
+  const isTile = pathname.startsWith('/tiles/') || pathname.startsWith('/hm/');
   res.writeHead(200, {
     'Content-Type': MIME[ext] || 'application/octet-stream',
     'Cache-Control': isTile ? 'public, max-age=3600' : 'no-cache, no-store, must-revalidate',

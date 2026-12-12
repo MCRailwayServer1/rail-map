@@ -136,7 +136,12 @@ export async function requireAuth(request: Request, env: AuthEnv): Promise<Respo
 
   const url = new URL(request.url);
   // Return 401 for API/tile fetches so the viewer can show a clean prompt instead of HTML
-  if (url.pathname.startsWith('/tiles/') || url.pathname.startsWith('/data/') || url.pathname === '/manifest.json') {
+  if (
+    url.pathname.startsWith('/tiles/') ||
+    url.pathname.startsWith('/hm/') ||
+    url.pathname.startsWith('/data/') ||
+    url.pathname === '/manifest.json'
+  ) {
     return new Response(JSON.stringify({ error: 'Unauthorized' }), {
       status: 401,
       headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },

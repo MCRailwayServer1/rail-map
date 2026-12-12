@@ -39,11 +39,19 @@ test('dist manifest, overlay, and JXL/WebP tiles are valid', () => {
     }
   }
 
+  // Verify 64x64 int16 heightmap binary exists for 3D terrain mesh
+  const hmPath = path.join(distDir, 'hm', String(tx), `${ty}.bin`);
+  assert.ok(fs.existsSync(hmPath), `heightmap exists: ${hmPath}`);
+  assert.equal(fs.statSync(hmPath).size, 64 * 64 * 2, 'heightmap is 64x64 int16 (8192 bytes)');
+
   const overlay = JSON.parse(fs.readFileSync(overlayPath, 'utf8'));
   assert.ok(overlay.stations.length > 0, 'MTR stations extracted');
+  assert.ok(Number.isFinite(overlay.stations[0].cy), 'MTR stations include cy elevation');
   assert.ok(overlay.createStations.length > 0, 'Create stations extracted');
   assert.ok(overlay.mtrRails.length > 5000, 'Curved MTR rails tessellated');
+  assert.equal(overlay.mtrRails[0].length, 7, 'MTR rails use 3D 7-tuple [x1,y1,z1,x2,y2,z2,depth]');
   assert.ok(overlay.createRails.length > 0, 'Create rails extracted');
+  assert.equal(overlay.createRails[0].length, 8, 'Create rails use 3D 8-tuple [x1,y1,z1,x2,y2,z2,depth,gauge]');
   assert.ok(overlay.mtrStationGraph.length > 0, 'MTR station graph extracted');
   assert.ok(overlay.createStationGraph.length > 0, 'Create station graph extracted');
   assert.ok(overlay.routes.length > 0 && overlay.routes[0].stops.length >= 2, 'MTR routes include per-stop distances');

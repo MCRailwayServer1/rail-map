@@ -241,6 +241,22 @@ async function main() {
     }
   });
 
+  // Sync compact 64x64 int16 surface heightmaps (8 KB/region) into dist/hm/{rx}/{rz}.bin for 3D terrain mesh
+  const hmCacheDir = path.join(cacheDir, 'hm');
+  let hmCopied = 0;
+  for (const [rx, rz] of allRegions) {
+    const srcHm = path.join(hmCacheDir, `r.${rx}.${rz}.bin`);
+    const dstHm = path.join(outDir, 'hm', String(rx), `${rz}.bin`);
+    if (fs.existsSync(srcHm)) {
+      const needCopy = rebuildAll || changedRegions.some(([cx, cz]) => cx === rx && cz === rz) || !fs.existsSync(dstHm);
+      if (needCopy) {
+        writeAtomic(dstHm, fs.readFileSync(srcHm));
+        hmCopied++;
+      }
+    }
+  }
+  if (hmCopied > 0) console.log(`[build_tiles]   hm: ${hmCopied}/${allRegions.length} heightmaps exported`);
+
   // Build zoom pyramid z=1..zoomMax (each tile merges 2x2 tiles from z-1)
   let prevDirty = z0Dirty;
   for (let z = 1; z <= zoomMax; z++) {

@@ -452,21 +452,25 @@ def main():
                         ax, ay, az = pts[k]
                         bx, by, bz = pts[k + 1]
                         cls = raw_cls[k]
-                        my = int(round((ay + by) * 0.5))
-                        if segs and segs[-1][4] == cls and abs(segs[-1][5] - my) <= 1:
-                            px1, pz1, px2, pz2, _, _ = segs[-1]
-                            # Collinear check (cross product ~ 0)
-                            vx1, vz1 = px2 - px1, pz2 - pz1
-                            vx2, vz2 = bx - ax, bz - az
-                            l1 = math.hypot(vx1, vz1)
-                            l2 = math.hypot(vx2, vz2)
-                            if l1 > 1e-6 and l2 > 1e-6 and abs(vx1 * vz2 - vz1 * vx2) / (l1 * l2) < 0.005:
-                                segs[-1][2] = round(bx, 1)
-                                segs[-1][3] = round(bz, 1)
-                                continue
-                        segs.append([round(ax, 1), round(az, 1), round(bx, 1), round(bz, 1), cls, my])
+                        if segs and segs[-1][6] == cls:
+                            px1, py1, pz1, px2, py2, pz2, _ = segs[-1]
+                            # 3D collinear check so slopes & curves stay exact while flat straights merge
+                            vx1, vy1, vz1 = px2 - px1, py2 - py1, pz2 - pz1
+                            vx2, vy2, vz2 = bx - ax, by - ay, bz - az
+                            l1 = math.sqrt(vx1*vx1 + vy1*vy1 + vz1*vz1)
+                            l2 = math.sqrt(vx2*vx2 + vy2*vy2 + vz2*vz2)
+                            if l1 > 1e-6 and l2 > 1e-6:
+                                cx_p = vy1 * vz2 - vz1 * vy2
+                                cy_p = vz1 * vx2 - vx1 * vz2
+                                cz_p = vx1 * vy2 - vy1 * vx2
+                                if math.sqrt(cx_p*cx_p + cy_p*cy_p + cz_p*cz_p) / (l1 * l2) < 0.005:
+                                    segs[-1][3] = round(bx, 1)
+                                    segs[-1][4] = round(by, 1)
+                                    segs[-1][5] = round(bz, 1)
+                                    continue
+                        segs.append([round(ax, 1), round(ay, 1), round(az, 1), round(bx, 1), round(by, 1), round(bz, 1), cls])
                     for seg in segs:
-                        cls = seg[4]
+                        cls = seg[6]
                         depth_counts["surface" if cls == 0 else ("underground" if cls == 1 else "elevated")] += 1
                         mtr_rails.append(seg)
                 except Exception:
@@ -474,17 +478,23 @@ def main():
 
     # Link MTR station -> its rail graph nodes (from platforms + rail nodes inside station bbox)
     mtr_station_nodes = {s["id"]: set() for s in stations}
+    mtr_station_ys = {s["id"]: [] for s in stations}
     for pf in platforms.values():
         sid = pf["stationId"]
         if sid is not None:
+            mtr_station_ys[sid].append((pf["n1"][1] + pf["n2"][1]) * 0.5)
             if pf["n1"] in mtr_adj: mtr_station_nodes[sid].add(pf["n1"])
             if pf["n2"] in mtr_adj: mtr_station_nodes[sid].add(pf["n2"])
     for node in mtr_adj.keys():
-        nx, _, nz = node
+        nx, ny, nz = node
         for s in stations:
             if s["x1"] <= nx <= s["x2"] and s["z1"] <= nz <= s["z2"]:
                 mtr_station_nodes[s["id"]].add(node)
+                mtr_station_ys[s["id"]].append(ny)
                 break
+    for s in stations:
+        ys = mtr_station_ys[s["id"]]
+        s["cy"] = round(sum(ys) / len(ys)) if ys else 70
 
     mtr_station_graph = build_station_adjacency(mtr_adj, mtr_station_nodes)
 
@@ -657,10 +667,9 @@ def main():
                             for k in range(len(pts) - 1):
                                 ax, ay, az = pts[k]
                                 bx, by, bz = pts[k + 1]
-                                my = int(round((ay + by) * 0.5))
                                 cls = hm_cache.classify_depth((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5)
                                 create_gauge_counts[gauge_names[gauge]] += 1
-                                create_rails.append([round(ax, 1), round(az, 1), round(bx, 1), round(bz, 1), cls, gauge, my])
+                                create_rails.append([round(ax, 1), round(ay, 1), round(az, 1), round(bx, 1), round(by, 1), round(bz, 1), cls, gauge])
 
                 # Extract Overworld Create stations (detecting gauge from attached edge!)
                 for st in g.get("Points", {}).get("create:station", []):

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Rail Map</title>
-  <link rel="stylesheet" href="/style.css?v=5">
+  <link rel="stylesheet" href="/style.css?v=6">
 </head>
 <body>
   <div id="app">
@@ -36,6 +36,7 @@
       </div>
 
       <div class="meta-right">
+        <button id="btn-3d" class="icon-btn primary" title="3Dオービット表示へ切替">3D</button>
         <button id="btn-panel" class="icon-btn" title="路線・駅間距離パネル">路線・距離</button>
         <span id="fmt-badge" class="badge desktop-only">...</span>
         <button id="btn-fit" class="icon-btn desktop-only" title="全体表示 (0)">全体</button>
@@ -95,8 +96,27 @@
       </div>
     </footer>
 
+    <div id="view3d-overlay" class="view3d-overlay hidden">
+      <canvas id="map3d-canvas"></canvas>
+      <canvas id="label3d-canvas"></canvas>
+      <div class="bar3d-top">
+        <button id="btn-2d" class="icon-btn primary">← 2Dに戻る</button>
+        <span class="hint3d">左ドラッグ/1本指:回転　右ドラッグ/2本指:移動　ホイール/ピンチ:拡縮</span>
+      </div>
+      <div class="bar3d-bottom">
+        <label class="ctrl3d">地形透過 <input type="range" id="rng-terrain-alpha" min="0" max="100" value="68"></label>
+        <div class="ctrl3d-group">
+          <span>高さ:</span>
+          <button class="icon-btn exag-btn" data-exag="1">1x</button>
+          <button class="icon-btn exag-btn active" data-exag="2">2x</button>
+          <button class="icon-btn exag-btn" data-exag="3">3x</button>
+        </div>
+        <button id="btn-3d-reset" class="icon-btn">角度リセット</button>
+      </div>
+    </div>
+
     <div id="toast" class="toast hidden"></div>
   </div>
-  <script type="module" src="/app.js?v=5"></script>
+  <script type="module" src="/app.js?v=6"></script>
 </body>
 </html>

@@ -7,6 +7,8 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
+import { RailMap3D } from './view3d.js?v=6';
+
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
 const hudCoords = document.getElementById('hud-coords');
@@ -31,6 +33,7 @@ const MAX_CACHE_TILES = 360;
 // Viewer state
 let manifest = null;
 let overlay = null;
+let view3d = null;
 const tileSets = new Map();
 const tileCache = new Map();
 let tileExt = 'jxl';
@@ -203,19 +206,21 @@ function buildSpatialIndexes() {
   if (!overlay) return;
 
   for (const r of overlay.mtrRails) {
-    const cls = r[4] === 1 ? 1 : (r[4] === 2 ? 2 : 0);
-    const y = r.length >= 6 ? r[5] : 64;
+    // 3D segment format: [x1, y1, z1, x2, y2, z2, depth]
+    const cls = r[6] === 1 ? 1 : (r[6] === 2 ? 2 : 0);
+    const y = (r[1] + r[4]) * 0.5;
     // 2-block elevation bands: same-level switches merge smoothly, overpasses (>=3 blocks higher) bridge cleanly!
     const yBand = Math.floor(y / 2);
-    insertRailSegment(r[0], r[1], r[2], r[3], yBand, cls);
+    insertRailSegment(r[0], r[2], r[3], r[5], yBand, cls);
   }
 
   for (const c of overlay.createRails) {
-    const cls = c[4] === 1 ? 1 : (c[4] === 2 ? 2 : 0);
-    const gauge = (c[5] >= 0 && c[5] <= 3) ? c[5] : 0;
-    const y = c.length >= 7 ? c[6] : 64;
+    // 3D segment format: [x1, y1, z1, x2, y2, z2, depth, gauge]
+    const cls = c[6] === 1 ? 1 : (c[6] === 2 ? 2 : 0);
+    const gauge = (c[7] >= 0 && c[7] <= 3) ? c[7] : 0;
+    const y = (c[1] + c[4]) * 0.5;
     const yBand = Math.floor(y / 2);
-    insertRailSegment(c[0], c[1], c[2], c[3], yBand, 10 + gauge * 3 + cls);
+    insertRailSegment(c[0], c[2], c[3], c[5], yBand, 10 + gauge * 3 + cls);
   }
 
   for (const [k, arr] of railSpatialGrid.entries()) {
@@ -1053,6 +1058,7 @@ function resize() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   syncTopbarHeight();
   invalidateVectorLayer();
+  view3d?.resize();
 }
 
 function fitWorld() {
@@ -1205,6 +1211,59 @@ if (btnFitM) btnFitM.onclick = () => { layersBar?.classList.remove('open'); btnL
 document.getElementById('btn-zin').onclick = () => { scale = Math.min(8, scale * 1.45); updateHash(); scheduleRender(); };
 document.getElementById('btn-zout').onclick = () => { scale = Math.max(0.008, scale / 1.45); updateHash(); scheduleRender(); };
 document.getElementById('btn-fit').onclick = fitWorld;
+
+// 3D WebGL Orbit View wiring
+function ensureView3d() {
+  if (view3d) return view3d;
+  try {
+    view3d = new RailMap3D(document.getElementById('view3d-overlay'));
+    if (manifest && overlay) {
+      view3d.setData(manifest, overlay, mtrStations, createStations, tileExt);
+    }
+    return view3d;
+  } catch (err) {
+    showToast(`3D初期化エラー: ${err.message}`);
+    return null;
+  }
+}
+
+function close3dView() {
+  if (!view3d || !view3d.active) return;
+  const pos = view3d.close();
+  camX = pos.x;
+  camZ = pos.z;
+  updateHash();
+  invalidateVectorLayer();
+}
+
+const btn3d = document.getElementById('btn-3d');
+if (btn3d) {
+  btn3d.onclick = () => {
+    if (!manifest || !overlay) return;
+    layersBar?.classList.remove('open');
+    btnLayersMobile?.classList.remove('active');
+    sidePanel.classList.add('hidden');
+    const v3 = ensureView3d();
+    if (v3) v3.open(camX, camZ, scale);
+  };
+}
+const btn2d = document.getElementById('btn-2d');
+if (btn2d) btn2d.onclick = close3dView;
+
+const rngTerrainAlpha = document.getElementById('rng-terrain-alpha');
+if (rngTerrainAlpha) {
+  rngTerrainAlpha.addEventListener('input', (e) => {
+    view3d?.setTerrainAlpha(Number(e.target.value) / 100);
+  });
+}
+document.querySelectorAll('.exag-btn').forEach((btn) => {
+  btn.onclick = () => {
+    document.querySelectorAll('.exag-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    view3d?.setYExag(Number(btn.dataset.exag));
+  };
+});
+const btn3dReset = document.getElementById('btn-3d-reset');
+if (btn3dReset) btn3dReset.onclick = () => view3d?.resetAngle();
 document.getElementById('btn-panel').onclick = () => {
   layersBar?.classList.remove('open');
   btnLayersMobile?.classList.remove('active');
@@ -1241,6 +1300,10 @@ for (const [id, key] of [
 }
 
 window.addEventListener('keydown', (e) => {
+  if (view3d && view3d.active) {
+    if (e.key === 'Escape') close3dView();
+    return;
+  }
   if (document.activeElement === searchInput || document.activeElement === routeFilter) {
     if (e.key === 'Escape') { document.activeElement.blur(); searchResults.classList.add('hidden'); }
     return;
