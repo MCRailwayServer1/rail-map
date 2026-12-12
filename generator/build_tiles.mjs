@@ -83,7 +83,16 @@ class JxlPool {
       if (!slot.busy && this.queue.length > 0) {
         const job = this.queue.shift();
         slot.busy = true;
-        slot.w.postMessage(job);
+        const canTransfer =
+          job.raw &&
+          job.raw.buffer instanceof ArrayBuffer &&
+          job.raw.byteOffset === 0 &&
+          job.raw.byteLength === job.raw.buffer.byteLength;
+        if (canTransfer) {
+          slot.w.postMessage(job, [job.raw.buffer]);
+        } else {
+          slot.w.postMessage(job);
+        }
       }
     }
   }
@@ -155,18 +164,54 @@ async function main() {
     throw new Error(`Missing ${summaryPath}. Run render_regions.py first.`);
   }
   const summary = JSON.parse(fs.readFileSync(summaryPath, 'utf8'));
-  const allRegions = summary.allRegions; // [[rx, rz], ...]
-  const changedRegions = summary.changedRegions; // [[rx, rz], ...]
+  const allRegions = summary.allRegions || []; // [[rx, rz], ...]
+  const changedRegions = summary.changedRegions || []; // [[rx, rz], ...]
+  const removedRegions = summary.removedRegions || []; // [[rx, rz], ...]
+  const isPartial = Boolean(summary.partial);
 
   const rawPngDir = path.join(cacheDir, 'raw_png');
   const pyrPngDir = path.join(cacheDir, 'pyr_png');
   fs.mkdirSync(pyrPngDir, { recursive: true });
 
-  // Check if encoding settings changed since last tile build
+  // Persistent per-tile encode state (crash-safe: detects stale tiles even if previous run aborted mid-build!)
   const encSig = JSON.stringify({ format, quality, lossless, jxlEffort, webpEffort, zoomMax });
   const encStatePath = path.join(cacheDir, 'tile_encode_state.json');
-  const prevSig = fs.existsSync(encStatePath) ? fs.readFileSync(encStatePath, 'utf8') : '';
-  const rebuildAll = force || prevSig !== encSig;
+  let prevState = { encSig: '', outDir: '', z0: {}, hm: {}, pyr: {} };
+  if (fs.existsSync(encStatePath)) {
+    const rawState = fs.readFileSync(encStatePath, 'utf8');
+    try {
+      const parsed = JSON.parse(rawState);
+      if (parsed && typeof parsed === 'object' && typeof parsed.encSig === 'string') {
+        prevState = {
+          encSig: parsed.encSig,
+          outDir: parsed.outDir || '',
+          z0: parsed.z0 || {},
+          hm: parsed.hm || {},
+          pyr: parsed.pyr || {},
+        };
+      } else {
+        prevState.encSig = rawState;
+      }
+    } catch {
+      prevState.encSig = rawState;
+    }
+  }
+  const rebuildAll = force || prevState.encSig !== encSig || (prevState.outDir && prevState.outDir !== outDir);
+  const fileSig = (p) => {
+    try {
+      const st = fs.statSync(p);
+      return `${Math.trunc(st.mtimeMs)}:${st.size}`;
+    } catch {
+      return '';
+    }
+  };
+  const nextTileState = {
+    encSig,
+    outDir,
+    z0: rebuildAll ? {} : { ...prevState.z0 },
+    hm: rebuildAll ? {} : { ...prevState.hm },
+    pyr: rebuildAll ? {} : { ...prevState.pyr },
+  };
 
   const exts = format === 'both' ? ['jxl', 'webp'] : [format];
   const needJxl = exts.includes('jxl');
@@ -220,20 +265,44 @@ async function main() {
   levelTiles.set(0, z0Set);
 
   const z0Dirty = new Set();
+  const z0ParentDirty = new Set();
+  const changedSet = new Set(changedRegions.map(([rx, rz]) => `${rx},${rz}`));
   for (const [rx, rz] of allRegions) {
     const k = `${rx},${rz}`;
+    const srcPng = path.join(rawPngDir, `r.${rx}.${rz}.png`);
+    const curSig = fileSig(srcPng);
     const missing = exts.some((ext) => !fs.existsSync(tilePath(outDir, 0, rx, rz, ext)));
-    if (rebuildAll || missing) {
+    const sigChanged = prevState.z0[k] !== undefined && prevState.z0[k] !== curSig;
+    if (rebuildAll || missing || sigChanged || changedSet.has(k)) {
       z0Dirty.add(k);
+    } else if (curSig) {
+      nextTileState.z0[k] = curSig;
     }
   }
-  for (const [rx, rz] of changedRegions) {
-    z0Dirty.add(`${rx},${rz}`);
+
+  // Remove stale z0 tiles & heightmaps for deleted regions and dirty their parent pyramid tiles
+  const removedKeys = new Set(removedRegions.map(([rx, rz]) => `${rx},${rz}`));
+  if (!isPartial) {
+    for (const k of Object.keys(nextTileState.z0)) {
+      if (!z0Set.has(k)) removedKeys.add(k);
+    }
+  }
+  for (const k of removedKeys) {
+    const [rx, rz] = k.split(',').map(Number);
+    for (const ext of ['jxl', 'webp']) {
+      const p = tilePath(outDir, 0, rx, rz, ext);
+      if (fs.existsSync(p)) { try { fs.unlinkSync(p); } catch {} }
+    }
+    const hmP = path.join(outDir, 'hm', String(rx), `${rz}.bin`);
+    if (fs.existsSync(hmP)) { try { fs.unlinkSync(hmP); } catch {} }
+    delete nextTileState.z0[k];
+    delete nextTileState.hm[k];
+    z0ParentDirty.add(k);
   }
 
   console.log(
     `[build_tiles] Format=${format} (q=${quality}, lossless=${lossless}, jxl=${nativeCjxl ? 'native cjxl' : 'wasm pool'}), ` +
-      `z0 dirty=${z0Dirty.size}/${z0Set.size} on ${nWorkers} workers...`
+      `z0 dirty=${z0Dirty.size}/${z0Set.size}, removed=${removedKeys.size} on ${nWorkers} workers...`
   );
 
   const z0Jobs = Array.from(z0Dirty).map((k) => k.split(',').map(Number));
@@ -242,6 +311,7 @@ async function main() {
     const src = path.join(rawPngDir, `r.${rx}.${rz}.png`);
     if (fs.existsSync(src)) {
       await encodeTile(src, 0, rx, rz);
+      nextTileState.z0[`${rx},${rz}`] = fileSig(src);
     }
     z0Done++;
     if (z0Jobs.length >= 200 && (z0Done % 200 === 0 || z0Done === z0Jobs.length)) {
@@ -253,20 +323,23 @@ async function main() {
   const hmCacheDir = path.join(cacheDir, 'hm');
   let hmCopied = 0;
   for (const [rx, rz] of allRegions) {
+    const k = `${rx},${rz}`;
     const srcHm = path.join(hmCacheDir, `r.${rx}.${rz}.bin`);
     const dstHm = path.join(outDir, 'hm', String(rx), `${rz}.bin`);
     if (fs.existsSync(srcHm)) {
-      const needCopy = rebuildAll || changedRegions.some(([cx, cz]) => cx === rx && cz === rz) || !fs.existsSync(dstHm);
+      const hmSig = fileSig(srcHm);
+      const needCopy = rebuildAll || changedSet.has(k) || nextTileState.hm[k] !== hmSig || !fs.existsSync(dstHm);
       if (needCopy) {
         writeAtomic(dstHm, fs.readFileSync(srcHm));
         hmCopied++;
       }
+      nextTileState.hm[k] = hmSig;
     }
   }
   if (hmCopied > 0) console.log(`[build_tiles]   hm: ${hmCopied}/${allRegions.length} heightmaps exported`);
 
   // Build zoom pyramid z=1..zoomMax (each tile merges 2x2 tiles from z-1)
-  let prevDirty = z0Dirty;
+  let prevDirty = new Set([...z0Dirty, ...z0ParentDirty]);
   for (let z = 1; z <= zoomMax; z++) {
     const childSet = levelTiles.get(z - 1);
     const curSet = new Set();
@@ -276,22 +349,51 @@ async function main() {
     }
     levelTiles.set(z, curSet);
 
+    const zPyrDir = path.join(pyrPngDir, `z${z}`);
+    fs.mkdirSync(zPyrDir, { recursive: true });
+
     const curDirty = new Set();
+    const curRemoved = new Set();
     for (const ck of prevDirty) {
       const [cx, cz] = ck.split(',').map(Number);
-      curDirty.add(`${Math.floor(cx / 2)},${Math.floor(cz / 2)}`);
+      const pk = `${Math.floor(cx / 2)},${Math.floor(cz / 2)}`;
+      if (curSet.has(pk)) curDirty.add(pk);
+      else curRemoved.add(pk);
     }
+    if (!isPartial) {
+      for (const fullKey of Object.keys(nextTileState.pyr)) {
+        if (fullKey.startsWith(`${z}/`)) {
+          const pk = fullKey.slice(`${z}/`.length);
+          if (!curSet.has(pk)) curRemoved.add(pk);
+        }
+      }
+    }
+    for (const pk of curRemoved) {
+      const [px, pz] = pk.split(',').map(Number);
+      const stalePng = path.join(zPyrDir, `${px}_${pz}.png`);
+      if (fs.existsSync(stalePng)) { try { fs.unlinkSync(stalePng); } catch {} }
+      for (const ext of ['jxl', 'webp']) {
+        const p = tilePath(outDir, z, px, pz, ext);
+        if (fs.existsSync(p)) { try { fs.unlinkSync(p); } catch {} }
+      }
+      delete nextTileState.pyr[`${z}/${pk}`];
+    }
+
     for (const pk of curSet) {
       const [px, pz] = pk.split(',').map(Number);
       const missing = exts.some((ext) => !fs.existsSync(tilePath(outDir, z, px, pz, ext)));
-      if (rebuildAll || missing) {
+      const pyrKey = `${z}/${pk}`;
+      const mergedPng = path.join(zPyrDir, `${px}_${pz}.png`);
+      const pngMissing = !fs.existsSync(mergedPng);
+      const sigChanged = prevState.pyr[pyrKey] !== undefined && prevState.pyr[pyrKey] !== fileSig(mergedPng);
+      if (rebuildAll || missing || pngMissing || sigChanged) {
         curDirty.add(pk);
+      } else {
+        nextTileState.pyr[pyrKey] = fileSig(mergedPng);
       }
     }
 
     const jobs = Array.from(curDirty).map((k) => k.split(',').map(Number));
-    const zPyrDir = path.join(pyrPngDir, `z${z}`);
-    fs.mkdirSync(zPyrDir, { recursive: true });
 
     await runPool(jobs, nWorkers, async ([px, pz]) => {
       const comps = [];
@@ -321,10 +423,11 @@ async function main() {
         .toFile(mergedPng + '.tmp');
       fs.renameSync(mergedPng + '.tmp', mergedPng);
       await encodeTile(mergedPng, z, px, pz);
+      nextTileState.pyr[`${z}/${px},${pz}`] = fileSig(mergedPng);
     });
 
-    console.log(`[build_tiles]   z=${z}: ${jobs.length}/${curSet.size} tiles built`);
-    prevDirty = curDirty;
+    console.log(`[build_tiles]   z=${z}: ${jobs.length}/${curSet.size} tiles built${curRemoved.size ? ` (${curRemoved.size} removed)` : ''}`);
+    prevDirty = new Set([...curDirty, ...curRemoved]);
   }
 
   if (jxlPool) await jxlPool.close();
@@ -389,7 +492,7 @@ async function main() {
 
   fs.mkdirSync(outDir, { recursive: true });
   writeAtomic(path.join(outDir, 'manifest.json'), Buffer.from(JSON.stringify(manifest)));
-  fs.writeFileSync(encStatePath, encSig);
+  writeAtomic(encStatePath, Buffer.from(JSON.stringify(nextTileState)));
 
   const dt = ((performance.now() - t0) / 1000).toFixed(2);
   console.log(`[build_tiles] Finished in ${dt}s! Output bytes:`, formatBytes);

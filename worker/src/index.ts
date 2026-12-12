@@ -76,12 +76,19 @@ export default {
 
     if (url.pathname === '/api/live') {
       const liveCacheSec = Math.max(3, Number(env.LIVE_CACHE_SECONDS || 10));
+      const clientLiveHeaders = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+      };
       if (env.LIVE_UPSTREAM_URL) {
-        // Method 1: Cloudflare Tunnel / upstream origin with Cloudflare Edge Cache (0 R2 writes!)
+        // Method 1: Cloudflare Tunnel / upstream origin with internal Edge Cache (0 R2 writes!)
+        // Important: separate internal cache headers from client response headers (always private, no-store!)
         const cache = (caches as unknown as { default: Cache }).default;
         const cacheKey = new Request(`${url.origin}/__internal_live_cache`, { method: 'GET' });
         const cached = await cache.match(cacheKey);
-        if (cached) return cached;
+        if (cached) {
+          return new Response(cached.body, { status: 200, headers: clientLiveHeaders });
+        }
 
         try {
           const hdrs: Record<string, string> = { Accept: 'application/json' };
@@ -89,26 +96,28 @@ export default {
           const upRes = await fetch(env.LIVE_UPSTREAM_URL, { headers: hdrs });
           if (upRes.ok) {
             const body = await upRes.text();
-            const out = new Response(body, {
+            const internalCacheRes = new Response(body, {
               status: 200,
               headers: {
                 'Content-Type': 'application/json; charset=utf-8',
                 'Cache-Control': `public, max-age=${liveCacheSec}`,
               },
             });
-            await cache.put(cacheKey, out.clone());
-            return out;
+            await cache.put(cacheKey, internalCacheRes);
+            return new Response(body, { status: 200, headers: clientLiveHeaders });
           }
         } catch {
           // Fall through to R2 or offline payload
         }
       }
-      // Method 2: R2 live.json pushed by generator/push_live_r2.mjs
-      const r2Res = await serveFromR2(request, env, 'live.json', liveCacheSec);
+      // Method 2: R2 live.json pushed by generator/push_live_r2.mjs (never shared-cached)
+      const r2Res = await serveFromR2(request, env, 'live.json', 0, {
+        'Cache-Control': 'private, no-store',
+      });
       if (r2Res.status !== 404) return r2Res;
       return new Response(JSON.stringify({ ok: false, routes: {}, players: [] }), {
         status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+        headers: clientLiveHeaders,
       });
     }
 

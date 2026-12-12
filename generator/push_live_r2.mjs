@@ -50,7 +50,7 @@ async function main() {
         Key: key,
         Body: body,
         ContentType: 'application/json; charset=utf-8',
-        CacheControl: 'public, max-age=10',
+        CacheControl: 'private, max-age=10',
       }));
       console.log(`[push_live_r2] Pushed ${key} (${body.length} B, routes=${Object.keys(snap.routes).length}, players=${snap.players.length})`);
     } catch (err) {

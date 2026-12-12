@@ -14,11 +14,11 @@ bucket_name = "rail-map-tiles"
 [vars]
 # Auth mode: "discord" | "password" | "none" (use "none" when fronted by Cloudflare Access)
 AUTH_MODE = "discord"
-# Optional: restrict Discord OAuth login to members of this guild ID
+# Required in Discord mode unless ALLOW_ANY_DISCORD_USER="true": restricts login to members of this guild ID
 DISCORD_GUILD_ID = ""
-# Optional: further restrict to members holding this role ID (requires DISCORD_BOT_TOKEN or guilds.members.read)
+# Optional: further restrict to members holding this role ID (uses OAuth2 guilds.members.read scope)
 DISCORD_ROLE_ID = ""
-# Session duration in seconds (default: 14 days)
-SESSION_TTL_SECONDS = "1209600"
+# Session duration in seconds (default: 24 hours; shorter TTL limits stale access after role/guild removal)
+SESSION_TTL_SECONDS = "86400"
 # Tile cache max-age in browser (seconds)
 TILE_CACHE_SECONDS = "3600"

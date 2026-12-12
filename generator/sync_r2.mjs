@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 /**
- * Incremental Cloudflare R2 uploader.
- * Only uploads files whose (size, sha256) changed since the last sync.
+ * Incremental Cloudflare R2 uploader with two-phase cutover:
+ *   Phase 1: Upload all tiles, heightmaps, and data/overlay.json in parallel.
+ *   Phase 2: Upload manifest.json ONLY after Phase 1 completes 100%.
+ *
+ * Sync state is scoped per (accountId, bucket, prefix) and fast-skips
+ * unchanged files by (mtimeMs, size) before hashing SHA-256.
  *
  * Required env vars:
  *   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
@@ -36,8 +40,37 @@ function contentTypeFor(rel) {
 }
 
 function cacheControlFor(rel) {
-  if (rel.endsWith('.json')) return 'public, max-age=60, must-revalidate';
-  return 'public, max-age=3600';
+  if (rel.endsWith('.json')) return 'private, max-age=60, must-revalidate';
+  return 'private, max-age=3600';
+}
+
+function writeAtomicJson(filePath, obj) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = filePath + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(obj));
+  fs.renameSync(tmp, filePath);
+}
+
+async function uploadBatch(s3, bucket, items, concurrency, onDone) {
+  if (items.length === 0) return;
+  let idx = 0;
+  let done = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (idx < items.length) {
+      const item = items[idx++];
+      const body = fs.readFileSync(item.full);
+      await s3.send(new PutObjectCommand({
+        Bucket: bucket,
+        Key: item.key,
+        Body: body,
+        ContentType: contentTypeFor(item.rel),
+        CacheControl: cacheControlFor(item.rel),
+      }));
+      done++;
+      onDone(item, done, items.length);
+    }
+  });
+  await Promise.all(workers);
 }
 
 async function main() {
@@ -49,7 +82,7 @@ async function main() {
   const accessKeyId = process.env.R2_ACCESS_KEY_ID;
   const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
   const prefix = (cfg.r2?.prefix || '').replace(/^\/+|\/+$/g, '');
-  const concurrency = Number(cfg.r2?.concurrency || 16);
+  const concurrency = Math.max(1, Number(cfg.r2?.concurrency || 16));
 
   if (!accountId || !bucket || !accessKeyId || !secretAccessKey) {
     console.error('Missing R2 credentials. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (and R2_BUCKET).');
@@ -62,49 +95,77 @@ async function main() {
     credentials: { accessKeyId, secretAccessKey },
   });
 
+  const targetScope = `${accountId}/${bucket}/${prefix}`;
   const statePath = path.join(cacheDir, 'r2_sync_state.json');
-  const prevState = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, 'utf8')) : {};
-  const newState = { ...prevState };
-
-  const files = walkFiles(outDir);
-  // Upload tiles first, manifest.json & overlay.json last (atomic cutover!)
-  files.sort((a, b) => (a.rel.endsWith('.json') ? 1 : 0) - (b.rel.endsWith('.json') ? 1 : 0));
-
-  const toUpload = [];
-  for (const f of files) {
-    const buf = fs.readFileSync(f.full);
-    const hash = crypto.createHash('sha256').update(buf).digest('hex');
-    const key = prefix ? `${prefix}/${f.rel}` : f.rel;
-    if (prevState[key] !== hash) {
-      toUpload.push({ ...f, key, hash, size: buf.length });
+  let allState = {};
+  if (fs.existsSync(statePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (parsed && parsed.scopes && typeof parsed.scopes === 'object') {
+        allState = parsed.scopes;
+      }
+    } catch {
+      allState = {};
     }
   }
+  const prevScope = allState[targetScope] || {};
+  const nextScope = { ...prevScope };
 
-  console.log(`[sync_r2] Uploading ${toUpload.length}/${files.length} changed files to r2://${bucket}...`);
-  let done = 0;
-  let idx = 0;
-  const workers = Array.from({ length: Math.min(concurrency, toUpload.length) }, async () => {
-    while (idx < toUpload.length) {
-      const item = toUpload[idx++];
-      const body = fs.readFileSync(item.full);
-      await s3.send(new PutObjectCommand({
-        Bucket: bucket,
-        Key: item.key,
-        Body: body,
-        ContentType: contentTypeFor(item.rel),
-        CacheControl: cacheControlFor(item.rel),
-      }));
-      newState[item.key] = item.hash;
-      done++;
-      if (done % 100 === 0 || done === toUpload.length) {
-        console.log(`[sync_r2]   ${done}/${toUpload.length}`);
-      }
+  const files = walkFiles(outDir);
+  const phase1 = []; // tiles, heightmaps, data/overlay.json
+  const phase2 = []; // manifest.json (strictly uploaded last!)
+
+  for (const f of files) {
+    const st = fs.statSync(f.full);
+    const mtimeMs = Math.trunc(st.mtimeMs);
+    const size = st.size;
+    const key = prefix ? `${prefix}/${f.rel}` : f.rel;
+    const prev = prevScope[key];
+
+    // Fast path: skip hashing when mtimeMs and size are identical to last synced state
+    if (prev && prev.mtimeMs === mtimeMs && prev.size === size && prev.hash) {
+      continue;
     }
-  });
-  await Promise.all(workers);
 
-  fs.mkdirSync(cacheDir, { recursive: true });
-  fs.writeFileSync(statePath, JSON.stringify(newState));
+    const buf = fs.readFileSync(f.full);
+    const hash = crypto.createHash('sha256').update(buf).digest('hex');
+    if (prev && prev.hash === hash) {
+      nextScope[key] = { hash, mtimeMs, size };
+      continue;
+    }
+
+    const item = { ...f, key, hash, mtimeMs, size };
+    if (f.rel === 'manifest.json') phase2.push(item);
+    else phase1.push(item);
+  }
+
+  const totalChanged = phase1.length + phase2.length;
+  console.log(`[sync_r2] Target=${targetScope} | Uploading ${totalChanged}/${files.length} changed files (phase1=${phase1.length}, manifest=${phase2.length})...`);
+
+  const saveState = () => {
+    allState[targetScope] = nextScope;
+    writeAtomicJson(statePath, { version: 2, scopes: allState });
+  };
+
+  try {
+    // Phase 1: Upload all tiles, heightmaps, and overlay.json first and wait for 100% completion
+    await uploadBatch(s3, bucket, phase1, concurrency, (item, done, total) => {
+      nextScope[item.key] = { hash: item.hash, mtimeMs: item.mtimeMs, size: item.size };
+      if (done % 100 === 0 || done === total) {
+        console.log(`[sync_r2]   phase1: ${done}/${total}`);
+      }
+    });
+
+    // Phase 2: Cutover manifest.json ONLY after every tile & overlay is safely in R2
+    await uploadBatch(s3, bucket, phase2, 1, (item) => {
+      nextScope[item.key] = { hash: item.hash, mtimeMs: item.mtimeMs, size: item.size };
+      console.log(`[sync_r2]   phase2 (cutover): ${item.rel}`);
+    });
+  } finally {
+    // Persist progress even if interrupted partway so retries resume cleanly
+    saveState();
+  }
+
   console.log('[sync_r2] Sync complete.');
 }
 

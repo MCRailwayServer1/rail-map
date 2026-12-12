@@ -7,8 +7,35 @@ export interface AuthEnv {
   DISCORD_CLIENT_SECRET?: string;
   DISCORD_GUILD_ID?: string;
   DISCORD_ROLE_ID?: string;
+  ALLOW_ANY_DISCORD_USER?: string; // Set "true" only if intentionally allowing any Discord user without DISCORD_GUILD_ID
   // Password mode
   MAP_PASSWORD?: string;
+}
+
+const PW_FAIL_WINDOW_MS = 10 * 60 * 1000;
+const PW_MAX_FAILS = 10;
+const pwFailMap = new Map<string, { count: number; resetAt: number }>();
+
+function checkPasswordRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const rec = pwFailMap.get(ip);
+  if (!rec) return true;
+  if (now > rec.resetAt) {
+    pwFailMap.delete(ip);
+    return true;
+  }
+  return rec.count < PW_MAX_FAILS;
+}
+
+function recordPasswordFailure(ip: string): void {
+  const now = Date.now();
+  const rec = pwFailMap.get(ip);
+  if (!rec || now > rec.resetAt) {
+    if (pwFailMap.size > 1000) pwFailMap.clear();
+    pwFailMap.set(ip, { count: 1, resetAt: now + PW_FAIL_WINDOW_MS });
+  } else {
+    rec.count += 1;
+  }
 }
 
 export interface SessionPayload {
@@ -83,7 +110,13 @@ export function parseCookies(header: string | null): Record<string, string> {
     if (eq === -1) continue;
     const k = part.slice(0, eq).trim();
     const v = part.slice(eq + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
   }
   return out;
 }
@@ -155,7 +188,7 @@ export async function requireAuth(request: Request, env: AuthEnv): Promise<Respo
 export async function handleAuthRoute(request: Request, env: AuthEnv): Promise<Response> {
   const url = new URL(request.url);
   const mode = (env.AUTH_MODE || 'discord').toLowerCase();
-  const ttl = Number(env.SESSION_TTL_SECONDS || 1209600);
+  const ttl = Number(env.SESSION_TTL_SECONDS || 86400);
   const secret = env.SESSION_SECRET || '';
 
   if (url.pathname === '/auth/logout') {
@@ -174,9 +207,17 @@ export async function handleAuthRoute(request: Request, env: AuthEnv): Promise<R
 
   if (mode === 'password') {
     if (request.method === 'POST' && url.pathname === '/auth/login') {
+      const clientIp = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || 'unknown';
+      if (!checkPasswordRateLimit(clientIp)) {
+        return new Response(
+          '試行回数が上限に達しました。しばらく待ってから再試行してください。',
+          { status: 429, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '600', 'Cache-Control': 'no-store' } }
+        );
+      }
       const form = await request.formData();
       const pw = String(form.get('password') || '');
       if (env.MAP_PASSWORD && (await timingSafeEqual(pw, env.MAP_PASSWORD))) {
+        pwFailMap.delete(clientIp);
         const token = await signSession(
           { sub: 'password', name: 'Member', exp: Math.floor(Date.now() / 1000) + ttl },
           secret
@@ -189,6 +230,8 @@ export async function handleAuthRoute(request: Request, env: AuthEnv): Promise<R
           },
         });
       }
+      recordPasswordFailure(clientIp);
+      await new Promise((r) => setTimeout(r, 400));
       return htmlPage(
         'ログイン - Rail Map',
         `<h1>Rail Map ログイン</h1><div class="err">パスワードが違います</div>
@@ -203,14 +246,21 @@ export async function handleAuthRoute(request: Request, env: AuthEnv): Promise<R
   }
 
   // Discord OAuth2 mode
+  const allowAnyDiscord = (env.ALLOW_ANY_DISCORD_USER || '').toLowerCase() === 'true';
   if (url.pathname === '/auth/login') {
     if (!env.DISCORD_CLIENT_ID || !env.DISCORD_CLIENT_SECRET) {
       return htmlPage('設定未完了', '<h1>Discord OAuth 設定未完了</h1><p>DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET を Wrangler secret に設定してください。</p>');
     }
+    if (!env.DISCORD_GUILD_ID && !allowAnyDiscord) {
+      return htmlPage('設定未完了', '<h1>Discord サーバー制限が未設定です</h1><p>安全のため DISCORD_GUILD_ID を設定してください（全 Discord ユーザーに許可する場合のみ ALLOW_ANY_DISCORD_USER="true" を明示設定）。</p>');
+    }
     if (url.searchParams.get('go') === '1') {
       const state = toBase64Url(crypto.getRandomValues(new Uint8Array(24)));
       const scopes = ['identify'];
-      if (env.DISCORD_GUILD_ID) {
+      if (!env.DISCORD_GUILD_ID && !allowAnyDiscord) {
+      return Response.redirect(`${url.origin}/auth/login?err=guild`, 302);
+    }
+    if (env.DISCORD_GUILD_ID) {
         scopes.push(env.DISCORD_ROLE_ID ? 'guilds.members.read' : 'guilds');
       }
       const params = new URLSearchParams({
@@ -271,6 +321,9 @@ export async function handleAuthRoute(request: Request, env: AuthEnv): Promise<R
     }
     const user = (await userRes.json()) as { id: string; username: string; global_name?: string };
 
+    if (!env.DISCORD_GUILD_ID && !allowAnyDiscord) {
+      return Response.redirect(`${url.origin}/auth/login?err=guild`, 302);
+    }
     if (env.DISCORD_GUILD_ID) {
       if (env.DISCORD_ROLE_ID) {
         const memRes = await fetch(

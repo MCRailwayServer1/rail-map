@@ -15,8 +15,12 @@ parentPort.on('message', async (msg) => {
       height,
     };
     const out = await encodeJxl(imgData, options);
-    const buf = Buffer.from(out);
-    parentPort.postMessage({ id, ok: true, buf });
+    const u8 = out instanceof Uint8Array ? out : new Uint8Array(out);
+    const transferBuf =
+      u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+        ? u8.buffer
+        : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    parentPort.postMessage({ id, ok: true, buf: transferBuf }, [transferBuf]);
   } catch (err) {
     parentPort.postMessage({ id: msg.id, ok: false, error: String(err?.stack || err) });
   }

@@ -212,7 +212,9 @@ export class RailMap3D {
     this.gridVertCount = 0;
     this.terrainIdxBuf = null;
     this.terrainIdxCount = 0;
-    this.terrainCache = new Map(); // "rx,rz" -> { state, vbo, tex, ts }
+    this.terrainCache = new Map(); // "rx,rz" -> { state, vbo, tex, hm, ts, abort }
+    this.maxTerrainRegions = 56;
+    this._inflightTerrain = 0;
     this.z0TileSet = new Set();
     this.tileExt = 'jxl';
     this.tileVer = '1';
@@ -367,34 +369,68 @@ export class RailMap3D {
     this.gridVertCount = gVerts.length / 6;
   }
 
+  _clearTerrainCache() {
+    for (const [, entry] of this.terrainCache) {
+      entry.abort?.abort();
+      if (entry.vbo) this.gl.deleteBuffer(entry.vbo);
+      if (entry.tex) this.gl.deleteTexture(entry.tex);
+    }
+    this.terrainCache.clear();
+    this._inflightTerrain = 0;
+  }
+
   _ensureTerrainRegion(rx, rz) {
     const key = `${rx},${rz}`;
     if (!this.z0TileSet.has(key)) return null;
+    const now = performance.now();
     let entry = this.terrainCache.get(key);
     if (entry) {
-      entry.ts = performance.now();
-      return entry;
+      if (entry.state === 'err' && now - entry.ts > 15_000) {
+        this.terrainCache.delete(key);
+      } else {
+        entry.ts = now;
+        return entry;
+      }
     }
 
-    // Evict oldest if > 64 regions loaded in GPU
-    if (this.terrainCache.size >= 64) {
-      const entries = Array.from(this.terrainCache.entries()).sort((a, b) => a[1].ts - b[1].ts);
+    // Throttle concurrent fetches so fast panning doesn't saturate network/GPU
+    if (this._inflightTerrain >= 8) return null;
+
+    // Evict oldest ready/error entries first (aborting in-flight only if necessary)
+    if (this.terrainCache.size >= this.maxTerrainRegions) {
+      const entries = Array.from(this.terrainCache.entries()).sort((a, b) => {
+        const aLoad = a[1].state === 'loading' ? 1 : 0;
+        const bLoad = b[1].state === 'loading' ? 1 : 0;
+        return aLoad - bLoad || a[1].ts - b[1].ts;
+      });
       const [oldKey, oldVal] = entries[0];
+      oldVal.abort?.abort();
       if (oldVal.vbo) this.gl.deleteBuffer(oldVal.vbo);
       if (oldVal.tex) this.gl.deleteTexture(oldVal.tex);
       this.terrainCache.delete(oldKey);
     }
 
-    entry = { state: 'loading', vbo: null, tex: null, ts: performance.now() };
+    const abort = new AbortController();
+    entry = { state: 'loading', vbo: null, tex: null, hm: null, ts: now, abort };
     this.terrainCache.set(key, entry);
+    this._inflightTerrain++;
 
     Promise.all([
-      fetch(`/hm/${rx}/${rz}.bin?v=${this.tileVer}`).then((r) => (r.ok ? r.arrayBuffer() : null)),
-      fetch(`/tiles/0/${rx}/${rz}.${this.tileExt}?v=${this.tileVer}`).then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? createImageBitmap(b) : null)),
+      fetch(`/hm/${rx}/${rz}.bin?v=${this.tileVer}`, { signal: abort.signal }).then((r) => (r.ok ? r.arrayBuffer() : null)),
+      fetch(`/tiles/0/${rx}/${rz}.${this.tileExt}?v=${this.tileVer}`, { signal: abort.signal })
+        .then((r) => (r.ok ? r.blob() : null))
+        .then((b) => (b ? createImageBitmap(b) : null)),
     ])
       .then(([hmBuf, bmp]) => {
+        // Guard against race: if evicted or 3D closed mid-flight, release ImageBitmap & do NOT allocate GPU objects!
+        if (!this.active || this.terrainCache.get(key) !== entry) {
+          if (bmp && typeof bmp.close === 'function') bmp.close();
+          return;
+        }
         if (!hmBuf || !bmp) {
+          if (bmp && typeof bmp.close === 'function') bmp.close();
           entry.state = 'err';
+          entry.ts = performance.now();
           return;
         }
         const gl = this.gl;
@@ -434,12 +470,21 @@ export class RailMap3D {
         entry.vbo = vbo;
         entry.tex = tex;
         entry.hm = hm;
+        entry.abort = null;
         entry.state = 'ready';
         entry.ts = performance.now();
         this.scheduleRender();
       })
       .catch(() => {
-        entry.state = 'err';
+        if (this.terrainCache.get(key) === entry) {
+          entry.abort = null;
+          entry.state = 'err';
+          entry.ts = performance.now();
+        }
+      })
+      .finally(() => {
+        this._inflightTerrain = Math.max(0, this._inflightTerrain - 1);
+        if (this.active && this._inflightTerrain === 0) this.scheduleRender();
       });
     return entry;
   }
@@ -455,7 +500,9 @@ export class RailMap3D {
     this.scheduleRender();
     clearInterval(this.liveTimer);
     this.liveTimer = setInterval(() => {
-      if (this.active && this.liveProvider) this.scheduleRender();
+      if (!this.active || document.hidden || !this.liveProvider) return;
+      if (this.callbacks.hasLiveMotion && !this.callbacks.hasLiveMotion()) return;
+      this.scheduleRender();
     }, 50);
   }
 
@@ -468,6 +515,7 @@ export class RailMap3D {
       cancelAnimationFrame(this.rafId);
       this.rafId = 0;
     }
+    this._clearTerrainCache();
     return { x: this.targetX, z: this.targetZ };
   }
 

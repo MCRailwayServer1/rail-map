@@ -60,8 +60,8 @@ npm run generate
 # 稼働中サーバと同じマシンで負荷を抑えて生成する例（ワーカー数制限）
 npm run generate -- --workers 4
 
-# 一部エリアだけ試す（例: 中央 36 リージョン）
-npm run generate -- --box -2,3,-3,2
+# 一部エリアだけ試す場合は出力先を本番 dist/ と分けることを推奨
+npm run generate -- --box -2,3,-3,2 --output ./dist-test
 
 # WebP（互換性優先）へ一時的に切り替えて生成
 npm run generate:webp
@@ -104,8 +104,10 @@ npm run serve:local
    npm run sync:r2
    ```
 5. **（任意）本番環境でリアルタイム列車・プレイヤーを有効化**
-   - **方式 A（R2 プッシュ・簡単）**: サーバ側で `npm run push:live` を常駐（約 15 秒ごとに `live.json` を R2 へ更新）。Worker は自動的に R2 の `live.json` を配信します。
-   - **方式 B（Cloudflare Tunnel）**: `LIVE_API_ORIGIN` に Tunnel 経由の MTR Web API URL（任意で `LIVE_API_TOKEN`）を設定すると、Worker が Edge Cache 付きで直接中継します。
+   - **方式 A（R2 プッシュ・簡単）**: サーバ側で `npm run push:live` を常駐（デフォルト 20 秒ごと、`LIVE_PUSH_INTERVAL_SEC` で変更可）して `live.json` を R2 へ更新。Worker は自動的に R2 の `live.json` を配信します（90 秒以上更新が止まると自動でオフライン表示に切り替わります）。
+   - **方式 B（Cloudflare Tunnel）**: Worker の環境変数 `LIVE_UPSTREAM_URL` に Tunnel 経由の MTR Web API URL（任意で `LIVE_UPSTREAM_SECRET`）を設定すると、Worker が内部キャッシュ付きで直接中継します（クライアントへは常に `Cache-Control: private, no-store` で返却）。
+
+> **補足**: 現在の抽出・描画パイプラインは Overworld（`minecraft:overworld`）を対象としています。`worker/wrangler.toml` の Discord 認証では安全のため `DISCORD_GUILD_ID` の設定が必須です（ロール制限 `DISCORD_ROLE_ID` は OAuth2 の `guilds.members.read` スコープを使用するため Bot Token は不要です）。
 
 ---
 

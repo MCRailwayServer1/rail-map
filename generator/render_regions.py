@@ -559,24 +559,56 @@ def main():
     else:
         print(f"[render_regions] All {len(all_regions)} regions up to date (0 changed).", flush=True)
 
-    # Filter all_regions to only those with valid PNGs
     valid_regions = [
         [rx, rz] for rx, rz in all_regions
         if os.path.exists(os.path.join(png_dir, f"r.{rx}.{rz}.png"))
     ]
+    valid_keys = {f"{rx},{rz}" for rx, rz in valid_regions}
 
-    with open(state_path, "w", encoding="utf-8") as f:
+    # Clean up stale cached PNGs/heightmaps when regions are deleted (full-world runs only)
+    removed = []
+    if not box:
+        stale_keys = set(new_state.keys()) - valid_keys
+        for fname in os.listdir(png_dir):
+            m = re.match(r"r\.(-?\d+)\.(-?\d+)\.png$", fname)
+            if m:
+                k = f"{int(m.group(1))},{int(m.group(2))}"
+                if k not in valid_keys:
+                    stale_keys.add(k)
+        for k in sorted(stale_keys):
+            rx_s, rz_s = k.split(",")
+            rx_i, rz_i = int(rx_s), int(rz_s)
+            for stale_p in (
+                os.path.join(png_dir, f"r.{rx_i}.{rz_i}.png"),
+                os.path.join(hm_dir, f"r.{rx_i}.{rz_i}.bin"),
+            ):
+                if os.path.exists(stale_p):
+                    try:
+                        os.remove(stale_p)
+                    except OSError:
+                        pass
+            new_state.pop(k, None)
+            removed.append([rx_i, rz_i])
+
+    state_tmp = state_path + ".tmp"
+    with open(state_tmp, "w", encoding="utf-8") as f:
         json.dump(new_state, f)
+    os.replace(state_tmp, state_path)
 
     summary = {
         "allRegions": valid_regions,
         "changedRegions": changed,
+        "removedRegions": removed,
+        "partial": bool(box),
         "renderedChunks": rendered_chunks,
         "elapsedSec": round(time.monotonic() - t0, 2),
     }
-    with open(os.path.join(args.cache, "render_summary.json"), "w", encoding="utf-8") as f:
+    summary_path = os.path.join(args.cache, "render_summary.json")
+    summary_tmp = summary_path + ".tmp"
+    with open(summary_tmp, "w", encoding="utf-8") as f:
         json.dump(summary, f)
-    print(f"[render_regions] Done in {summary['elapsedSec']}s ({len(changed)} updated, {rendered_chunks:,} chunks).", flush=True)
+    os.replace(summary_tmp, summary_path)
+    print(f"[render_regions] Done in {summary['elapsedSec']}s ({len(changed)} updated, {len(removed)} removed, {rendered_chunks:,} chunks).", flush=True)
 
 
 if __name__ == "__main__":

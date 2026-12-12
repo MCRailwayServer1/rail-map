@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=21';
+import { RailMap3D } from './view3d.js?v=24';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
@@ -44,7 +44,14 @@ const routeFilter = document.getElementById('route-filter');
 const routeList = document.getElementById('route-list');
 
 const CELL_SIZE = 1024;
-const MAX_CACHE_TILES = 360;
+const LIVE_STALE_MS = 90_000;
+
+function getMaxCacheTiles() {
+  // Viewport-proportional 2D tile cache cap (48..128 tiles = 48..128 MiB decoded RGBA max, mobile-friendly)
+  const cols = Math.ceil((viewW || 1280) / 256) + 2;
+  const rows = Math.ceil((viewH || 720) / 256) + 2;
+  return Math.max(48, Math.min(128, cols * rows * 2));
+}
 
 // Viewer state
 let manifest = null;
@@ -85,6 +92,7 @@ const routeById = new Map(); // routeIdHex -> route object (with precomputed _ho
 // Live MTR trains & online players state
 let liveSnapshot = null;     // latest /api/live JSON
 let liveFetchedPerf = 0;     // performance.now() when snapshot was received
+let liveBaseOffsetMs = 0;    // snapshot wall-clock age on arrival (compensates R2/edge cache delay)
 let liveTrainsCache = [];    // latest computed active trains for hover/click hit-testing
 let livePlayersCache = [];   // pre-measured players { name, x, z, labelW, routeId }
 let liveAnimTimer = 0;
@@ -317,11 +325,17 @@ function pickZoomLevel() {
 }
 
 function evictOldTiles() {
-  if (tileCache.size <= MAX_CACHE_TILES) return;
-  const entries = Array.from(tileCache.entries()).sort((a, b) => a[1].ts - b[1].ts);
-  const dropCount = tileCache.size - Math.floor(MAX_CACHE_TILES * 0.8);
+  const maxTiles = getMaxCacheTiles();
+  if (tileCache.size <= maxTiles) return;
+  const entries = Array.from(tileCache.entries()).sort((a, b) => {
+    const aLoad = a[1].state === 'loading' ? 1 : 0;
+    const bLoad = b[1].state === 'loading' ? 1 : 0;
+    return aLoad - bLoad || a[1].ts - b[1].ts;
+  });
+  const dropCount = tileCache.size - Math.floor(maxTiles * 0.8);
   for (let i = 0; i < dropCount; i++) {
     const [k, v] = entries[i];
+    v.abort?.abort();
     if (v.bmp && typeof v.bmp.close === 'function') v.bmp.close();
     tileCache.delete(k);
   }
@@ -331,16 +345,22 @@ function getTile(z, tx, ty) {
   const zSet = tileSets.get(z);
   if (!zSet || !zSet.has(`${tx},${ty}`)) return null;
   const key = `${z}/${tx}/${ty}`;
+  const now = performance.now();
   let entry = tileCache.get(key);
   if (entry) {
-    entry.ts = performance.now();
-    return entry;
+    if (entry.state === 'err' && now - entry.ts > 15_000) {
+      tileCache.delete(key);
+    } else {
+      entry.ts = now;
+      return entry;
+    }
   }
-  entry = { state: 'loading', bmp: null, ts: performance.now() };
+  const abort = new AbortController();
+  entry = { state: 'loading', bmp: null, ts: now, abort };
   tileCache.set(key, entry);
   evictOldTiles();
 
-  fetch(`/tiles/${z}/${tx}/${ty}.${tileExt}?v=${tileVer}`)
+  fetch(`/tiles/${z}/${tx}/${ty}.${tileExt}?v=${tileVer}`, { signal: abort.signal })
     .then((res) => {
       if (res.status === 401) { location.href = '/auth/login'; throw new Error('Unauthorized'); }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -348,12 +368,24 @@ function getTile(z, tx, ty) {
     })
     .then((blob) => createImageBitmap(blob))
     .then((bmp) => {
+      // Prevent orphaned ImageBitmap leak if entry was evicted mid-flight
+      if (tileCache.get(key) !== entry) {
+        if (bmp && typeof bmp.close === 'function') bmp.close();
+        return;
+      }
       entry.bmp = bmp;
+      entry.abort = null;
       entry.state = 'ready';
       entry.ts = performance.now();
       scheduleRender();
     })
-    .catch(() => { entry.state = 'err'; });
+    .catch(() => {
+      if (tileCache.get(key) === entry) {
+        entry.abort = null;
+        entry.state = 'err';
+        entry.ts = performance.now();
+      }
+    });
   return entry;
 }
 
@@ -551,9 +583,56 @@ function sampleRouteAtDist(rt, targetDist) {
   return { x, y, z, angle };
 }
 
+function getLiveAgeMs(nowPerf = performance.now()) {
+  if (!liveSnapshot || !liveSnapshot.ok) return Infinity;
+  const localElapsed = Math.max(0, nowPerf - liveFetchedPerf);
+  if (Number.isFinite(liveSnapshot.fetchedAt)) {
+    const wallAge = Date.now() - liveSnapshot.fetchedAt;
+    return Math.max(localElapsed, wallAge > -15_000 ? Math.max(0, wallAge) : localElapsed);
+  }
+  return localElapsed;
+}
+
+function isLiveFresh(nowPerf = performance.now()) {
+  return Boolean(liveSnapshot?.ok) && getLiveAgeMs(nowPerf) <= LIVE_STALE_MS;
+}
+
+function precomputeLiveSchedule(snapshot) {
+  if (!snapshot || !snapshot.routes) return;
+  for (const [rid, rLive] of Object.entries(snapshot.routes)) {
+    const rt = routeById.get(rid);
+    if (!rt || !rt.stops) continue;
+    const durs = rLive.durations || [];
+    const dwells = rLive.dwells || [];
+    const nHops = Math.min(rt.stops.length - 1, durs.length);
+    if (nHops <= 0) continue;
+    let totalDur = 0;
+    const stopArrOff = new Float64Array(rt.stops.length);
+    const stopDepOff = new Float64Array(rt.stops.length);
+    const dwell0 = dwells[0] || 0;
+    stopArrOff[0] = -dwell0;
+    stopDepOff[0] = 0;
+    let tCursor = 0;
+    for (let k = 0; k < nHops; k++) {
+      const hop = durs[k] || 0;
+      const dwNext = dwells[k + 1] || 0;
+      totalDur += hop + dwNext;
+      tCursor += hop;
+      stopArrOff[k + 1] = tCursor;
+      tCursor += dwNext;
+      stopDepOff[k + 1] = tCursor;
+    }
+    rLive._nHops = nHops;
+    rLive._totalDur = totalDur;
+    rLive._dwell0 = dwell0;
+    rLive._stopArrOff = stopArrOff;
+    rLive._stopDepOff = stopDepOff;
+  }
+}
+
 function computeLiveTrains(nowPerf = performance.now()) {
-  if (!liveSnapshot || !liveSnapshot.ok || !liveSnapshot.routes) return [];
-  const dtSinceFetch = nowPerf - liveFetchedPerf;
+  if (!isLiveFresh(nowPerf) || !liveSnapshot.routes) return [];
+  const dtSinceFetch = liveBaseOffsetMs + Math.max(0, nowPerf - liveFetchedPerf);
   const out = [];
 
   for (const [rid, rLive] of Object.entries(liveSnapshot.routes)) {
@@ -562,31 +641,19 @@ function computeLiveTrains(nowPerf = performance.now()) {
     const stops = rt.stops;
     const durs = rLive.durations || [];
     const dwells = rLive.dwells || [];
-    const nHops = Math.min(stops.length - 1, durs.length);
+    const nHops = rLive._nHops || Math.min(stops.length - 1, durs.length);
     if (nHops <= 0) continue;
 
-    let totalDur = 0;
-    for (let k = 0; k < nHops; k++) totalDur += durs[k] + (dwells[k + 1] || 0);
-    const dwell0 = dwells[0] || 0;
+    const totalDur = rLive._totalDur ?? 0;
+    const dwell0 = rLive._dwell0 ?? (dwells[0] || 0);
     const carsN = Math.max(1, Number(rt.cars || 4));
     const carLen = Math.max(4, Number(rt.carLen || 20));
     const accel = Number(rt.accel || 1.0);
     const decel = Number(rt.decel || 1.3);
     const totalTrainLen = carsN * carLen;
     const destName = (stops[stops.length - 1]?.name || '').split('|')[0];
-
-    // Precompute arrival/departure offsets from stop 0 departure (ms) for JR East timeline
-    const stopArrOff = new Float64Array(stops.length);
-    const stopDepOff = new Float64Array(stops.length);
-    stopArrOff[0] = -dwell0;
-    stopDepOff[0] = 0;
-    let tCursor = 0;
-    for (let k = 0; k < nHops; k++) {
-      tCursor += durs[k];
-      stopArrOff[k + 1] = tCursor;
-      tCursor += (dwells[k + 1] || 0);
-      stopDepOff[k + 1] = tCursor;
-    }
+    const stopArrOff = rLive._stopArrOff || new Float64Array(stops.length);
+    const stopDepOff = rLive._stopDepOff || new Float64Array(stops.length);
 
     const depGroups = rLive.departures || [];
     for (let gi = 0; gi < depGroups.length; gi++) {
@@ -745,21 +812,34 @@ async function pollLiveMtr() {
     const data = await res.json();
     liveSnapshot = data;
     liveFetchedPerf = performance.now();
+    const rawWallAge = Number.isFinite(data.fetchedAt) ? (Date.now() - data.fetchedAt) : 0;
+    liveBaseOffsetMs = rawWallAge > 0 && rawWallAge <= LIVE_STALE_MS ? rawWallAge : 0;
+    precomputeLiveSchedule(data);
 
+    const fresh = isLiveFresh(liveFetchedPerf);
     ctx.font = 'bold 11px system-ui, sans-serif';
-    livePlayersCache = (data.players || []).map((p) => ({
-      ...p,
-      labelW: Math.ceil(ctx.measureText(p.name || 'Player').width) + 12,
-    }));
+    livePlayersCache = fresh
+      ? (data.players || []).map((p) => ({
+          ...p,
+          labelW: Math.ceil(ctx.measureText(p.name || 'Player').width) + 12,
+        }))
+      : [];
 
     if (liveBadge) {
-      if (data.ok) {
+      if (fresh) {
         const trs = computeLiveTrains(liveFetchedPerf);
         liveTrainsCache = trs;
         liveBadge.textContent = `● LIVE 列車:${trs.length} 人:${livePlayersCache.length}`;
+        liveBadge.classList.remove('hidden', 'stale');
+      } else if (data.ok && Number.isFinite(data.fetchedAt)) {
+        liveTrainsCache = [];
+        liveBadge.textContent = '○ LIVE 停止中';
         liveBadge.classList.remove('hidden');
+        liveBadge.classList.add('stale');
       } else {
+        liveTrainsCache = [];
         liveBadge.classList.add('hidden');
+        liveBadge.classList.remove('stale');
       }
     }
     if (!hadTimings && data.timings) {
@@ -776,10 +856,19 @@ function ensureLiveAnimLoop() {
   if (liveAnimTimer) return;
   liveAnimTimer = setInterval(() => {
     if (document.hidden || (view3d && view3d.active)) return;
-    if (liveSnapshot?.ok && (layers.trains || layers.players)) {
+    if (isLiveFresh() && layers.trains && Object.keys(liveSnapshot?.routes || {}).length > 0) {
+      scheduleRender();
+    } else if (liveSnapshot?.ok && !isLiveFresh() && liveTrainsCache.length > 0) {
+      // Transition cleanly to stale/offline when snapshot expires mid-session
+      liveTrainsCache = [];
+      livePlayersCache = [];
+      if (liveBadge) {
+        liveBadge.textContent = '○ LIVE 停止中';
+        liveBadge.classList.add('stale');
+      }
       scheduleRender();
     }
-  }, 50); // smooth 20fps live train motion (60fps whenever dragging/zooming) with ultra-low battery usage!
+  }, 50); // smooth 20fps live train motion only when fresh trains are active!
 }
 
 function pointToSegDist(px, py, ax, ay, bx, by) {
@@ -3097,6 +3186,7 @@ function ensureView3d() {
   if (view3d) return view3d;
   try {
     view3d = new RailMap3D(document.getElementById('view3d-overlay'), {
+      hasLiveMotion: () => isLiveFresh() && layers.trains && Object.keys(liveSnapshot?.routes || {}).length > 0,
       onCameraChange: ({ yaw, pxPerBlock }) => {
         updateCompass(yaw, true);
         updateScaleBar(pxPerBlock, true);
@@ -3137,12 +3227,13 @@ function ensureView3d() {
       view3d.setData(manifest, overlay, mtrStations, createStations, tileExt);
     }
     view3d.setLiveProvider(() => {
-      const trains = (layers.trains && liveSnapshot?.ok) ? computeLiveTrains(performance.now()) : [];
+      const fresh = isLiveFresh(performance.now());
+      const trains = (layers.trains && fresh) ? computeLiveTrains(performance.now()) : [];
       liveTrainsCache = trains;
       const followTrain = followTrainUid ? (trains.find((t) => t.uid === followTrainUid) || null) : null;
       return {
         trains,
-        players: layers.players ? livePlayersCache : [],
+        players: (layers.players && fresh) ? livePlayersCache : [],
         followTrain,
       };
     });
