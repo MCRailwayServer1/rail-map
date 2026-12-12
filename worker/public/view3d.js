@@ -191,6 +191,9 @@ export class RailMap3D {
     // GPU buffers
     this.railVbo = null;
     this.railVertCount = 0;
+    this.trainVbo = gl.createBuffer();
+    this.trainVertCount = 0;
+    this.trainBuf = new Float32Array(0);
     this.pillarVbo = null;
     this.pillarVertCount = 0;
     this.gridVbo = null;
@@ -568,7 +571,10 @@ export class RailMap3D {
       gl.drawArrays(gl.LINES, 0, this.gridVertCount);
     }
 
-    // 2. Opaque 3D Rails & Viaduct Pillars (drawn BEFORE translucent terrain if terrainAlpha < 1, or with depth!)
+    const liveData = this.liveProvider ? this.liveProvider() : null;
+    this._uploadLiveTrainBoxes(liveData?.trains || []);
+
+    // 2. Opaque 3D Rails, 3D Train Boxes & Viaduct Pillars (real WebGL depth testing!)
     const drawRails = () => {
       gl.useProgram(this.railProg);
       gl.uniformMatrix4fv(this.railLoc.uMvp, false, mvp);
@@ -593,6 +599,16 @@ export class RailMap3D {
         gl.vertexAttribPointer(this.railLoc.aPos, 3, gl.FLOAT, false, 24, 0);
         gl.vertexAttribPointer(this.railLoc.aCol, 3, gl.FLOAT, false, 24, 12);
         gl.drawArrays(gl.TRIANGLES, 0, this.railVertCount);
+      }
+
+      if (this.trainVbo && this.trainVertCount > 0) {
+        gl.uniform1f(this.railLoc.uAlpha, 1.0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.trainVbo);
+        gl.enableVertexAttribArray(this.railLoc.aPos);
+        gl.enableVertexAttribArray(this.railLoc.aCol);
+        gl.vertexAttribPointer(this.railLoc.aPos, 3, gl.FLOAT, false, 24, 0);
+        gl.vertexAttribPointer(this.railLoc.aCol, 3, gl.FLOAT, false, 24, 12);
+        gl.drawArrays(gl.TRIANGLES, 0, this.trainVertCount);
       }
     };
 
@@ -637,15 +653,104 @@ export class RailMap3D {
       drawTerrain();
     }
 
-    // 3. Project Station Pins & Labels + Live Trains & Players onto crisp Retina 2D overlay
+    // 3. Project Station Pins & Labels + Live Players onto crisp Retina 2D overlay
     this._drawStationLabels(mvp);
-    this._drawLiveOverlay(mvp);
+    this._drawLiveOverlay(mvp, liveData);
   }
 
-  _drawLiveOverlay(mvp) {
-    if (!this.liveProvider) return;
-    const live = this.liveProvider();
-    if (!live) return;
+  _hexToRgb(hex) {
+    const h = String(hex || '#38bdf8').replace('#', '');
+    if (h.length !== 6) return [0.22, 0.74, 0.97];
+    const n = parseInt(h, 16);
+    if (!Number.isFinite(n)) return [0.22, 0.74, 0.97];
+    return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+  }
+
+  _uploadLiveTrainBoxes(trains) {
+    if (!trains || trains.length === 0) {
+      this.trainVertCount = 0;
+      return;
+    }
+    // Count total 3D rectangular prism boxes (30 verts * 6 floats = 180 floats per box)
+    let boxCount = 0;
+    for (let i = 0; i < trains.length; i++) {
+      const tr = trains[i];
+      boxCount += (this.showTrainCars && tr.carSegs && tr.carSegs.length > 0) ? tr.carSegs.length : 1;
+    }
+    const needFloats = boxCount * 30 * 6;
+    if (this.trainBuf.length < needFloats) {
+      this.trainBuf = new Float32Array(Math.max(needFloats, 16384));
+    }
+    const buf = this.trainBuf;
+    let off = 0;
+
+    const putQuad = (ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz, r, g, b) => {
+      buf[off++] = ax; buf[off++] = ay; buf[off++] = az; buf[off++] = r; buf[off++] = g; buf[off++] = b;
+      buf[off++] = bx; buf[off++] = by; buf[off++] = bz; buf[off++] = r; buf[off++] = g; buf[off++] = b;
+      buf[off++] = cx; buf[off++] = cy; buf[off++] = cz; buf[off++] = r; buf[off++] = g; buf[off++] = b;
+      buf[off++] = ax; buf[off++] = ay; buf[off++] = az; buf[off++] = r; buf[off++] = g; buf[off++] = b;
+      buf[off++] = cx; buf[off++] = cy; buf[off++] = cz; buf[off++] = r; buf[off++] = g; buf[off++] = b;
+      buf[off++] = dx; buf[off++] = dy; buf[off++] = dz; buf[off++] = r; buf[off++] = g; buf[off++] = b;
+    };
+
+    const pushBox = (x1, y1, z1, x2, y2, z2, halfW, height, rgb, isLead) => {
+      const dx = x1 - x2;
+      const dz = z1 - z2;
+      const len = Math.hypot(dx, dz);
+      if (len < 0.2) return;
+      const nx = (-dz / len) * halfW;
+      const nz = (dx / len) * halfW;
+      const lift = 1.25;
+      const b1 = y1 + lift, t1 = b1 + height;
+      const b2 = y2 + lift, t2 = b2 + height;
+
+      // 8 corners: Front Left/Right (fl/fr), Back Left/Right (bl/br) x Bottom/Top
+      const flx = x1 + nx, flz = z1 + nz;
+      const frx = x1 - nx, frz = z1 - nz;
+      const blx = x2 + nx, blz = z2 + nz;
+      const brx = x2 - nx, brz = z2 - nz;
+
+      const r = rgb[0], g = rgb[1], b = rgb[2];
+      // Roof (brightest)
+      putQuad(flx, t1, flz, frx, t1, frz, brx, t2, brz, blx, t2, blz, Math.min(1, r * 1.12 + 0.06), Math.min(1, g * 1.12 + 0.06), Math.min(1, b * 1.12 + 0.06));
+      // Right side wall (lit)
+      putQuad(frx, b1, frz, brx, b2, brz, brx, t2, brz, frx, t1, frz, r * 0.88, g * 0.88, b * 0.88);
+      // Left side wall (shaded for strong 3D volume!)
+      putQuad(blx, b2, blz, flx, b1, flz, flx, t1, flz, blx, t2, blz, r * 0.62, g * 0.62, b * 0.62);
+      // Front face (bright white headlight nose on lead car!)
+      if (isLead) {
+        putQuad(flx, b1, flz, frx, b1, frz, frx, t1, frz, flx, t1, flz, 0.96, 0.98, 1.0);
+      } else {
+        putQuad(flx, b1, flz, frx, b1, frz, frx, t1, frz, flx, t1, flz, r * 0.45, g * 0.45, b * 0.45);
+      }
+      // Rear face (darker)
+      putQuad(brx, b2, brz, blx, b2, blz, blx, t2, blz, brx, t2, brz, r * 0.42, g * 0.42, b * 0.42);
+    };
+
+    const carH = 3.6 / Math.max(1.0, this.yExag * 0.65); // keep realistic visual car proportion across 1x/2x/3x!
+    for (let i = 0; i < trains.length; i++) {
+      const tr = trains[i];
+      const rgb = this._hexToRgb(tr.color);
+      if (this.showTrainCars && tr.carSegs && tr.carSegs.length > 0) {
+        for (let ci = 0; ci < tr.carSegs.length; ci++) {
+          const s = tr.carSegs[ci];
+          pushBox(s.x1, s.y1, s.z1, s.x2, s.y2, s.z2, 1.75, carH, rgb, ci === 0);
+        }
+      } else {
+        const ca = Math.cos(tr.angle || 0), sa = Math.sin(tr.angle || 0);
+        const hl = 4.5;
+        pushBox(tr.x + ca * hl, tr.y ?? 70, tr.z + sa * hl, tr.x - ca * hl, tr.y ?? 70, tr.z - sa * hl, 2.4, carH * 1.25, rgb, true);
+      }
+    }
+
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.trainVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, off), gl.DYNAMIC_DRAW);
+    this.trainVertCount = off / 6;
+  }
+
+  _drawLiveOverlay(mvp, live) {
+    if (!live || !live.players || live.players.length === 0) return;
     const c = this.lblCtx;
     const maxDist = Math.max(2400, this.dist * 4.0);
 
@@ -665,62 +770,8 @@ export class RailMap3D {
       };
     };
 
-    for (const tr of (live.trains || [])) {
-      if (this.showTrainCars && tr.carSegs && tr.carSegs.length > 0) {
-        c.lineCap = 'butt';
-        for (let ci = 0; ci < tr.carSegs.length; ci++) {
-          const seg = tr.carSegs[ci];
-          const p1 = project(seg.x1, seg.y1, seg.z1);
-          const p2 = project(seg.x2, seg.y2, seg.z2);
-          if (!p1 || !p2) continue;
-          const dx = p2.sx - p1.sx;
-          const dy = p2.sy - p1.sy;
-          const pxLen = Math.hypot(dx, dy);
-          if (pxLen < 1.2) {
-            if (ci === 0) {
-              c.beginPath();
-              c.arc(p1.sx, p1.sy, 4.2, 0, Math.PI * 2);
-              c.fillStyle = tr.color || '#38bdf8';
-              c.fill();
-              c.lineWidth = 1.6;
-              c.strokeStyle = '#ffffff';
-              c.stroke();
-            }
-            continue;
-          }
-          const lw = Math.max(3.4, Math.min(8.5, pxLen * 0.42));
-          c.beginPath();
-          c.moveTo(p1.sx, p1.sy);
-          c.lineTo(p2.sx, p2.sy);
-          c.strokeStyle = '#0f172a';
-          c.lineWidth = lw + 2.4;
-          c.stroke();
-          c.strokeStyle = tr.color || '#38bdf8';
-          c.lineWidth = lw;
-          c.stroke();
-          if (ci === 0) {
-            // Bright white headlight at front car nose (p1)
-            c.beginPath();
-            c.arc(p1.sx, p1.sy, Math.max(1.8, lw * 0.36), 0, Math.PI * 2);
-            c.fillStyle = '#ffffff';
-            c.fill();
-          }
-        }
-      } else {
-        const p = project(tr.x, tr.y ?? 70, tr.z);
-        if (!p) continue;
-        c.beginPath();
-        c.arc(p.sx, p.sy, tr.stopped ? 5.5 : 4.8, 0, Math.PI * 2);
-        c.fillStyle = tr.color || '#38bdf8';
-        c.fill();
-        c.lineWidth = 2;
-        c.strokeStyle = '#ffffff';
-        c.stroke();
-      }
-    }
-
     c.font = 'bold 11px system-ui, sans-serif';
-    for (const pl of (live.players || [])) {
+    for (const pl of live.players) {
       const groundY = this.sampleTerrainY(pl.x, pl.z);
       const stObj = pl.stationId ? this.stationByHex.get(pl.stationId) : null;
       let py = groundY !== null ? groundY : (stObj ? stObj.cy : 68);

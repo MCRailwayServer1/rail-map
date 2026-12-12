@@ -130,6 +130,10 @@ html, body {
   align-items: center;
   gap: 6px;
 }
+#btn-3d, #btn-2d {
+  min-width: 44px;
+  justify-content: center;
+}
 .badge {
   font-family: ui-monospace, monospace;
   font-size: 11px;
@@ -857,14 +861,21 @@ html, body {
   right: 10px;
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 8px;
   flex-wrap: wrap;
   pointer-events: none;
 }
 .bar3d-top > * { pointer-events: auto; }
+.bar3d-ctrls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .hint3d {
-  background: rgba(13,17,23,0.82);
-  border: 1px solid rgba(255,255,255,0.14);
+  background: rgba(13,17,23,0.88);
+  border: 1px solid rgba(255,255,255,0.15);
   border-radius: 7px;
   padding: 5px 10px;
   font-size: 11.5px;
@@ -875,12 +886,11 @@ html, body {
   position: absolute;
   left: 10px;
   right: 10px;
-  bottom: 12px;
+  bottom: 10px;
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
-  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 8px;
   pointer-events: none;
 }
 .bar3d-bottom > * { pointer-events: auto; }
@@ -891,12 +901,13 @@ html, body {
   background: rgba(13,17,23,0.88);
   border: 1px solid rgba(255,255,255,0.16);
   border-radius: 8px;
-  padding: 5px 10px;
+  padding: 4px 9px;
   font-size: 12px;
   backdrop-filter: blur(8px);
 }
-.ctrl3d input[type="range"] { width: 96px; accent-color: #38bdf8; }
+.ctrl3d input[type="range"] { width: 88px; accent-color: #38bdf8; }
 @media (max-width: 760px) {
+  .bar3d-top { top: 8px; left: 8px; right: 8px; flex-wrap: nowrap; align-items: flex-start; }
   .hint3d { display: none; }
 }
 

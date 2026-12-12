@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=17';
+import { RailMap3D } from './view3d.js?v=18';
 
 const canvas = document.getElementById('map-canvas');
 const ctx = canvas.getContext('2d', { alpha: false });
@@ -410,21 +410,28 @@ function buildSpatialIndexes() {
     }
 
     const fullYs = new Float32Array(pts.length);
-    const y0 = mtrStations[stops[0].sid]?.cy ?? 70;
-    for (let j = 0; j <= stopPi[0]; j++) fullYs[j] = y0;
-    for (let k = 0; k < stops.length - 1; k++) {
-      const i0 = stopPi[k], i1 = stopPi[k + 1];
-      const d0 = fullCum[i0], d1 = fullCum[i1];
-      const yA = mtrStations[stops[k].sid]?.cy ?? 70;
-      const yB = mtrStations[stops[k + 1].sid]?.cy ?? 70;
-      const span = Math.max(1e-6, d1 - d0);
-      for (let j = i0; j <= i1; j++) {
-        const frac = (fullCum[j] - d0) / span;
-        fullYs[j] = yA + (yB - yA) * frac;
+    const hasExactY = pts[0].length >= 3 && Number.isFinite(pts[0][2]);
+    if (hasExactY) {
+      for (let j = 0; j < pts.length; j++) {
+        fullYs[j] = Number.isFinite(pts[j][2]) ? pts[j][2] : (j > 0 ? fullYs[j - 1] : 70);
       }
+    } else {
+      const y0 = mtrStations[stops[0].sid]?.cy ?? 70;
+      for (let j = 0; j <= stopPi[0]; j++) fullYs[j] = y0;
+      for (let k = 0; k < stops.length - 1; k++) {
+        const i0 = stopPi[k], i1 = stopPi[k + 1];
+        const d0 = fullCum[i0], d1 = fullCum[i1];
+        const yA = mtrStations[stops[k].sid]?.cy ?? 70;
+        const yB = mtrStations[stops[k + 1].sid]?.cy ?? 70;
+        const span = Math.max(1e-6, d1 - d0);
+        for (let j = i0; j <= i1; j++) {
+          const frac = (fullCum[j] - d0) / span;
+          fullYs[j] = yA + (yB - yA) * frac;
+        }
+      }
+      const yLast = mtrStations[stops[stops.length - 1].sid]?.cy ?? 70;
+      for (let j = stopPi[stops.length - 1]; j < pts.length; j++) fullYs[j] = yLast;
     }
-    const yLast = mtrStations[stops[stops.length - 1].sid]?.cy ?? 70;
-    for (let j = stopPi[stops.length - 1]; j < pts.length; j++) fullYs[j] = yLast;
 
     rt._fullPts = pts;
     rt._fullCum = fullCum;

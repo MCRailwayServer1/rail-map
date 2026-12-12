@@ -458,6 +458,39 @@ def simplify_polyline_2d(pts, min_dist=0.35, sin_tol=0.012):
     return out
 
 
+def simplify_polyline_3d(pts, min_dist=0.35, sin_tol=0.012):
+    """Merge nearly-collinear/duplicate 3D [x, z, y] route vertices while preserving curves & slopes."""
+    if len(pts) <= 2:
+        return pts
+    out = [pts[0]]
+    for pt in pts[1:]:
+        dx = pt[0] - out[-1][0]
+        dz = pt[1] - out[-1][1]
+        dy = pt[2] - out[-1][2]
+        if dx * dx + dz * dz + dy * dy < min_dist * min_dist:
+            continue
+        if len(out) >= 2:
+            ax, az, ay = out[-2]
+            bx, bz, by = out[-1]
+            vx1, vz1, vy1 = bx - ax, bz - az, by - ay
+            vx2, vz2, vy2 = pt[0] - bx, pt[1] - bz, pt[2] - by
+            l1 = math.sqrt(vx1 * vx1 + vz1 * vz1 + vy1 * vy1)
+            l2 = math.sqrt(vx2 * vx2 + vz2 * vz2 + vy2 * vy2)
+            if l1 > 1e-6 and l2 > 1e-6:
+                cx = vz1 * vy2 - vy1 * vz2
+                cy = vy1 * vx2 - vx1 * vy2
+                cz = vx1 * vz2 - vz1 * vx2
+                cross = math.sqrt(cx * cx + cy * cy + cz * cz) / (l1 * l2)
+                dot = (vx1 * vx2 + vz1 * vz2 + vy1 * vy2) / (l1 * l2)
+                if cross < sin_tol and dot > 0.9:
+                    out[-1] = pt
+                    continue
+        out.append(pt)
+    if out[-1] != pts[-1]:
+        out.append(pts[-1])
+    return out
+
+
 def build_station_adjacency(rail_adj, edge_pts, station_nodes_map, station_centers, node_pos):
     """Condense a full rail graph into a compact station-to-station adjacency list with curved geometry.
 
@@ -614,8 +647,9 @@ def main():
 
     # 3. MTR Rails (curved tessellation + rail graph for exact track distances & curved routes!)
     mtr_rails = []
-    mtr_adj = {}       # (x,y,z) -> [(v, arc_len), ...]
-    mtr_edge_pts = {}  # (u, v) -> [[x, z], ...] exact curved polyline
+    mtr_adj = {}         # (x,y,z) -> [(v, arc_len), ...]
+    mtr_edge_pts = {}    # (u, v) -> [[x, z], ...] exact 2D curved polyline
+    mtr_edge_pts3d = {}  # (u, v) -> [[x, z, y], ...] exact 3D curved polyline for 3D live trains!
     depth_counts = {"surface": 0, "underground": 0, "elevated": 0}
     raw_mtr_count = 0
     def classify_mtr_mode(tm) -> int:
@@ -647,8 +681,11 @@ def main():
                     mtr_adj.setdefault(u, []).append((v, arc_len))
                     mtr_adj.setdefault(v, []).append((u, arc_len))
                     pts2d = [[round(p[0], 1), round(p[2], 1)] for p in pts]
+                    pts3d = [[round(p[0], 1), round(p[2], 1), round(p[1], 1)] for p in pts]
                     mtr_edge_pts[(u, v)] = pts2d
                     mtr_edge_pts[(v, u)] = pts2d[::-1]
+                    mtr_edge_pts3d[(u, v)] = pts3d
+                    mtr_edge_pts3d[(v, u)] = pts3d[::-1]
 
                     # Classify depth per sub-segment with isolated-flicker smoothing (removes tree-canopy / pier noise)
                     raw_cls = [
@@ -795,7 +832,8 @@ def main():
 
                     def pf_mid_pt(pf_obj):
                         return [round((pf_obj["n1"][0] + pf_obj["n2"][0]) * 0.5 + 0.5, 1),
-                                round((pf_obj["n1"][2] + pf_obj["n2"][2]) * 0.5 + 0.5, 1)]
+                                round((pf_obj["n1"][2] + pf_obj["n2"][2]) * 0.5 + 0.5, 1),
+                                round((pf_obj["n1"][1] + pf_obj["n2"][1]) * 0.5, 1)]
 
                     def other_pf_node(pf_obj, node):
                         if node == pf_obj["n1"]:
@@ -827,7 +865,7 @@ def main():
                     if len(first_path) >= 2:
                         rear0 = other_pf_node(pf0, first_path[0])
                         if rear0 is not None:
-                            push_pts([[round(rear0[0] + 0.5, 1), round(rear0[2] + 0.5, 1)]])
+                            push_pts([[round(rear0[0] + 0.5, 1), round(rear0[2] + 0.5, 1), round(rear0[1], 1)]])
                     push_pts([mid0])
                     sid0 = pf0["stationId"]
                     stops.append({
@@ -855,19 +893,19 @@ def main():
                             if track_d < straight_d:
                                 track_d = straight_d
                             for k in range(len(node_path) - 1):
-                                ep = mtr_edge_pts.get((node_path[k], node_path[k + 1]))
+                                ep = mtr_edge_pts3d.get((node_path[k], node_path[k + 1]))
                                 if ep:
                                     hop_raw.extend(ep)
                                 else:
                                     a_n, b_n = node_path[k], node_path[k + 1]
-                                    hop_raw.append([round(a_n[0] + 0.5, 1), round(a_n[2] + 0.5, 1)])
-                                    hop_raw.append([round(b_n[0] + 0.5, 1), round(b_n[2] + 0.5, 1)])
+                                    hop_raw.append([round(a_n[0] + 0.5, 1), round(a_n[2] + 0.5, 1), round(a_n[1], 1)])
+                                    hop_raw.append([round(b_n[0] + 0.5, 1), round(b_n[2] + 0.5, 1), round(b_n[1], 1)])
                             hop_raw.append(mid_cur)
                         else:
                             track_d = straight_d
                             hop_raw.append(mid_cur)
 
-                        push_pts(simplify_polyline_2d(hop_raw))
+                        push_pts(simplify_polyline_3d(hop_raw))
                         pi_cur = max(0, len(route_pts) - 1)
                         cum_track += track_d
                         stops.append({
@@ -885,10 +923,10 @@ def main():
                         if idx == len(pf_list) - 1 and len(node_path) >= 2:
                             far_end = other_pf_node(pf, node_path[-1])
                             if far_end is not None:
-                                push_pts([[round(far_end[0] + 0.5, 1), round(far_end[2] + 0.5, 1)]])
+                                push_pts([[round(far_end[0] + 0.5, 1), round(far_end[2] + 0.5, 1), round(far_end[1], 1)]])
 
                     if len(route_pts) < 2:
-                        route_pts = [[s["x"], s["z"]] for s in stops]
+                        route_pts = [[s["x"], s["z"], stations[s["sid"]]["cy"] if s["sid"] is not None else 70] for s in stops]
                         for s_idx, s in enumerate(stops):
                             s["pi"] = s_idx
                     rid_raw = d.get("id", 0)
