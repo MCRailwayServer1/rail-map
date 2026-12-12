@@ -612,8 +612,7 @@ export class RailMap3D {
       }
     };
 
-    const drawTerrain = () => {
-      if (this.terrainAlpha <= 0.01) return;
+    const drawTerrainRegions = () => {
       gl.useProgram(this.terrainProg);
       gl.uniformMatrix4fv(this.terrainLoc.uMvp, false, mvp);
       gl.uniform3f(this.terrainLoc.uOrigin, this.targetX, 0, this.targetZ);
@@ -621,9 +620,6 @@ export class RailMap3D {
       gl.uniform1f(this.terrainLoc.uAlpha, this.terrainAlpha);
       gl.uniform1i(this.terrainLoc.uTex, 0);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.terrainIdxBuf);
-
-      const isTranslucent = this.terrainAlpha < 0.99;
-      if (isTranslucent) gl.depthMask(false);
 
       const crx = Math.floor(this.targetX / 512);
       const crz = Math.floor(this.targetZ / 512);
@@ -642,15 +638,32 @@ export class RailMap3D {
           gl.drawElements(gl.TRIANGLES, this.terrainIdxCount, gl.UNSIGNED_SHORT, 0);
         }
       }
-      if (isTranslucent) gl.depthMask(true);
     };
 
     if (this.terrainAlpha >= 0.99) {
-      drawTerrain();
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+      drawTerrainRegions();
+      gl.disable(gl.CULL_FACE);
       drawRails();
+    } else if (this.terrainAlpha > 0.01) {
+      // 1. Draw opaque rails, pillars, and 3D train boxes first (writes rail depth & color)
+      drawRails();
+      // 2. Depth prepass for terrain: records ONLY the nearest terrain surface where no rail is in front,
+      //    preventing distant mountains from bleeding through foreground terrain!
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+      gl.colorMask(false, false, false, false);
+      gl.depthMask(true);
+      drawTerrainRegions();
+      // 3. Color pass for terrain: blends ONLY that single nearest terrain shell over underground rails
+      gl.colorMask(true, true, true, true);
+      gl.depthMask(false);
+      drawTerrainRegions();
+      gl.depthMask(true);
+      gl.disable(gl.CULL_FACE);
     } else {
       drawRails();
-      drawTerrain();
     }
 
     // 3. Project Station Pins & Labels + Live Players onto crisp Retina 2D overlay
