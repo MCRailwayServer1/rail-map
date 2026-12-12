@@ -837,6 +837,7 @@ html, body {
   align-items: center;
   justify-content: center;
   gap: 2px;
+  width: 154px;
   padding: 3px 9px 4px;
   border-radius: 7px;
   background: rgba(13,17,23,0.88);
@@ -1052,6 +1053,10 @@ html, body {
   .hud-text {
     font-size: 10.5px;
     padding: 4px 8px;
+  }
+  .scale-bar {
+    width: 112px;
+    padding: 2px 7px 3px;
   }
   .legend-inline {
     display: none;
