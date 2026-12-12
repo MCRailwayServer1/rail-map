@@ -137,6 +137,77 @@ function fmtDistShort(m) {
   return `${Math.round(m)} m`;
 }
 
+function fmtDur(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}秒`;
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}時間${String(m).padStart(2, '0')}分`;
+  return s > 0 ? `${m}分${String(s).padStart(2, '0')}秒` : `${m}分`;
+}
+
+function getRouteTiming(rt) {
+  if (!rt || !rt.id || !liveSnapshot?.ok) return null;
+  const tm = liveSnapshot.timings?.[rt.id];
+  if (tm) return tm;
+  const lr = liveSnapshot.routes?.[rt.id];
+  if (lr) return { d: lr.durations, w: lr.dwells };
+  return null;
+}
+
+// Exact MTR4 travel time (ms) from stop startIdx to stop endIdx (including intermediate stop dwells)
+function getRouteSpanTimeMs(rt, startIdx = 0, endIdx = null) {
+  const tm = getRouteTiming(rt);
+  if (!tm || !Array.isArray(tm.d) || tm.d.length === 0) return null;
+  const last = endIdx !== null ? Math.min(endIdx, tm.d.length) : tm.d.length;
+  if (last <= startIdx) return 0;
+  let total = 0;
+  for (let i = startIdx; i < last; i++) {
+    total += Number(tm.d[i] || 0);
+    if (i > startIdx && tm.w && tm.w[i]) {
+      total += Number(tm.w[i] || 0);
+    }
+  }
+  return total;
+}
+
+// Exact trapezoidal velocity profile (acceleration -> cruise -> braking) for hop distance D (blocks) and duration T (sec)
+function evalTrapezoidKinematics(D, T, accel, decel, t) {
+  if (T <= 1e-4 || D <= 1e-4) return { dist: D, speedMps: 0, phase: 'stopped' };
+  const tc = Math.max(0, Math.min(T, t));
+  const a = Math.max(0.25, accel || 1.0);
+  const d = Math.max(0.25, decel || 1.3);
+  const k = 0.5 * (1 / a + 1 / d);
+  const disc = T * T - 4 * k * D;
+
+  if (disc >= 0) {
+    const vc = (T - Math.sqrt(disc)) / (2 * k);
+    const t1 = vc / a;
+    const t2 = vc / d;
+    if (tc < t1) {
+      return { dist: 0.5 * a * tc * tc, speedMps: a * tc, phase: 'accel' };
+    }
+    if (tc <= T - t2) {
+      return { dist: 0.5 * a * t1 * t1 + vc * (tc - t1), speedMps: vc, phase: 'cruise' };
+    }
+    const rem = T - tc;
+    return { dist: Math.max(0, D - 0.5 * d * rem * rem), speedMps: d * rem, phase: 'brake' };
+  }
+
+  // Short hop (triangular accel->brake profile with proportional accel/decel ratio)
+  const tPeak = T * (d / (a + d));
+  const vPeak = (2 * D) / T;
+  if (tc < tPeak) {
+    const aEff = vPeak / Math.max(1e-4, tPeak);
+    return { dist: 0.5 * aEff * tc * tc, speedMps: aEff * tc, phase: 'accel' };
+  }
+  const rem = T - tc;
+  const dEff = vPeak / Math.max(1e-4, T - tPeak);
+  return { dist: Math.max(0, D - 0.5 * dEff * rem * rem), speedMps: dEff * rem, phase: 'brake' };
+}
+
 function escHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -309,55 +380,47 @@ function buildSpatialIndexes() {
     createAdj.get(b).push([a, d, pts ? pts.slice().reverse() : null]);
   }
 
-  // Precompute routeId lookup + continuous route arc-length & elevation table for articulated multi-car trains!
+  // Precompute routeId lookup + continuous route arc-length & elevation table aligned to exact platform midpoints!
   routeById.clear();
   for (const rt of (overlay.routes || [])) {
     if (!rt.id) continue;
     const stops = rt.stops || [];
     const pts = rt.pts || [];
-    const fullPts = [];
-    const fullYs = [];
-    const stopDists = new Float64Array(stops.length);
-    let accDist = 0;
+    if (pts.length < 2 || stops.length < 2) continue;
 
-    for (let k = 0; k < stops.length - 1; k++) {
-      const i0 = stops[k].pi ?? 0;
-      const i1 = stops[k + 1].pi ?? (pts.length - 1);
-      const segPts = (i1 > i0 && i1 < pts.length)
-        ? pts.slice(i0, i1 + 1)
-        : [[stops[k].x, stops[k].z], [stops[k + 1].x, stops[k + 1].z]];
-      const yA = mtrStations[stops[k].sid]?.cy ?? 70;
-      const yB = mtrStations[stops[k + 1].sid]?.cy ?? 70;
-
-      // Compute hop arc length for smooth Y interpolation
-      let hopLen = 0;
-      for (let j = 1; j < segPts.length; j++) {
-        hopLen += Math.hypot(segPts[j][0] - segPts[j - 1][0], segPts[j][1] - segPts[j - 1][1]);
-      }
-      if (k === 0) {
-        stopDists[0] = 0;
-        fullPts.push(segPts[0]);
-        fullYs.push(yA);
-      }
-      let localAcc = 0;
-      for (let j = 1; j < segPts.length; j++) {
-        const d = Math.hypot(segPts[j][0] - segPts[j - 1][0], segPts[j][1] - segPts[j - 1][1]);
-        localAcc += d;
-        accDist += d;
-        const t = hopLen > 1e-6 ? localAcc / hopLen : 1;
-        fullPts.push(segPts[j]);
-        fullYs.push(yA + (yB - yA) * t);
-      }
-      stopDists[k + 1] = accDist;
-    }
-
-    const fullCum = new Float64Array(fullPts.length);
+    const fullCum = new Float64Array(pts.length);
     let cAcc = 0;
-    for (let j = 1; j < fullPts.length; j++) {
-      cAcc += Math.hypot(fullPts[j][0] - fullPts[j - 1][0], fullPts[j][1] - fullPts[j - 1][1]);
+    for (let j = 1; j < pts.length; j++) {
+      cAcc += Math.hypot(pts[j][0] - pts[j - 1][0], pts[j][1] - pts[j - 1][1]);
       fullCum[j] = cAcc;
     }
-    rt._fullPts = fullPts;
+
+    const stopDists = new Float64Array(stops.length);
+    const stopPi = new Int32Array(stops.length);
+    for (let k = 0; k < stops.length; k++) {
+      const pi = Math.max(0, Math.min(pts.length - 1, stops[k].pi ?? 0));
+      stopPi[k] = pi;
+      stopDists[k] = fullCum[pi];
+    }
+
+    const fullYs = new Float32Array(pts.length);
+    const y0 = mtrStations[stops[0].sid]?.cy ?? 70;
+    for (let j = 0; j <= stopPi[0]; j++) fullYs[j] = y0;
+    for (let k = 0; k < stops.length - 1; k++) {
+      const i0 = stopPi[k], i1 = stopPi[k + 1];
+      const d0 = fullCum[i0], d1 = fullCum[i1];
+      const yA = mtrStations[stops[k].sid]?.cy ?? 70;
+      const yB = mtrStations[stops[k + 1].sid]?.cy ?? 70;
+      const span = Math.max(1e-6, d1 - d0);
+      for (let j = i0; j <= i1; j++) {
+        const frac = (fullCum[j] - d0) / span;
+        fullYs[j] = yA + (yB - yA) * frac;
+      }
+    }
+    const yLast = mtrStations[stops[stops.length - 1].sid]?.cy ?? 70;
+    for (let j = stopPi[stops.length - 1]; j < pts.length; j++) fullYs[j] = yLast;
+
+    rt._fullPts = pts;
     rt._fullCum = fullCum;
     rt._fullYs = fullYs;
     rt._stopDists = stopDists;
@@ -407,6 +470,8 @@ function computeLiveTrains(nowPerf = performance.now()) {
     const dwell0 = dwells[0] || 0;
     const carsN = Math.max(1, Number(rt.cars || 4));
     const carLen = Math.max(4, Number(rt.carLen || 20));
+    const accel = Number(rt.accel || 1.0);
+    const decel = Number(rt.decel || 1.3);
     const totalTrainLen = carsN * carLen;
 
     for (const grp of (rLive.departures || [])) {
@@ -418,6 +483,8 @@ function computeLiveTrains(nowPerf = performance.now()) {
 
         let centerDist = 0;
         let stopped = false;
+        let speedKmh = 0;
+        let phase = 'stopped';
         let atStopName = '';
         let nextStopName = (stops[1]?.name || '').split('|')[0];
         let etaSec = 0;
@@ -432,12 +499,13 @@ function computeLiveTrains(nowPerf = performance.now()) {
           for (let k = 0; k < nHops; k++) {
             const hopDur = Math.max(1, durs[k]);
             if (rem < hopDur) {
-              const rawFrac = rem / hopDur;
-              const smooth = rawFrac * rawFrac * (3 - 2 * rawFrac);
-              const frac = 0.82 * rawFrac + 0.18 * smooth;
               const d0 = rt._stopDists[k];
               const d1 = rt._stopDists[k + 1];
-              centerDist = d0 + (d1 - d0) * frac;
+              const hopDist = Math.max(0, d1 - d0);
+              const kin = evalTrapezoidKinematics(hopDist, hopDur / 1000, accel, decel, rem / 1000);
+              centerDist = d0 + kin.dist;
+              speedKmh = Math.round(kin.speedMps * 3.6);
+              phase = kin.phase;
               stopped = false;
               nextStopName = (stops[k + 1]?.name || '').split('|')[0];
               etaSec = Math.max(0, Math.round((hopDur - rem) / 1000));
@@ -458,13 +526,13 @@ function computeLiveTrains(nowPerf = performance.now()) {
         }
 
         const headPos = sampleRouteAtDist(rt, centerDist);
-        // Build articulated per-car segments (front car 0 -> rear car carsN-1) along exact curves!
+        // Build articulated per-car segments centered strictly on centerDist (exact platform center when stopped!)
         const carSegs = [];
         const gap = Math.min(1.1, carLen * 0.12);
-        const frontMost = Math.min(rt._totalArc, Math.max(totalTrainLen, centerDist + totalTrainLen * 0.5));
+        const frontMost = centerDist + totalTrainLen * 0.5;
         for (let ci = 0; ci < carsN; ci++) {
-          const dFront = frontMost - ci * carLen;
-          const dBack = dFront - (carLen - gap);
+          const dFront = Math.max(0, Math.min(rt._totalArc, frontMost - ci * carLen));
+          const dBack = Math.max(0, Math.min(rt._totalArc, frontMost - ci * carLen - (carLen - gap)));
           const pF = sampleRouteAtDist(rt, dFront);
           const pB = sampleRouteAtDist(rt, dBack);
           carSegs.push({
@@ -483,6 +551,8 @@ function computeLiveTrains(nowPerf = performance.now()) {
           carSegs,
           x: headPos.x, y: headPos.y, z: headPos.z, angle: headPos.angle,
           stopped,
+          speedKmh,
+          phase,
           atStopName,
           nextStopName,
           etaSec,
@@ -539,6 +609,7 @@ function getStationLiveArrivals(stationId, limit = 6) {
 async function pollLiveMtr() {
   if (document.hidden) return;
   try {
+    const hadTimings = Boolean(liveSnapshot?.timings);
     const res = await fetch('/api/live', { cache: 'no-store' });
     if (res.status === 401 || !res.ok) return;
     const data = await res.json();
@@ -560,6 +631,9 @@ async function pollLiveMtr() {
       } else {
         liveBadge.classList.add('hidden');
       }
+    }
+    if (!hadTimings && data.timings) {
+      renderRouteList();
     }
     scheduleRender();
     ensureLiveAnimLoop();
@@ -1440,6 +1514,8 @@ function showRouteDetail(rIdx) {
   measureHighlight = null;
   openPanel('routes');
 
+  const totalTimeMs = getRouteSpanTimeMs(rt, 0, rt.stops.length - 1);
+  const rtTiming = getRouteTiming(rt);
   let html = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
       <button class="icon-btn" id="btn-back-routes">← 路線一覧</button>
@@ -1448,14 +1524,17 @@ function showRouteDetail(rIdx) {
     <div class="route-pill selected" style="border-left-color:${rt.color}">
       <div>
         <div style="font-weight:700">${routeModeBadgeHtml(rt)}${escHtml(rt.name)}</div>
-        <div style="font-size:11px;color:#9ca3af">${escHtml(rt.number || '')} / ${rt.stops.length}駅${rt.cars ? ` / ${rt.cars}両編成 (${Math.round(rt.cars * (rt.carLen || 20))}m)` : ''}</div>
+        <div style="font-size:11px;color:#9ca3af">${escHtml(rt.number || '')} / ${rt.stops.length}駅${rt.cars ? ` / ${rt.cars}両(${Math.round(rt.cars * (rt.carLen || 20))}m)` : ''}${totalTimeMs ? ` / 所要 ${fmtDur(totalTimeMs)}` : ''}</div>
       </div>
       <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
     </div>
-    <div class="sp-sec-h" style="margin-top:10px">停車駅・駅間距離（線路距離 / 累計）</div>
+    <div class="sp-sec-h" style="margin-top:10px">停車駅・駅間距離${rtTiming ? ' / 所要時間' : ''}</div>
   `;
   rt.stops.forEach((sp, i) => {
-    const hop = i === 0 ? '起点' : `+${fmtDistShort(sp.trackDist)} / 計${fmtDistShort(sp.cumDist)}`;
+    const hopMs = (i > 0 && rtTiming?.d) ? Number(rtTiming.d[i - 1] || 0) : 0;
+    const hop = i === 0
+      ? '起点'
+      : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''} / 計${fmtDistShort(sp.cumDist)}`;
     html += `<div class="stop-row" data-x="${sp.x}" data-z="${sp.z}" data-sid="${sp.sid ?? ''}">
       <span class="stop-dot" style="background:${rt.color}"></span>
       <span>${escHtml(sp.name.split('|')[0])}</span>
@@ -1503,10 +1582,11 @@ function renderRouteList() {
       const rIdx = overlay.routes.indexOf(rt);
       const isSel = highlightedRoute === rt;
       const { title, sub } = routeTitleAndSub(rt);
+      const tMs = getRouteSpanTimeMs(rt, 0, rt.stops.length - 1);
       return `<div class="route-pill ${isSel ? 'selected' : ''}" style="border-left-color:${rt.color}" data-ridx="${rIdx}">
         <div class="route-main">
           <div class="route-name">${routeModeBadgeHtml(rt)}${escHtml(title)}</div>
-          <div class="route-sub">${sub ? escHtml(sub) + ' / ' : ''}${rt.stops.length}駅</div>
+          <div class="route-sub">${sub ? escHtml(sub) + ' / ' : ''}${rt.stops.length}駅${tMs ? ` / ${fmtDur(tMs)}` : ''}</div>
         </div>
         <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
       </div>`;
@@ -2020,8 +2100,13 @@ function recalcMeasure() {
             { x: pick.stops[pick.stops.length - 1].x, z: pick.stops[pick.stops.length - 1].z, kind: 'end', tag: '着' },
           ],
         };
+        const pickTimeMs = getRouteSpanTimeMs(pick.route, pick.startIdx, pick.endIdx);
+        const pickTm = getRouteTiming(pick.route);
         const stopRows = pick.stops.map((sp, i) => {
-          const hop = i === 0 ? '起点' : `+${fmtDistShort(sp.trackDist)} / 計${fmtDistShort((sp.cumDist || 0) - (pick.stops[0].cumDist || 0))}`;
+          const hopMs = (i > 0 && pickTm?.d) ? Number(pickTm.d[pick.startIdx + i - 1] || 0) : 0;
+          const hop = i === 0
+            ? '起点'
+            : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''} / 計${fmtDistShort((sp.cumDist || 0) - (pick.stops[0].cumDist || 0))}`;
           return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
             <span class="stop-dot" style="background:${pick.route.color}"></span>
             <span>${escHtml(sp.name.split('|')[0])}</span>
@@ -2032,8 +2117,9 @@ function recalcMeasure() {
           ? `<div class="sp-sec-h" style="margin-top:8px">該当する直通路線 (${cands.length}件・クリックで切替)</div>
              <div class="m-cand-list">${cands.map((c, idx) => {
                const ct = routeTitleAndSub(c.route).title;
+               const ctMs = getRouteSpanTimeMs(c.route, c.startIdx, c.endIdx);
                return `<button class="m-cand-btn ${idx === measureDirectIdx ? 'active' : ''}" style="border-left-color:${c.route.color}" data-cand="${idx}">
-                 <span>${escHtml(ct)}</span><span class="dist-val">${fmtDistShort(c.dist)}</span>
+                 <span>${escHtml(ct)}</span><span class="dist-val">${fmtDistShort(c.dist)}${ctMs ? ` · ${fmtDur(ctMs)}` : ''}</span>
                </button>`;
              }).join('')}</div>`
           : '';
@@ -2043,6 +2129,7 @@ function recalcMeasure() {
             <span class="m-badge m-badge-exact">✓ 同一路線・厳密</span>
           </div>
           <div class="m-big">${fmtDist(pick.dist)}</div>
+          ${pickTimeMs ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">所要時間: 約 ${fmtDur(pickTimeMs)}（途中停車含む）</div>` : ''}
           <div class="m-leg-card" style="border-left-color:${pick.route.color}">
             <div class="m-leg-head"><span>${escHtml(title)}</span><span>${pick.stops.length}駅</span></div>
             ${stopRows}
@@ -2088,8 +2175,13 @@ function recalcMeasure() {
               { x: m.stops[m.stops.length - 1].x, z: m.stops[m.stops.length - 1].z, kind: 'end', tag: '着' },
             ],
           };
+          const mTimeMs = getRouteSpanTimeMs(rt, m.startIdx, m.endIdx);
+          const mTm = getRouteTiming(rt);
           const stopRows = m.stops.map((sp, i) => {
-            const hop = i === 0 ? '起点' : `+${fmtDistShort(sp.trackDist)} / 計${fmtDistShort((sp.cumDist || 0) - (m.stops[0].cumDist || 0))}`;
+            const hopMs = (i > 0 && mTm?.d) ? Number(mTm.d[m.startIdx + i - 1] || 0) : 0;
+            const hop = i === 0
+              ? '起点'
+              : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''} / 計${fmtDistShort((sp.cumDist || 0) - (m.stops[0].cumDist || 0))}`;
             return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
               <span class="stop-dot" style="background:${rt.color}"></span>
               <span>${escHtml(sp.name.split('|')[0])}</span>
@@ -2102,6 +2194,7 @@ function recalcMeasure() {
               <span class="m-badge m-badge-exact">✓ 指定路線・厳密</span>
             </div>
             <div class="m-big">${fmtDist(m.dist)}</div>
+            ${mTimeMs ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">所要時間: 約 ${fmtDur(mTimeMs)}（途中停車含む）</div>` : ''}
             <div class="m-leg-card" style="border-left-color:${rt.color}">
               <div class="m-leg-head"><span>${escHtml(title)}</span><span>${m.stops.length}駅</span></div>
               ${stopRows}
@@ -2142,12 +2235,19 @@ function recalcMeasure() {
       markers.push({ x: lastStop.x, z: lastStop.z, kind: 'end', tag: '着' });
 
       let legsHtml = '';
+      let totalRideTimeMs = 0;
+      let hasAllTimes = true;
       for (let i = 0; i < rp.legs.length; i++) {
         const leg = rp.legs[i];
         const lt = routeTitleAndSub(leg.route).title;
+        const legTimeMs = getRouteSpanTimeMs(leg.route, leg.startIdx, leg.endIdx);
+        const legTm = getRouteTiming(leg.route);
+        if (legTimeMs !== null) totalRideTimeMs += legTimeMs;
+        else hasAllTimes = false;
         segs.push({ pts: leg.pts, color: leg.route.color || '#38bdf8', dashed: false });
         const stopRows = leg.stops.map((sp, si) => {
-          const hop = si === 0 ? '乗車' : `+${fmtDistShort(sp.trackDist)}`;
+          const hopMs = (si > 0 && legTm?.d) ? Number(legTm.d[leg.startIdx + si - 1] || 0) : 0;
+          const hop = si === 0 ? '乗車' : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''}`;
           return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
             <span class="stop-dot" style="background:${leg.route.color}"></span>
             <span>${escHtml(sp.name.split('|')[0])}</span>
@@ -2155,7 +2255,7 @@ function recalcMeasure() {
           </div>`;
         }).join('');
         legsHtml += `<div class="m-leg-card" style="border-left-color:${leg.route.color}">
-          <div class="m-leg-head"><span>${routeModeBadgeHtml(leg.route)}${escHtml(lt)}</span><span class="dist-val">${fmtDistShort(leg.dist)}</span></div>
+          <div class="m-leg-head"><span>${routeModeBadgeHtml(leg.route)}${escHtml(lt)}</span><span class="dist-val">${fmtDistShort(leg.dist)}${legTimeMs ? ` · ${fmtDur(legTimeMs)}` : ''}</span></div>
           ${stopRows}
         </div>`;
         if (i < rp.transferList.length) {
@@ -2184,12 +2284,16 @@ function recalcMeasure() {
       const warnHtml = isExact
         ? ''
         : `<div class="m-warn">路線乗換を ${rp.transfers} 回含むため厳密値ではありません（乗車線路の合計距離を表示。ホーム間移動 計${Math.round(rp.totalWalkDist)} m は含まれません）。</div>`;
+      const timeLineHtml = (hasAllTimes && totalRideTimeMs > 0)
+        ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">${isExact ? `所要時間: 約 ${fmtDur(totalRideTimeMs)}（途中停車含む）` : `乗車時間計: 約 ${fmtDur(totalRideTimeMs)}（乗換待ち除く）`}</div>`
+        : '';
       railHtml = `<div class="m-box">
         <div class="m-head-row">
           <span class="sp-sec-h">路線ベース 乗車距離 (MTR)</span>
           ${badgeHtml}
         </div>
         <div class="m-big">${fmtDist(rp.totalRailDist)}</div>
+        ${timeLineHtml}
         ${warnHtml}
         ${legsHtml}
       </div>`;
@@ -2481,7 +2585,10 @@ canvas.addEventListener('pointermove', (e) => {
   if (st) {
     near = ` | [${st.kind.toUpperCase()}] ${st.name} (${mapPickTarget ? 'クリックで選択' : 'クリックで詳細・距離'})`;
   } else if (tr) {
-    const stateTxt = tr.stopped ? `${tr.atStopName} 停車中 (発車まで${tr.etaSec}秒)` : `次: ${tr.nextStopName} (あと${tr.etaSec}秒)`;
+    const phaseJa = tr.phase === 'accel' ? '加速' : (tr.phase === 'brake' ? '減速' : '巡航');
+    const stateTxt = tr.stopped
+      ? `${tr.atStopName} 停車中 (発車まで${tr.etaSec}秒)`
+      : `${tr.speedKmh}km/h(${phaseJa}) 次:${tr.nextStopName} (あと${tr.etaSec}秒)`;
     const devTxt = tr.devSec > 1 ? ` / +${tr.devSec}秒` : '';
     near = ` | 🚆 ${tr.name} (${tr.cars}両・${Math.round(tr.cars * tr.carLen)}m) | ${stateTxt}${devTxt}`;
   }

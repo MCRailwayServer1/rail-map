@@ -114,12 +114,20 @@ export async function buildLiveMtrSnapshot() {
     routeId: c.routeId || '',
   }));
 
+  const timings = {};
+  for (const [rid, meta] of routesMeta.entries()) {
+    if (meta.durations.length > 0) {
+      timings[rid] = { d: meta.durations, w: meta.dwells };
+    }
+  }
+
   return {
     ok: true,
     source: 'mtr4',
     serverTime,
     fetchedAt: Date.now(),
     activeTrainHint,
+    timings,
     routes: routesOut,
     players,
   };
