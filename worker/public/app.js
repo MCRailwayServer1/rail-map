@@ -1,13 +1,10 @@
 /**
  * High-FPS (60-120fps) GPU-friendly Minecraft Terrain + MTR4/Create/FTB Chunks Tile Viewer
- *
- * Key optimizations for silky-smooth dragging & zooming:
- *  1. requestAnimationFrame coalescing (never draws synchronously in pointermove)
- *  2. Multi-zoom 512x512 tile pyramid (z0..z4) decoded off-main-thread via createImageBitmap()
- *  3. Manifest tile availability index (zero 404 requests for ungenerated regions)
- *  4. Parent-tile fallback while child tiles stream in (zero visual flash)
- *  5. 1024-block spatial grid culling for MTR rails & Create tracks
- *  6. Pre-measured station label widths (zero ctx.measureText calls during pan/zoom)
+ * Features:
+ *  - Multi-zoom 512x512 JXL/WebP tile pyramid with createImageBitmap off-thread decode
+ *  - Curved MTR4 rails & Create Bezier tracks with surface/elevated/underground depth styles
+ *  - MTR & Create stations with unified search, click inspector, route stop tables, and
+ *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
 const canvas = document.getElementById('map-canvas');
@@ -18,22 +15,44 @@ const searchInput = document.getElementById('station-search');
 const searchResults = document.getElementById('search-results');
 const toastEl = document.getElementById('toast');
 
+const sidePanel = document.getElementById('side-panel');
+const tabInfo = document.getElementById('tab-info');
+const tabMeasure = document.getElementById('tab-measure');
+const tabRoutes = document.getElementById('tab-routes');
+const selFrom = document.getElementById('m-from');
+const selTo = document.getElementById('m-to');
+const mResult = document.getElementById('m-result');
+const routeFilter = document.getElementById('route-filter');
+const routeList = document.getElementById('route-list');
+
 const CELL_SIZE = 1024;
 const MAX_CACHE_TILES = 360;
 
 // Viewer state
 let manifest = null;
 let overlay = null;
-let tileSets = new Map(); // z -> Set("tx,ty")
-let tileCache = new Map(); // "z/tx/ty" -> { state: 'loading'|'ready'|'err', bmp, ts }
+const tileSets = new Map();
+const tileCache = new Map();
 let tileExt = 'jxl';
 
 // Spatial index for fast viewport-only vector drawing
-const mtrBuckets = [new Map(), new Map(), new Map()]; // [surface, underground, elevated]
-const createBuckets = [new Map(), new Map(), new Map()]; // [surface, underground, elevated]
-let stationsPrepped = []; // { name, shortName, cx, cz, x1, x2, z1, z2, labelW }
+const mtrBuckets = [new Map(), new Map(), new Map()];
+const createBuckets = [new Map(), new Map(), new Map()];
 
-// Camera (world coords at viewport center, scale = CSS pixels per block)
+// Prepped stations & station-to-station rail graphs
+let mtrStations = [];    // { key: "m:0", kind: "mtr", id, name, shortName, cx, cz, x1, x2, z1, z2, labelW }
+let createStations = []; // { key: "c:0", kind: "create", id, name, shortName, cx, cy, cz, labelW }
+let allStations = [];
+const stationByKey = new Map();
+const mtrAdj = new Map();    // id -> [[neighborId, dist], ...]
+const createAdj = new Map(); // id -> [[neighborId, dist], ...]
+
+// Highlight / selection state
+let selectedStation = null;
+let highlightedRoute = null;
+let measurePathPts = null; // [[x, z], ...] drawn on map
+
+// Camera
 let camX = 0;
 let camZ = 0;
 let scale = 0.25;
@@ -41,25 +60,22 @@ let viewW = 1;
 let viewH = 1;
 let dpr = 1;
 
-// Layer flags
 const layers = {
   terrain: true,
   mtr: true,
   routes: false,
   create: true,
+  createSt: true,
   ftb: true,
   labels: true,
   grid: false,
 };
 
-// rAF render scheduler
 let dirty = true;
 let rafId = 0;
 function scheduleRender() {
   dirty = true;
-  if (!rafId) {
-    rafId = requestAnimationFrame(frame);
-  }
+  if (!rafId) rafId = requestAnimationFrame(frame);
 }
 
 function showToast(msg) {
@@ -69,7 +85,20 @@ function showToast(msg) {
   showToast._t = setTimeout(() => toastEl.classList.add('hidden'), 1800);
 }
 
-// Coordinate conversions
+function fmtDist(m) {
+  if (m >= 1000) return `${(m / 1000).toFixed(2)} km (${Math.round(m).toLocaleString()} m)`;
+  return `${Math.round(m).toLocaleString()} m`;
+}
+
+function fmtDistShort(m) {
+  if (m >= 1000) return `${(m / 1000).toFixed(2)} km`;
+  return `${Math.round(m)} m`;
+}
+
+function escHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 function w2sX(wx) { return (wx - camX) * scale + viewW * 0.5; }
 function w2sZ(wz) { return (wz - camZ) * scale + viewH * 0.5; }
 function s2wX(sx) { return (sx - viewW * 0.5) / scale + camX; }
@@ -77,7 +106,6 @@ function s2wZ(sy) { return (sy - viewH * 0.5) / scale + camZ; }
 
 function pickZoomLevel() {
   if (!manifest) return 0;
-  // At z, 1 tile pixel = 2^z blocks, so 1:1 display is scale = 1 / 2^z
   const ideal = Math.floor(Math.log2(Math.max(1e-6, 1 / scale)));
   return Math.max(manifest.zoomMin, Math.min(manifest.zoomMax, ideal));
 }
@@ -106,13 +134,9 @@ function getTile(z, tx, ty) {
   tileCache.set(key, entry);
   evictOldTiles();
 
-  const url = `/tiles/${z}/${tx}/${ty}.${tileExt}`;
-  fetch(url)
+  fetch(`/tiles/${z}/${tx}/${ty}.${tileExt}`)
     .then((res) => {
-      if (res.status === 401) {
-        location.href = '/auth/login';
-        throw new Error('Unauthorized');
-      }
+      if (res.status === 401) { location.href = '/auth/login'; throw new Error('Unauthorized'); }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.blob();
     })
@@ -123,9 +147,7 @@ function getTile(z, tx, ty) {
       entry.ts = performance.now();
       scheduleRender();
     })
-    .catch(() => {
-      entry.state = 'err';
-    });
+    .catch(() => { entry.state = 'err'; });
   return entry;
 }
 
@@ -174,6 +196,9 @@ function finalizeBuckets(map) {
 function buildSpatialIndexes() {
   for (const m of mtrBuckets) m.clear();
   for (const m of createBuckets) m.clear();
+  mtrAdj.clear();
+  createAdj.clear();
+  stationByKey.clear();
   if (!overlay) return;
 
   for (const r of overlay.mtrRails) {
@@ -188,16 +213,90 @@ function buildSpatialIndexes() {
   }
   for (const m of createBuckets) finalizeBuckets(m);
 
-  // Pre-measure all station labels ONCE so render loop never calls measureText()
+  // Pre-measure all MTR & Create station labels ONCE
   ctx.font = 'bold 11px system-ui, sans-serif';
-  stationsPrepped = overlay.stations.map((s) => {
+  mtrStations = (overlay.stations || []).map((s, idx) => {
+    const id = s.id !== undefined ? s.id : idx;
     const shortName = s.name.split('|')[0];
-    return {
+    const obj = {
       ...s,
+      id,
+      kind: 'mtr',
+      key: `m:${id}`,
       shortName,
       labelW: Math.ceil(ctx.measureText(shortName).width) + 10,
     };
+    stationByKey.set(obj.key, obj);
+    return obj;
   });
+
+  createStations = (overlay.createStations || []).map((s, idx) => {
+    const id = s.id !== undefined ? s.id : idx;
+    const shortName = s.name;
+    const obj = {
+      ...s,
+      id,
+      kind: 'create',
+      key: `c:${id}`,
+      shortName,
+      labelW: Math.ceil(ctx.measureText(shortName).width) + 10,
+    };
+    stationByKey.set(obj.key, obj);
+    return obj;
+  });
+
+  allStations = [...mtrStations, ...createStations];
+
+  for (const [a, b, d] of (overlay.mtrStationGraph || [])) {
+    if (!mtrAdj.has(a)) mtrAdj.set(a, []);
+    if (!mtrAdj.has(b)) mtrAdj.set(b, []);
+    mtrAdj.get(a).push([b, d]);
+    mtrAdj.get(b).push([a, d]);
+  }
+  for (const [a, b, d] of (overlay.createStationGraph || [])) {
+    if (!createAdj.has(a)) createAdj.set(a, []);
+    if (!createAdj.has(b)) createAdj.set(b, []);
+    createAdj.get(a).push([b, d]);
+    createAdj.get(b).push([a, d]);
+  }
+}
+
+// Dijkstra on compact station adjacency graph (<0.5ms in browser!)
+function shortestStationPath(adjMap, startId, goalId) {
+  if (startId === goalId) return { dist: 0, path: [startId] };
+  const dist = new Map([[startId, 0]]);
+  const prev = new Map();
+  const visited = new Set();
+  const pq = [[0, startId]];
+
+  while (pq.length > 0) {
+    let bestIdx = 0;
+    for (let i = 1; i < pq.length; i++) {
+      if (pq[i][0] < pq[bestIdx][0]) bestIdx = i;
+    }
+    const [d, u] = pq.splice(bestIdx, 1)[0];
+    if (visited.has(u)) continue;
+    visited.add(u);
+    if (u === goalId) {
+      const path = [];
+      let cur = goalId;
+      while (cur !== undefined) {
+        path.push(cur);
+        cur = prev.get(cur);
+      }
+      path.reverse();
+      return { dist: d, path };
+    }
+    for (const [v, w] of (adjMap.get(u) || [])) {
+      const nd = d + w;
+      if (nd < (dist.get(v) ?? Infinity)) {
+        dist.set(v, nd);
+        prev.set(v, u);
+        pq.push([nd, v]);
+      }
+    }
+  }
+  return null;
 }
 
 function strokeSpatialBuckets(bucketMap, gx0, gx1, gz0, gz1, strokeStyle, lineWidth, dash = null) {
@@ -227,10 +326,8 @@ function frame() {
   ctx.fillStyle = '#0d1117';
   ctx.fillRect(0, 0, viewW, viewH);
 
-  const vx0 = s2wX(0);
-  const vx1 = s2wX(viewW);
-  const vz0 = s2wZ(0);
-  const vz1 = s2wZ(viewH);
+  const vx0 = s2wX(0), vx1 = s2wX(viewW);
+  const vz0 = s2wZ(0), vz1 = s2wZ(viewH);
 
   // 1. Terrain Tile Pyramid
   if (layers.terrain && manifest) {
@@ -265,12 +362,10 @@ function frame() {
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let x = Math.floor(vx0 / step) * step; x <= vx1; x += step) {
-      const sx = w2sX(x);
-      ctx.moveTo(sx, 0); ctx.lineTo(sx, viewH);
+      const sx = w2sX(x); ctx.moveTo(sx, 0); ctx.lineTo(sx, viewH);
     }
     for (let z = Math.floor(vz0 / step) * step; z <= vz1; z += step) {
-      const sy = w2sZ(z);
-      ctx.moveTo(0, sy); ctx.lineTo(viewW, sy);
+      const sy = w2sZ(z); ctx.moveTo(0, sy); ctx.lineTo(viewW, sy);
     }
     ctx.stroke();
   }
@@ -288,14 +383,13 @@ function frame() {
       const cx = overlay.ftbClaims[i][0] * 16;
       const cz = overlay.ftbClaims[i][1] * 16;
       if (cx + 16 < vx0 || cx > vx1 || cz + 16 < vz0 || cz > vz1) continue;
-      const sx = w2sX(cx);
-      const sy = w2sZ(cz);
+      const sx = w2sX(cx), sy = w2sZ(cz);
       ctx.fillRect(sx, sy, sz, sz);
       if (drawBorder) ctx.strokeRect(sx, sy, sz, sz);
     }
   }
 
-  // 4. Optional MTR Route color polylines
+  // 4. Optional MTR Route overview lines
   if (layers.routes && overlay.routes.length > 0) {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -306,8 +400,7 @@ function frame() {
       ctx.beginPath();
       const pts = rt.pts;
       for (let i = 0; i < pts.length; i++) {
-        const sx = w2sX(pts[i][0]);
-        const sy = w2sZ(pts[i][1]);
+        const sx = w2sX(pts[i][0]), sy = w2sZ(pts[i][1]);
         if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
       }
       ctx.stroke();
@@ -315,12 +408,10 @@ function frame() {
     ctx.globalAlpha = 1.0;
   }
 
-  const gx0 = Math.floor(vx0 / CELL_SIZE);
-  const gx1 = Math.floor(vx1 / CELL_SIZE);
-  const gz0 = Math.floor(vz0 / CELL_SIZE);
-  const gz1 = Math.floor(vz1 / CELL_SIZE);
+  const gx0 = Math.floor(vx0 / CELL_SIZE), gx1 = Math.floor(vx1 / CELL_SIZE);
+  const gz0 = Math.floor(vz0 / CELL_SIZE), gz1 = Math.floor(vz1 / CELL_SIZE);
 
-  // 5. Create Tracks (spatial culled, depth-classified)
+  // 5. Create Tracks (curved, spatial culled, depth-classified)
   if (layers.create) {
     ctx.lineCap = 'round';
     const lw = Math.max(1.4, Math.min(3.4, 5 * scale));
@@ -329,37 +420,86 @@ function frame() {
     strokeSpatialBuckets(createBuckets[2], gx0, gx1, gz0, gz1, '#e879f9', lw + 0.5);
   }
 
-  // 6. MTR Rails (spatial culled, depth-classified)
+  // 6. MTR Rails (curved, spatial culled, depth-classified)
   if (layers.mtr) {
     ctx.lineCap = 'round';
     const lw = Math.max(1.6, Math.min(4.2, 6 * scale));
-    // Underground (dashed)
     strokeSpatialBuckets(mtrBuckets[1], gx0, gx1, gz0, gz1, 'rgba(56, 189, 248, 0.85)', lw, [6, 4]);
-    // Surface (dark casing + cyan)
-    if (scale >= 0.12) {
-      strokeSpatialBuckets(mtrBuckets[0], gx0, gx1, gz0, gz1, 'rgba(13, 17, 23, 0.72)', lw + 2);
-    }
+    if (scale >= 0.12) strokeSpatialBuckets(mtrBuckets[0], gx0, gx1, gz0, gz1, 'rgba(13, 17, 23, 0.72)', lw + 2);
     strokeSpatialBuckets(mtrBuckets[0], gx0, gx1, gz0, gz1, '#38bdf8', lw);
-    // Elevated (dark casing + yellow)
-    if (scale >= 0.12) {
-      strokeSpatialBuckets(mtrBuckets[2], gx0, gx1, gz0, gz1, 'rgba(13, 17, 23, 0.82)', lw + 2.4);
-    }
+    if (scale >= 0.12) strokeSpatialBuckets(mtrBuckets[2], gx0, gx1, gz0, gz1, 'rgba(13, 17, 23, 0.82)', lw + 2.4);
     strokeSpatialBuckets(mtrBuckets[2], gx0, gx1, gz0, gz1, '#facc15', lw + 0.5);
   }
 
-  // 7. Stations & zero-measureText non-overlapping labels
+  // 7. Highlighted Route overlay
+  if (highlightedRoute && highlightedRoute.pts.length >= 2) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    highlightedRoute.pts.forEach(([x, z], i) => {
+      const sx = w2sX(x), sy = w2sZ(z);
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    });
+    ctx.strokeStyle = 'rgba(13, 17, 23, 0.85)';
+    ctx.lineWidth = 7;
+    ctx.stroke();
+    ctx.strokeStyle = highlightedRoute.color || '#38bdf8';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 8. Distance measurement highlight path
+  if (measurePathPts && measurePathPts.length >= 2) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    measurePathPts.forEach(([x, z], i) => {
+      const sx = w2sX(x), sy = w2sZ(z);
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    });
+    ctx.strokeStyle = 'rgba(13, 17, 23, 0.88)';
+    ctx.lineWidth = 6.5;
+    ctx.stroke();
+    ctx.strokeStyle = '#22c55e';
+    ctx.lineWidth = 3.5;
+    ctx.setLineDash([10, 6]);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 9. MTR & Create Stations + zero-measureText non-overlapping labels
   const placed = [];
   ctx.font = 'bold 11px system-ui, sans-serif';
-  for (let i = 0; i < stationsPrepped.length; i++) {
-    const st = stationsPrepped[i];
+
+  function tryDrawLabel(sx, sy, shortName, lw, bg, border, fg) {
+    const lx = sx + 7, ly = sy - 8, lh = 16;
+    for (let j = 0; j < placed.length; j += 4) {
+      if (!(lx + lw < placed[j] || lx > placed[j + 2] || ly + lh < placed[j + 1] || ly > placed[j + 3])) return;
+    }
+    placed.push(lx, ly, lx + lw, ly + lh);
+    ctx.fillStyle = bg;
+    ctx.fillRect(lx, ly, lw, lh);
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 0.8;
+    ctx.strokeRect(lx, ly, lw, lh);
+    ctx.fillStyle = fg;
+    ctx.fillText(shortName, lx + 5, ly + 12);
+  }
+
+  // Draw MTR stations first (priority labels)
+  for (let i = 0; i < mtrStations.length; i++) {
+    const st = mtrStations[i];
     if (st.cx < vx0 - 200 || st.cx > vx1 + 200 || st.cz < vz0 - 200 || st.cz > vz1 + 200) continue;
-    const sx = w2sX(st.cx);
-    const sy = w2sZ(st.cz);
+    const sx = w2sX(st.cx), sy = w2sZ(st.cz);
+    const isSel = selectedStation && selectedStation.key === st.key;
 
     if (scale >= 0.45) {
       const bx1 = w2sX(st.x1), bz1 = w2sZ(st.z1);
       const bx2 = w2sX(st.x2), bz2 = w2sZ(st.z2);
-      ctx.fillStyle = 'rgba(250, 204, 21, 0.16)';
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.15)';
       ctx.strokeStyle = 'rgba(250, 204, 21, 0.78)';
       ctx.lineWidth = 1.2;
       ctx.fillRect(bx1, bz1, bx2 - bx1, bz2 - bz1);
@@ -367,36 +507,319 @@ function frame() {
     }
 
     ctx.beginPath();
-    ctx.arc(sx, sy, 4, 0, Math.PI * 2);
-    ctx.fillStyle = '#ffffff';
+    ctx.arc(sx, sy, isSel ? 6 : 4, 0, Math.PI * 2);
+    ctx.fillStyle = isSel ? '#fde047' : '#ffffff';
     ctx.fill();
-    ctx.lineWidth = 1.8;
+    ctx.lineWidth = isSel ? 2.4 : 1.8;
     ctx.strokeStyle = '#0f172a';
     ctx.stroke();
 
     if (layers.labels) {
-      const lx = sx + 7;
-      const ly = sy - 8;
-      const lw = st.labelW;
-      const lh = 16;
-      let hit = false;
-      for (let j = 0; j < placed.length; j += 4) {
-        if (!(lx + lw < placed[j] || lx > placed[j + 2] || ly + lh < placed[j + 1] || ly > placed[j + 3])) {
-          hit = true; break;
-        }
-      }
-      if (!hit) {
-        placed.push(lx, ly, lx + lw, ly + lh);
-        ctx.fillStyle = 'rgba(13, 17, 23, 0.84)';
-        ctx.fillRect(lx, ly, lw, lh);
-        ctx.strokeStyle = 'rgba(255,255,255,0.20)';
-        ctx.lineWidth = 0.8;
-        ctx.strokeRect(lx, ly, lw, lh);
-        ctx.fillStyle = '#f8fafc';
-        ctx.fillText(st.shortName, lx + 5, ly + 12);
+      tryDrawLabel(
+        sx, sy, st.shortName, st.labelW,
+        isSel ? 'rgba(250,204,21,0.95)' : 'rgba(13,17,23,0.85)',
+        isSel ? '#fde047' : 'rgba(255,255,255,0.22)',
+        isSel ? '#0f172a' : '#f8fafc'
+      );
+    }
+  }
+
+  // Draw Create stations (purple diamonds)
+  if (layers.createSt) {
+    for (let i = 0; i < createStations.length; i++) {
+      const st = createStations[i];
+      if (st.cx < vx0 - 200 || st.cx > vx1 + 200 || st.cz < vz0 - 200 || st.cz > vz1 + 200) continue;
+      const sx = w2sX(st.cx), sy = w2sZ(st.cz);
+      const isSel = selectedStation && selectedStation.key === st.key;
+      const r = isSel ? 6.5 : 4.5;
+
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - r);
+      ctx.lineTo(sx + r, sy);
+      ctx.lineTo(sx, sy + r);
+      ctx.lineTo(sx - r, sy);
+      ctx.closePath();
+      ctx.fillStyle = isSel ? '#fde047' : '#e879f9';
+      ctx.fill();
+      ctx.lineWidth = isSel ? 2.2 : 1.5;
+      ctx.strokeStyle = '#0f172a';
+      ctx.stroke();
+
+      if (layers.labels) {
+        tryDrawLabel(
+          sx, sy, st.shortName, st.labelW,
+          isSel ? 'rgba(250,204,21,0.95)' : 'rgba(30,16,44,0.86)',
+          isSel ? '#fde047' : 'rgba(232,121,249,0.50)',
+          isSel ? '#0f172a' : '#f5d0fe'
+        );
       }
     }
   }
+}
+
+// --- Side Panel UI (Station Info, Inter-Station Distance, Routes) ---
+function openPanel(tabName) {
+  sidePanel.classList.remove('hidden');
+  document.querySelectorAll('.sp-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
+  tabInfo.classList.toggle('hidden', tabName !== 'info');
+  tabMeasure.classList.toggle('hidden', tabName !== 'measure');
+  tabRoutes.classList.toggle('hidden', tabName !== 'routes');
+}
+
+function selectStation(st, panTo = false) {
+  selectedStation = st;
+  if (panTo) {
+    camX = st.cx;
+    camZ = st.cz;
+    if (scale < 0.85) scale = 1.1;
+    updateHash();
+  }
+  renderStationInfo(st);
+  openPanel('info');
+  scheduleRender();
+}
+
+function renderStationInfo(st) {
+  const isMtr = st.kind === 'mtr';
+  const tag = isMtr ? '<span class="tag-mtr">MTR</span>' : '<span class="tag-create">Create</span>';
+  const adjMap = isMtr ? mtrAdj : createAdj;
+  const stList = isMtr ? mtrStations : createStations;
+  const neighbors = (adjMap.get(st.id) || [])
+    .map(([nid, d]) => ({ st: stList[nid], dist: d }))
+    .filter((x) => x.st)
+    .sort((a, b) => a.dist - b.dist);
+
+  let html = `
+    <div class="sp-title">${tag}<span>${escHtml(st.shortName)}</span></div>
+    <div class="sp-sub">${escHtml(st.name)}<br>X=${st.cx}, Z=${st.cz}</div>
+    <div class="sp-btn-row">
+      <button class="icon-btn primary" id="btn-set-from">ここから距離を測る</button>
+      <button class="icon-btn" id="btn-set-to">終点にセット</button>
+      <button class="icon-btn" id="btn-copy-tp">/tp コピー</button>
+    </div>
+  `;
+
+  // Neighboring stations along actual rail network
+  html += `<div class="sp-sec"><div class="sp-sec-h">線路で隣接する駅 (${neighbors.length})</div>`;
+  if (neighbors.length === 0) {
+    html += `<div class="sp-empty">接続された隣接駅データなし</div>`;
+  } else {
+    html += neighbors
+      .map(
+        (n) => `<div class="dist-row" data-jump="${n.st.key}"><span>${escHtml(n.st.shortName)}</span><span class="dist-val">${fmtDistShort(n.dist)}</span></div>`
+      )
+      .join('');
+  }
+  html += `</div>`;
+
+  // Routes serving this MTR station
+  if (isMtr && overlay.routes) {
+    const serving = overlay.routes.filter((rt) => (rt.stops || []).some((sp) => sp.sid === st.id));
+    html += `<div class="sp-sec"><div class="sp-sec-h">発着路線 (${serving.length})</div>`;
+    if (serving.length === 0) {
+      html += `<div class="sp-empty">該当路線なし</div>`;
+    } else {
+      html += serving
+        .map((rt, i) => {
+          const rIdx = overlay.routes.indexOf(rt);
+          return `<div class="route-pill" style="border-left-color:${rt.color}" data-ridx="${rIdx}">
+            <span>${escHtml(rt.name.split('|')[0])}</span>
+            <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
+          </div>`;
+        })
+        .join('');
+    }
+    html += `</div>`;
+  }
+
+  tabInfo.innerHTML = html;
+
+  document.getElementById('btn-set-from').onclick = () => {
+    selFrom.value = st.key;
+    openPanel('measure');
+    recalcMeasure();
+  };
+  document.getElementById('btn-set-to').onclick = () => {
+    selTo.value = st.key;
+    openPanel('measure');
+    recalcMeasure();
+  };
+  document.getElementById('btn-copy-tp').onclick = () => {
+    const cmd = `/tp @s ${st.cx} ~ ${st.cz}`;
+    navigator.clipboard?.writeText(cmd).then(() => showToast(`コピー: ${cmd}`)).catch(() => {});
+  };
+  tabInfo.querySelectorAll('[data-jump]').forEach((el) => {
+    el.onclick = () => {
+      const target = stationByKey.get(el.dataset.jump);
+      if (target) selectStation(target, true);
+    };
+  });
+  tabInfo.querySelectorAll('[data-ridx]').forEach((el) => {
+    el.onclick = () => showRouteDetail(Number(el.dataset.ridx));
+  });
+}
+
+function showRouteDetail(rIdx) {
+  const rt = overlay.routes[rIdx];
+  if (!rt) return;
+  highlightedRoute = rt;
+  measurePathPts = null;
+  openPanel('routes');
+
+  let html = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <button class="icon-btn" id="btn-back-routes">← 路線一覧</button>
+      <button class="icon-btn" id="btn-clear-route">ハイライト解除</button>
+    </div>
+    <div class="route-pill selected" style="border-left-color:${rt.color}">
+      <div>
+        <div style="font-weight:700">${escHtml(rt.name)}</div>
+        <div style="font-size:11px;color:#9ca3af">${escHtml(rt.number || '')} / ${rt.stops.length}駅</div>
+      </div>
+      <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
+    </div>
+    <div class="sp-sec-h" style="margin-top:10px">停車駅・駅間距離（線路距離 / 累計）</div>
+  `;
+  rt.stops.forEach((sp, i) => {
+    const hop = i === 0 ? '起点' : `+${fmtDistShort(sp.trackDist)} / 計${fmtDistShort(sp.cumDist)}`;
+    html += `<div class="stop-row" data-x="${sp.x}" data-z="${sp.z}" data-sid="${sp.sid ?? ''}">
+      <span class="stop-dot" style="background:${rt.color}"></span>
+      <span>${escHtml(sp.name.split('|')[0])}</span>
+      <span class="stop-hop">${hop}</span>
+    </div>`;
+  });
+  routeList.innerHTML = html;
+
+  document.getElementById('btn-back-routes').onclick = () => renderRouteList();
+  document.getElementById('btn-clear-route').onclick = () => { highlightedRoute = null; scheduleRender(); };
+  routeList.querySelectorAll('.stop-row').forEach((el) => {
+    el.onclick = () => {
+      camX = Number(el.dataset.x);
+      camZ = Number(el.dataset.z);
+      if (scale < 0.7) scale = 0.9;
+      updateHash();
+      scheduleRender();
+    };
+  });
+
+  // Fit route into viewport
+  if (rt.pts.length >= 2) {
+    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+    for (const [x, z] of rt.pts) {
+      if (x < x0) x0 = x; if (x > x1) x1 = x;
+      if (z < z0) z0 = z; if (z > z1) z1 = z;
+    }
+    camX = (x0 + x1) * 0.5;
+    camZ = (z0 + z1) * 0.5;
+    scale = Math.max(0.02, Math.min(1.2, Math.min((viewW * 0.65) / Math.max(300, x1 - x0), (viewH * 0.75) / Math.max(300, z1 - z0))));
+    updateHash();
+  }
+  scheduleRender();
+}
+
+function renderRouteList() {
+  const q = routeFilter.value.trim().toLowerCase();
+  const list = (overlay?.routes || []).filter((rt) => !q || rt.name.toLowerCase().includes(q) || (rt.number || '').toLowerCase().includes(q));
+  if (list.length === 0) {
+    routeList.innerHTML = '<div class="sp-empty">該当する路線がありません</div>';
+    return;
+  }
+  routeList.innerHTML = list
+    .map((rt) => {
+      const rIdx = overlay.routes.indexOf(rt);
+      const isSel = highlightedRoute === rt;
+      return `<div class="route-pill ${isSel ? 'selected' : ''}" style="border-left-color:${rt.color}" data-ridx="${rIdx}">
+        <span>${escHtml(rt.name.split('|')[0])} <span style="color:#8b949e;font-size:11px">(${rt.stops.length}駅)</span></span>
+        <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
+      </div>`;
+    })
+    .join('');
+  routeList.querySelectorAll('[data-ridx]').forEach((el) => {
+    el.onclick = () => showRouteDetail(Number(el.dataset.ridx));
+  });
+}
+
+function populateMeasureSelects() {
+  const opts = ['<option value="">駅を選択...</option>'];
+  opts.push('<optgroup label="MTR 駅">');
+  for (const s of mtrStations) opts.push(`<option value="${s.key}">[MTR] ${escHtml(s.shortName)}</option>`);
+  opts.push('</optgroup><optgroup label="Create 駅">');
+  for (const s of createStations) opts.push(`<option value="${s.key}">[Create] ${escHtml(s.shortName)}</option>`);
+  opts.push('</optgroup>');
+  const html = opts.join('');
+  selFrom.innerHTML = html;
+  selTo.innerHTML = html;
+}
+
+function recalcMeasure() {
+  const a = stationByKey.get(selFrom.value);
+  const b = stationByKey.get(selTo.value);
+  if (!a || !b) {
+    measurePathPts = null;
+    mResult.innerHTML = '<div class="sp-empty">起点駅と終点駅を選ぶと、直線距離と線路経由の最短距離を計算します。</div>';
+    scheduleRender();
+    return;
+  }
+
+  const straight = Math.hypot(b.cx - a.cx, b.cz - a.cz);
+  let railHtml = '';
+  if (a.kind === b.kind) {
+    const adjMap = a.kind === 'mtr' ? mtrAdj : createAdj;
+    const stList = a.kind === 'mtr' ? mtrStations : createStations;
+    const sp = shortestStationPath(adjMap, a.id, b.id);
+    if (sp) {
+      measurePathPts = sp.path.map((id) => [stList[id].cx, stList[id].cz]);
+      const viaNames = sp.path.map((id) => escHtml(stList[id].shortName)).join(' → ');
+      railHtml = `
+        <div class="m-box">
+          <div class="sp-sec-h">線路経由 最短距離 (${a.kind.toUpperCase()} / 実カーブ長)</div>
+          <div class="m-big ${a.kind === 'create' ? 'purple' : ''}">${fmtDist(sp.dist)}</div>
+          <div class="m-via">経由 (${sp.path.length}駅): ${viaNames}</div>
+        </div>
+      `;
+    } else {
+      measurePathPts = [[a.cx, a.cz], [b.cx, b.cz]];
+      railHtml = `<div class="m-box"><div class="sp-sec-h">線路経由</div><div class="sp-empty">同一線路網では接続されていません（直線のみ表示）</div></div>`;
+    }
+  } else {
+    measurePathPts = [[a.cx, a.cz], [b.cx, b.cz]];
+    railHtml = `<div class="m-box"><div class="sp-sec-h">線路経由</div><div class="sp-empty">MTR と Create 間のため直線距離を表示しています</div></div>`;
+  }
+
+  mResult.innerHTML = `
+    ${railHtml}
+    <div class="m-box">
+      <div class="sp-sec-h">直線距離</div>
+      <div class="m-big" style="color:#e6edf3;font-size:15px">${fmtDist(straight)}</div>
+      <div class="sp-sub" style="margin:4px 0 0">ΔX=${b.cx - a.cx}, ΔZ=${b.cz - a.cz}</div>
+    </div>
+  `;
+
+  // Fit both stations into view
+  camX = (a.cx + b.cx) * 0.5;
+  camZ = (a.cz + b.cz) * 0.5;
+  const span = Math.max(400, Math.abs(b.cx - a.cx), Math.abs(b.cz - a.cz));
+  scale = Math.max(0.02, Math.min(1.1, (Math.min(viewW, viewH) * 0.55) / span));
+  updateHash();
+  scheduleRender();
+}
+
+function findStationAtScreen(mx, my) {
+  let bestSt = null;
+  let bestD = 16;
+  for (let i = 0; i < mtrStations.length; i++) {
+    const st = mtrStations[i];
+    const d = Math.hypot(w2sX(st.cx) - mx, w2sZ(st.cz) - my);
+    if (d < bestD) { bestD = d; bestSt = st; }
+  }
+  if (layers.createSt) {
+    for (let i = 0; i < createStations.length; i++) {
+      const st = createStations[i];
+      const d = Math.hypot(w2sX(st.cx) - mx, w2sZ(st.cz) - my);
+      if (d < bestD) { bestD = d; bestSt = st; }
+    }
+  }
+  return bestSt;
 }
 
 function resize() {
@@ -424,8 +847,7 @@ let hashTimer = 0;
 function updateHash() {
   clearTimeout(hashTimer);
   hashTimer = setTimeout(() => {
-    const h = `#x=${Math.round(camX)}&z=${Math.round(camZ)}&s=${scale.toFixed(3)}`;
-    history.replaceState(null, '', h);
+    history.replaceState(null, '', `#x=${Math.round(camX)}&z=${Math.round(camZ)}&s=${scale.toFixed(3)}`);
   }, 250);
 }
 
@@ -433,9 +855,7 @@ function applyHash() {
   const h = location.hash.replace(/^#/, '');
   if (!h) return false;
   const p = new URLSearchParams(h);
-  const x = Number(p.get('x'));
-  const z = Number(p.get('z'));
-  const s = Number(p.get('s'));
+  const x = Number(p.get('x')), z = Number(p.get('z')), s = Number(p.get('s'));
   if (Number.isFinite(x) && Number.isFinite(z) && Number.isFinite(s) && s > 0) {
     camX = x; camZ = z; scale = Math.max(0.008, Math.min(8, s));
     return true;
@@ -443,8 +863,9 @@ function applyHash() {
   return false;
 }
 
-// Pointer Events (unified mouse drag + touch pan + 2-finger pinch zoom!)
+// Pointer Events (drag, pinch zoom, click station)
 const pointers = new Map();
+let downPos = null;
 let dragMoved = false;
 let prevPinchDist = 0;
 let lastHoverTs = 0;
@@ -452,9 +873,13 @@ let lastHoverTs = 0;
 canvas.addEventListener('pointerdown', (e) => {
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  dragMoved = false;
-  if (pointers.size === 1) canvas.classList.add('dragging');
+  if (pointers.size === 1) {
+    downPos = { x: e.clientX, y: e.clientY };
+    dragMoved = false;
+    canvas.classList.add('dragging');
+  }
   if (pointers.size === 2) {
+    dragMoved = true;
     const [a, b] = Array.from(pointers.values());
     prevPinchDist = Math.hypot(a.x - b.x, a.y - b.y);
   }
@@ -469,19 +894,16 @@ canvas.addEventListener('pointermove', (e) => {
     if (pointers.size === 1) {
       const dx = cur.x - prev.x;
       const dy = cur.y - prev.y;
-      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) dragMoved = true;
+      if (downPos && Math.hypot(cur.x - downPos.x, cur.y - downPos.y) > 4) dragMoved = true;
       camX -= dx / scale;
       camZ -= dy / scale;
       scheduleRender();
     } else if (pointers.size === 2) {
-      dragMoved = true;
       const [a, b] = Array.from(pointers.values());
       const dist = Math.hypot(a.x - b.x, a.y - b.y);
-      const midX = (a.x + b.x) * 0.5;
-      const midY = (a.y + b.y) * 0.5;
+      const midX = (a.x + b.x) * 0.5, midY = (a.y + b.y) * 0.5;
       if (prevPinchDist > 0) {
-        const wx = s2wX(midX);
-        const wz = s2wZ(midY);
+        const wx = s2wX(midX), wz = s2wZ(midY);
         scale = Math.max(0.008, Math.min(8, scale * (dist / prevPinchDist)));
         camX = wx - (midX - viewW * 0.5) / scale;
         camZ = wz - (midY - viewH * 0.5) / scale;
@@ -492,19 +914,14 @@ canvas.addEventListener('pointermove', (e) => {
     return;
   }
 
-  // Throttled HUD hover update (max 20Hz, skipped during drag)
   const now = performance.now();
   if (now - lastHoverTs < 50) return;
   lastHoverTs = now;
   const bx = Math.round(s2wX(e.clientX));
   const bz = Math.round(s2wZ(e.clientY));
-  let near = '';
-  let best = 24;
-  for (let i = 0; i < stationsPrepped.length; i++) {
-    const st = stationsPrepped[i];
-    const d = Math.hypot(w2sX(st.cx) - e.clientX, w2sZ(st.cz) - e.clientY);
-    if (d < best) { best = d; near = ` | 駅: ${st.name}`; }
-  }
+  const st = findStationAtScreen(e.clientX, e.clientY);
+  const near = st ? ` | [${st.kind.toUpperCase()}] ${st.name} (クリックで詳細・距離)` : '';
+  canvas.style.cursor = st ? 'pointer' : 'grab';
   hudCoords.textContent = `X=${bx}, Z=${bz} (r.${bx >> 9}.${bz >> 9}, z${pickZoomLevel()})${near}`;
 });
 
@@ -513,27 +930,27 @@ function endPointer(e) {
   pointers.delete(e.pointerId);
   if (pointers.size === 0) {
     canvas.classList.remove('dragging');
-    updateHash();
+    if (!dragMoved) {
+      const st = findStationAtScreen(e.clientX, e.clientY);
+      if (st) selectStation(st, false);
+    } else {
+      updateHash();
+    }
   }
 }
 canvas.addEventListener('pointerup', endPointer);
 canvas.addEventListener('pointercancel', endPointer);
 
-// Double-click copies /tp coordinates
 canvas.addEventListener('dblclick', (e) => {
-  const bx = Math.round(s2wX(e.clientX));
-  const bz = Math.round(s2wZ(e.clientY));
+  if (findStationAtScreen(e.clientX, e.clientY)) return;
+  const bx = Math.round(s2wX(e.clientX)), bz = Math.round(s2wZ(e.clientY));
   const cmd = `/tp @s ${bx} ~ ${bz}`;
-  if (navigator.clipboard) {
-    navigator.clipboard.writeText(cmd).then(() => showToast(`コピー: ${cmd}`)).catch(() => {});
-  }
+  navigator.clipboard?.writeText(cmd).then(() => showToast(`コピー: ${cmd}`)).catch(() => {});
 });
 
-// Smooth wheel zoom toward cursor
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
-  const wx = s2wX(e.clientX);
-  const wz = s2wZ(e.clientY);
+  const wx = s2wX(e.clientX), wz = s2wZ(e.clientY);
   const factor = Math.pow(1.0018, -e.deltaY);
   scale = Math.max(0.008, Math.min(8, scale * factor));
   camX = wx - (e.clientX - viewW * 0.5) / scale;
@@ -542,14 +959,32 @@ canvas.addEventListener('wheel', (e) => {
   scheduleRender();
 }, { passive: false });
 
-// Controls & keyboard shortcuts
+// Toolbar & Panel Controls
 document.getElementById('btn-zin').onclick = () => { scale = Math.min(8, scale * 1.45); updateHash(); scheduleRender(); };
 document.getElementById('btn-zout').onclick = () => { scale = Math.max(0.008, scale / 1.45); updateHash(); scheduleRender(); };
 document.getElementById('btn-fit').onclick = fitWorld;
+document.getElementById('btn-panel').onclick = () => {
+  if (sidePanel.classList.contains('hidden')) openPanel(selectedStation ? 'info' : 'measure');
+  else sidePanel.classList.add('hidden');
+};
+document.getElementById('btn-close-panel').onclick = () => sidePanel.classList.add('hidden');
+document.querySelectorAll('.sp-tab').forEach((b) => {
+  b.onclick = () => openPanel(b.dataset.tab);
+});
+selFrom.onchange = recalcMeasure;
+selTo.onchange = recalcMeasure;
+document.getElementById('btn-swap').onclick = () => {
+  const tmp = selFrom.value; selFrom.value = selTo.value; selTo.value = tmp; recalcMeasure();
+};
+document.getElementById('btn-clear-measure').onclick = () => {
+  selFrom.value = ''; selTo.value = ''; recalcMeasure();
+};
+routeFilter.addEventListener('input', renderRouteList);
 
 for (const [id, key] of [
   ['t-terrain', 'terrain'], ['t-mtr', 'mtr'], ['t-routes', 'routes'],
-  ['t-create', 'create'], ['t-ftb', 'ftb'], ['t-labels', 'labels'], ['t-grid', 'grid'],
+  ['t-create', 'create'], ['t-create-st', 'createSt'],
+  ['t-ftb', 'ftb'], ['t-labels', 'labels'], ['t-grid', 'grid'],
 ]) {
   document.getElementById(id).addEventListener('change', (e) => {
     layers[key] = e.target.checked;
@@ -558,8 +993,8 @@ for (const [id, key] of [
 }
 
 window.addEventListener('keydown', (e) => {
-  if (document.activeElement === searchInput) {
-    if (e.key === 'Escape') { searchInput.blur(); searchResults.classList.add('hidden'); }
+  if (document.activeElement === searchInput || document.activeElement === routeFilter) {
+    if (e.key === 'Escape') { document.activeElement.blur(); searchResults.classList.add('hidden'); }
     return;
   }
   if (e.key === '/') { e.preventDefault(); searchInput.focus(); }
@@ -568,28 +1003,25 @@ window.addEventListener('keydown', (e) => {
   else if (e.key === '0') { fitWorld(); }
 });
 
-// Station Search
+// Unified Station Search (MTR + Create)
 function updateSearchDropdown() {
   const q = searchInput.value.trim().toLowerCase();
-  if (!q) {
-    searchResults.classList.add('hidden');
-    return;
-  }
-  const matches = stationsPrepped.filter((s) => s.name.toLowerCase().includes(q)).slice(0, 15);
+  if (!q) { searchResults.classList.add('hidden'); return; }
+  const matches = allStations.filter((s) => s.name.toLowerCase().includes(q)).slice(0, 18);
   if (matches.length === 0) {
     searchResults.innerHTML = '<div class="dd-item">該当する駅がありません</div>';
   } else {
     searchResults.innerHTML = matches
-      .map((s) => `<div class="dd-item" data-x="${s.cx}" data-z="${s.cz}"><span>${s.shortName}</span><span class="dd-coord">${s.cx}, ${s.cz}</span></div>`)
+      .map((s) => {
+        const tag = s.kind === 'mtr' ? '<span class="tag-mtr">MTR</span>' : '<span class="tag-create">Create</span>';
+        return `<div class="dd-item" data-key="${s.key}"><span class="dd-left">${tag}<span class="dd-name">${escHtml(s.shortName)}</span></span><span class="dd-coord">${s.cx},${s.cz}</span></div>`;
+      })
       .join('');
-    searchResults.querySelectorAll('.dd-item').forEach((el) => {
+    searchResults.querySelectorAll('[data-key]').forEach((el) => {
       el.onclick = () => {
-        camX = Number(el.dataset.x);
-        camZ = Number(el.dataset.z);
-        scale = 1.25;
+        const st = stationByKey.get(el.dataset.key);
         searchResults.classList.add('hidden');
-        updateHash();
-        scheduleRender();
+        if (st) selectStation(st, true);
       };
     });
   }
@@ -606,10 +1038,7 @@ async function bootstrap() {
   window.addEventListener('resize', resize);
 
   const [mRes, oRes] = await Promise.all([fetch('/manifest.json'), fetch('/data/overlay.json')]);
-  if (mRes.status === 401 || oRes.status === 401) {
-    location.href = '/auth/login';
-    return;
-  }
+  if (mRes.status === 401 || oRes.status === 401) { location.href = '/auth/login'; return; }
   manifest = await mRes.json();
   overlay = await oRes.json();
 
@@ -623,10 +1052,14 @@ async function bootstrap() {
   }
 
   buildSpatialIndexes();
+  populateMeasureSelects();
+  renderRouteList();
+  recalcMeasure();
+
   if (!applyHash()) fitWorld();
   else scheduleRender();
 
-  hudCoords.textContent = `準備完了 | 駅:${overlay.stations.length} MTR:${overlay.mtrRails.length} Create:${overlay.createRails.length} | ダブルクリックで座標コピー`;
+  hudCoords.textContent = `準備完了 | MTR駅:${mtrStations.length} Create駅:${createStations.length} 路線:${overlay.routes.length} | 駅クリックで距離・路線表示`;
 }
 
 bootstrap().catch((err) => {

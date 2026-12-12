@@ -41,8 +41,12 @@ test('dist manifest, overlay, and JXL/WebP tiles are valid', () => {
 
   const overlay = JSON.parse(fs.readFileSync(overlayPath, 'utf8'));
   assert.ok(overlay.stations.length > 0, 'MTR stations extracted');
-  assert.ok(overlay.mtrRails.length > 0, 'MTR rails extracted');
+  assert.ok(overlay.createStations.length > 0, 'Create stations extracted');
+  assert.ok(overlay.mtrRails.length > 5000, 'Curved MTR rails tessellated');
   assert.ok(overlay.createRails.length > 0, 'Create rails extracted');
+  assert.ok(overlay.mtrStationGraph.length > 0, 'MTR station graph extracted');
+  assert.ok(overlay.createStationGraph.length > 0, 'Create station graph extracted');
+  assert.ok(overlay.routes.length > 0 && overlay.routes[0].stops.length >= 2, 'MTR routes include per-stop distances');
 });
 
 test('viewer app.js has valid syntax and no measureText inside frame()', () => {

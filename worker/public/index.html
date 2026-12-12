@@ -12,7 +12,7 @@
 
     <header class="topbar">
       <div class="search-wrap">
-        <input id="station-search" type="search" placeholder="駅を検索 (/)" autocomplete="off">
+        <input id="station-search" type="search" placeholder="MTR / Create 駅を検索 (/)" autocomplete="off">
         <div id="search-results" class="dropdown hidden"></div>
       </div>
 
@@ -21,17 +21,55 @@
         <label class="chip"><input type="checkbox" id="t-mtr" checked>MTR</label>
         <label class="chip"><input type="checkbox" id="t-routes">路線色</label>
         <label class="chip"><input type="checkbox" id="t-create" checked>Create</label>
+        <label class="chip"><input type="checkbox" id="t-create-st" checked>Create駅</label>
         <label class="chip"><input type="checkbox" id="t-ftb" checked>FTB保護</label>
         <label class="chip"><input type="checkbox" id="t-labels" checked>駅名</label>
         <label class="chip"><input type="checkbox" id="t-grid">グリッド</label>
       </div>
 
       <div class="meta-right">
+        <button id="btn-panel" class="icon-btn" title="路線・駅間距離パネル">路線・距離</button>
         <span id="fmt-badge" class="badge">...</span>
         <button id="btn-fit" class="icon-btn" title="全体表示 (0)">全体</button>
         <a href="/auth/logout" class="icon-btn" title="ログアウト">退出</a>
       </div>
     </header>
+
+    <aside id="side-panel" class="side-panel hidden">
+      <div class="sp-header">
+        <div class="sp-tabs">
+          <button class="sp-tab active" data-tab="info">駅情報</button>
+          <button class="sp-tab" data-tab="measure">駅間距離</button>
+          <button class="sp-tab" data-tab="routes">路線一覧</button>
+        </div>
+        <button id="btn-close-panel" class="sp-close" title="閉じる">×</button>
+      </div>
+
+      <div id="tab-info" class="sp-body">
+        <div class="sp-empty">マップ上の MTR 駅（白丸）または Create 駅（紫ひし形）をクリックすると、隣接駅との距離や発着路線を表示します。</div>
+      </div>
+
+      <div id="tab-measure" class="sp-body hidden">
+        <div class="m-form">
+          <label class="m-label">起点駅 (A)
+            <select id="m-from"></select>
+          </label>
+          <label class="m-label">終点駅 (B)
+            <select id="m-to"></select>
+          </label>
+          <div class="m-actions">
+            <button id="btn-swap" class="icon-btn">入替</button>
+            <button id="btn-clear-measure" class="icon-btn">クリア</button>
+          </div>
+        </div>
+        <div id="m-result" class="m-result"></div>
+      </div>
+
+      <div id="tab-routes" class="sp-body hidden">
+        <input id="route-filter" type="search" class="sp-input" placeholder="路線名で絞り込み...">
+        <div id="route-list" class="route-list"></div>
+      </div>
+    </aside>
 
     <aside class="zoom-controls">
       <button id="btn-zin" class="zbtn" title="拡大 (+)">+</button>
@@ -41,10 +79,11 @@
     <footer class="hud-bar">
       <div id="hud-coords" class="hud-text">読込中...</div>
       <div class="legend-inline">
-        <span class="leg"><i class="l-surf"></i>地上</span>
+        <span class="leg"><i class="l-surf"></i>MTR地上</span>
         <span class="leg"><i class="l-elev"></i>高架</span>
         <span class="leg"><i class="l-ug"></i>地下</span>
         <span class="leg"><i class="l-cr"></i>Create</span>
+        <span class="leg"><i class="l-crst"></i>Create駅</span>
         <span class="leg"><i class="l-ftb"></i>FTB</span>
       </div>
     </footer>
