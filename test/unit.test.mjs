@@ -14,6 +14,7 @@ import {
   signSession,
   verifySession,
 } from '../worker/src/auth.ts';
+import { validateDistDir } from '../generator/sync_r2.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -184,6 +185,14 @@ test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region 
     assert.equal(fs.existsSync(path.join(outDir, 'tiles/1/0/-1.webp')), false, 'empty deleted parent z1 tile removed');
     assert.equal(fs.existsSync(path.join(outDir, 'hm/0/-1.bin')), false, 'deleted heightmap removed');
     assert.ok(fs.existsSync(path.join(outDir, 'tiles/0/-1/-1.webp')), 'remaining tile preserved');
+
+    // 4. R2 pre-sync safety validation: rejects empty/incomplete dist, passes valid dist
+    assert.throws(() => validateDistDir(outDir), /overlay\.json/, 'rejects missing overlay.json');
+    fs.mkdirSync(path.join(outDir, 'data'), { recursive: true });
+    fs.writeFileSync(path.join(outDir, 'data/overlay.json'), '{}');
+    assert.ok(validateDistDir(outDir), 'accepts complete dist');
+    fs.unlinkSync(path.join(outDir, 'tiles/0/-1/-1.webp'));
+    assert.throws(() => validateDistDir(outDir), /missing/, 'rejects manifest with missing tile');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=25';
+import { RailMap3D } from './view3d.js?v=26';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
@@ -343,6 +343,15 @@ function evictOldTiles() {
   }
 }
 
+let tileRetryTimer = 0;
+function scheduleTileRetry() {
+  if (tileRetryTimer) return;
+  tileRetryTimer = setTimeout(() => {
+    tileRetryTimer = 0;
+    if (!document.hidden && (!view3d || !view3d.active)) scheduleRender();
+  }, 15_200);
+}
+
 function getTile(z, tx, ty) {
   const zSet = tileSets.get(z);
   if (!zSet || !zSet.has(`${tx},${ty}`)) return null;
@@ -386,6 +395,7 @@ function getTile(z, tx, ty) {
         entry.abort = null;
         entry.state = 'err';
         entry.retryAt = performance.now() + 15_000;
+        scheduleTileRetry();
       }
     });
   return entry;
@@ -764,8 +774,8 @@ function computeLiveTrains(nowPerf = performance.now()) {
 }
 
 function getStationLiveArrivals(stationId, limit = 6) {
-  if (!liveSnapshot || !liveSnapshot.ok || !liveSnapshot.routes) return [];
-  const dtSinceFetch = performance.now() - liveFetchedPerf;
+  if (!isLiveFresh() || !liveSnapshot.routes) return [];
+  const dtSinceFetch = liveBaseOffsetMs + Math.max(0, performance.now() - liveFetchedPerf);
   const hits = [];
   for (const [rid, rLive] of Object.entries(liveSnapshot.routes)) {
     const rt = routeById.get(rid);
@@ -850,6 +860,9 @@ async function pollLiveMtr() {
     if (!hadTimings && data.timings) {
       renderRouteList();
     }
+    if (selectedStation && !sidePanel.classList.contains('hidden') && !tabInfo.classList.contains('hidden')) {
+      renderStationInfo(selectedStation);
+    }
     scheduleRender();
     ensureLiveAnimLoop();
   } catch {
@@ -867,6 +880,9 @@ function checkLiveFreshness() {
       liveBadge.textContent = '○ LIVE 停止中';
       liveBadge.classList.remove('hidden');
       liveBadge.classList.add('stale');
+    }
+    if (selectedStation && !sidePanel.classList.contains('hidden') && !tabInfo.classList.contains('hidden')) {
+      renderStationInfo(selectedStation);
     }
     scheduleRender();
   }

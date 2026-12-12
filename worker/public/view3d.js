@@ -215,6 +215,7 @@ export class RailMap3D {
     this.terrainCache = new Map(); // "rx,rz" -> { state, vbo, tex, hm, ts, retryAt, abort }
     this.maxTerrainRegions = 56;
     this._inflightSet = new Set();
+    this._retryTimer = 0;
     this.z0TileSet = new Set();
     this.tileExt = 'jxl';
     this.tileVer = '1';
@@ -369,7 +370,17 @@ export class RailMap3D {
     this.gridVertCount = gVerts.length / 6;
   }
 
+  _scheduleTerrainRetry() {
+    if (this._retryTimer) return;
+    this._retryTimer = setTimeout(() => {
+      this._retryTimer = 0;
+      if (this.active && !document.hidden) this.scheduleRender();
+    }, 15_200);
+  }
+
   _clearTerrainCache() {
+    clearTimeout(this._retryTimer);
+    this._retryTimer = 0;
     for (const [, entry] of this.terrainCache) {
       entry.abort?.abort();
       if (entry.vbo) this.gl.deleteBuffer(entry.vbo);
@@ -433,6 +444,7 @@ export class RailMap3D {
           entry.abort = null;
           entry.state = 'err';
           entry.retryAt = performance.now() + 15_000;
+          this._scheduleTerrainRetry();
           return;
         }
         const gl = this.gl;
@@ -482,6 +494,7 @@ export class RailMap3D {
           entry.abort = null;
           entry.state = 'err';
           entry.retryAt = performance.now() + 15_000;
+          this._scheduleTerrainRetry();
         }
       })
       .finally(() => {

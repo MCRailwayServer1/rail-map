@@ -15,7 +15,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { S3Client, PutObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -73,7 +73,46 @@ async function uploadBatch(s3, bucket, items, concurrency, onDone) {
   await Promise.all(workers);
 }
 
+export function validateDistDir(outDir) {
+  const manifestPath = path.join(outDir, 'manifest.json');
+  const overlayPath = path.join(outDir, 'data', 'overlay.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`Aborting R2 sync: missing ${manifestPath}`);
+  }
+  if (!fs.existsSync(overlayPath)) {
+    throw new Error(`Aborting R2 sync: missing ${overlayPath}`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const z0 = manifest?.tileIndex?.['0'];
+  const exts = Array.isArray(manifest?.availableExts) && manifest.availableExts.length > 0
+    ? manifest.availableExts
+    : [manifest?.primaryExt || 'jxl'];
+  if (!Array.isArray(z0) || z0.length < 2) {
+    throw new Error('Aborting R2 sync: manifest.json has empty z0 tileIndex');
+  }
+  let missingCount = 0;
+  let firstMissing = '';
+  for (const [zStr, arr] of Object.entries(manifest.tileIndex || {})) {
+    if (!Array.isArray(arr)) continue;
+    for (let i = 0; i < arr.length; i += 2) {
+      const tx = arr[i], ty = arr[i + 1];
+      for (const ext of exts) {
+        const tp = path.join(outDir, 'tiles', zStr, String(tx), `${ty}.${ext}`);
+        if (!fs.existsSync(tp)) {
+          missingCount++;
+          if (!firstMissing) firstMissing = path.relative(outDir, tp);
+        }
+      }
+    }
+  }
+  if (missingCount > 0) {
+    throw new Error(`Aborting R2 sync: ${missingCount} tiles referenced in manifest.json are missing (e.g. ${firstMissing})`);
+  }
+  return manifest;
+}
+
 async function main() {
+  const allowMassDelete = process.argv.includes('--allow-mass-delete');
   const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
   const outDir = path.resolve(ROOT, cfg.outputDir || './dist');
   const cacheDir = path.resolve(ROOT, cfg.cacheDir || './.cache');
@@ -88,6 +127,9 @@ async function main() {
     console.error('Missing R2 credentials. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (and R2_BUCKET).');
     process.exit(1);
   }
+
+  // Safety check: verify manifest.json, overlay.json, and all indexed tiles exist before touching R2!
+  validateDistDir(outDir);
 
   const s3 = new S3Client({
     region: 'auto',
@@ -169,17 +211,34 @@ async function main() {
 
     // Phase 3: Prune deleted objects from R2 ONLY after manifest cutover has succeeded
     if (staleKeys.length > 0) {
-      let pruned = 0;
-      for (let i = 0; i < staleKeys.length; i += 1000) {
-        const chunk = staleKeys.slice(i, i + 1000);
-        await s3.send(new DeleteObjectsCommand({
-          Bucket: bucket,
-          Delete: { Objects: chunk.map((Key) => ({ Key })), Quiet: true },
-        }));
-        for (const k of chunk) delete nextScope[k];
-        pruned += chunk.length;
+      const prevTotal = Object.keys(prevScope).length;
+      const massThreshold = Math.max(50, Math.floor(prevTotal * 0.35));
+      if (!allowMassDelete && staleKeys.length > massThreshold) {
+        console.warn(
+          `[sync_r2]   phase3 skipped: ${staleKeys.length}/${prevTotal} objects would be deleted (> threshold ${massThreshold}). ` +
+          `Re-run with --allow-mass-delete if intentional.`
+        );
+      } else {
+        let pruned = 0;
+        let failedTotal = 0;
+        for (let i = 0; i < staleKeys.length; i += 1000) {
+          const chunk = staleKeys.slice(i, i + 1000);
+          const result = await s3.send(new DeleteObjectsCommand({
+            Bucket: bucket,
+            Delete: { Objects: chunk.map((Key) => ({ Key })), Quiet: true },
+          }));
+          const failed = new Set((result?.Errors || []).map((e) => e.Key));
+          for (const k of chunk) {
+            if (!failed.has(k)) {
+              delete nextScope[k];
+              pruned++;
+            } else {
+              failedTotal++;
+            }
+          }
+        }
+        console.log(`[sync_r2]   phase3 (prune): deleted ${pruned}/${staleKeys.length} stale objects${failedTotal ? ` (${failedTotal} failed, will retry next sync)` : ''}`);
       }
-      console.log(`[sync_r2]   phase3 (prune): deleted ${pruned} stale objects`);
     }
   } finally {
     // Persist progress even if interrupted partway so retries resume cleanly
@@ -189,7 +248,9 @@ async function main() {
   console.log('[sync_r2] Sync complete.');
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
