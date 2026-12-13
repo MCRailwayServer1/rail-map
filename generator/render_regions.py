@@ -112,6 +112,45 @@ SKIP_BLOCKS = {
 
 WATER_BLOCKS = {"minecraft:water", "minecraft:bubble_column"}
 
+NATURAL_GROUND_EXACT = frozenset({
+    "minecraft:grass_block", "minecraft:dirt", "minecraft:coarse_dirt",
+    "minecraft:rooted_dirt", "minecraft:podzol", "minecraft:mycelium",
+    "minecraft:farmland", "minecraft:dirt_path", "minecraft:mud",
+    "minecraft:muddy_mangrove_roots", "minecraft:sand", "minecraft:red_sand",
+    "minecraft:sandstone", "minecraft:red_sandstone", "minecraft:gravel",
+    "minecraft:clay", "minecraft:stone", "minecraft:deepslate",
+    "minecraft:granite", "minecraft:diorite", "minecraft:andesite",
+    "minecraft:tuff", "minecraft:calcite", "minecraft:smooth_basalt",
+    "minecraft:basalt", "minecraft:dripstone_block", "minecraft:bedrock",
+    "minecraft:snow", "minecraft:snow_block", "minecraft:powder_snow",
+    "minecraft:ice", "minecraft:packed_ice", "minecraft:blue_ice",
+    "minecraft:water", "minecraft:lava", "minecraft:bubble_column",
+    "minecraft:moss_block", "minecraft:terracotta",
+    "minecraft:white_terracotta", "minecraft:orange_terracotta",
+    "minecraft:yellow_terracotta", "minecraft:light_gray_terracotta",
+    "minecraft:brown_terracotta", "minecraft:red_terracotta",
+    "create:limestone", "create:asurine", "create:ochrum",
+    "create:veridium", "create:scoria", "create:crimsite",
+    "projectred_exploration:marble",
+    "railcraft:quarried_stone", "railcraft:abyssal_stone",
+    "powah:dry_ice", "pneumaticcraft:oil",
+})
+
+_NAT_GROUND_CACHE = {}
+
+
+def is_natural_ground(name: str) -> bool:
+    hit = _NAT_GROUND_CACHE.get(name)
+    if hit is not None:
+        return hit
+    if name in NATURAL_GROUND_EXACT:
+        res = True
+    else:
+        path = name.split(":", 1)[-1]
+        res = path.endswith("_ore") or "_ore_" in path or path.startswith("ore_")
+    _NAT_GROUND_CACHE[name] = res
+    return res
+
 DYE_RGB = {
     "white": (228, 232, 234), "light_gray": (150, 152, 150), "gray": (78, 82, 88),
     "black": (34, 36, 42), "brown": (118, 78, 50), "red": (162, 46, 42),
@@ -297,17 +336,18 @@ def write_png_rgba(path: str, width: int, height: int, rgba: bytearray):
 
 
 def render_one(args):
-    mca_path, rx, rz, png_dir, hm_dir = args
+    mca_path, rx, rz, png_dir, hm_dir, hm_only, dist_hm_dir = args
     if os.path.getsize(mca_path) < 8192:
         return None
     data = open(mca_path, "rb").read()
 
-    base_r = bytearray(512 * 512)
-    base_g = bytearray(512 * 512)
-    base_b = bytearray(512 * 512)
-    present = bytearray(512 * 512)
-    heights = [-999] * (512 * 512)
-    water_depth = bytearray(512 * 512)
+    base_r = None if hm_only else bytearray(512 * 512)
+    base_g = None if hm_only else bytearray(512 * 512)
+    base_b = None if hm_only else bytearray(512 * 512)
+    present = None if hm_only else bytearray(512 * 512)
+    heights = None if hm_only else ([-999] * (512 * 512))
+    water_depth = None if hm_only else bytearray(512 * 512)
+    nat_hm = [-999] * (64 * 64)
 
     chunk_cnt = 0
     for idx in range(1024):
@@ -346,14 +386,16 @@ def render_one(args):
             mask = ((1 << bits) - 1) if bits else 0
             cls = []
             cols = []
+            nat = []
             for nm in names:
+                nat.append(is_natural_ground(nm))
                 if nm in SKIP_BLOCKS:
                     cls.append(0); cols.append((0, 0, 0))
                 elif nm in WATER_BLOCKS:
                     cls.append(1); cols.append((45, 95, 175))
                 else:
                     cls.append(2); cols.append(block_color(nm))
-            sec_info.append((s.get("Y", 0), names, longs, bits, per_long, mask, cls, cols))
+            sec_info.append((s.get("Y", 0), names, longs, bits, per_long, mask, cls, cols, nat))
         sec_info.sort(key=lambda x: x[0], reverse=True)
 
         ws_vals = None
@@ -369,6 +411,43 @@ def render_one(args):
                 if len(ws_vals) >= 256:
                     break
 
+        # Sample pure natural ground height at the 2x2 grid points per chunk (4, 12) for 64x64 3D terrain mesh
+        # Ignoring artificial buildings/viaducts/roofs/trees prevents sloped terrain tents around 3D buildings!
+        for gz_sub, lz_s in ((0, 4), (1, 12)):
+            gz = lcz * 2 + gz_sub
+            for gx_sub, lx_s in ((0, 4), (1, 12)):
+                gx = lcx * 2 + gx_sub
+                col_i = (lz_s << 4) | lx_s
+                max_y = ws_vals[col_i] + 1 if ws_vals else 319
+                nat_y = -999
+                fallback_y = -999
+                for sy, names, longs, bits, per_long, mask, cls, cols, nat in sec_info:
+                    sec_bot = sy * 16
+                    if sec_bot > max_y:
+                        continue
+                    top_ly = min(15, max_y - sec_bot)
+                    if len(names) == 1 or not longs:
+                        if nat[0]:
+                            nat_y = sec_bot + top_ly
+                            break
+                        if fallback_y == -999 and cls[0] != 0:
+                            fallback_y = sec_bot + top_ly
+                        continue
+                    for ly in range(top_ly, -1, -1):
+                        bidx = (ly << 8) | col_i
+                        pi = ((longs[bidx // per_long] & 0xFFFFFFFFFFFFFFFF) >> ((bidx % per_long) * bits)) & mask
+                        if nat[pi]:
+                            nat_y = sec_bot + ly
+                            break
+                        if fallback_y == -999 and cls[pi] != 0:
+                            fallback_y = sec_bot + ly
+                    if nat_y != -999:
+                        break
+                nat_hm[gz * 64 + gx] = nat_y if nat_y != -999 else fallback_y
+
+        if hm_only:
+            continue
+
         bx0 = lcx * 16
         bz0 = lcz * 16
         for lz in range(16):
@@ -382,7 +461,7 @@ def render_one(args):
 
                 w_top = -999
                 found_solid = False
-                for sy, names, longs, bits, per_long, mask, cls, cols in sec_info:
+                for sy, names, longs, bits, per_long, mask, cls, cols, _nat in sec_info:
                     sec_bot = sy * 16
                     if sec_bot > max_y:
                         continue
@@ -451,40 +530,47 @@ def render_one(args):
     if chunk_cnt == 0:
         return None
 
-    rgba = bytearray(512 * 512 * 4)
-    for z in range(512):
-        z512 = z * 512
-        zn = (z - 1 if z > 0 else 0) * 512
-        for x in range(512):
-            i = z512 + x
-            if not present[i]:
-                continue
-            h = heights[i]
-            if h == -999:
-                continue
-            if water_depth[i] > 0:
-                shade = 1.0
-            else:
-                hn = heights[zn + x]
-                hw = heights[z512 + (x - 1 if x > 0 else 0)]
-                dn = (h - hn) if hn != -999 else 0
-                dw = (h - hw) if hw != -999 else 0
-                slope = dn * 0.7 + dw * 0.3
-                shade = 1.0 + max(-0.28, min(0.24, slope * 0.075))
-            o = i * 4
-            rgba[o] = min(255, max(0, int(base_r[i] * shade)))
-            rgba[o + 1] = min(255, max(0, int(base_g[i] * shade)))
-            rgba[o + 2] = min(255, max(0, int(base_b[i] * shade)))
-            rgba[o + 3] = 255
+    if not hm_only:
+        rgba = bytearray(512 * 512 * 4)
+        for z in range(512):
+            z512 = z * 512
+            zn = (z - 1 if z > 0 else 0) * 512
+            for x in range(512):
+                i = z512 + x
+                if not present[i]:
+                    continue
+                h = heights[i]
+                if h == -999:
+                    continue
+                if water_depth[i] > 0:
+                    shade = 1.0
+                else:
+                    hn = heights[zn + x]
+                    hw = heights[z512 + (x - 1 if x > 0 else 0)]
+                    dn = (h - hn) if hn != -999 else 0
+                    dw = (h - hw) if hw != -999 else 0
+                    slope = dn * 0.7 + dw * 0.3
+                    shade = 1.0 + max(-0.28, min(0.24, slope * 0.075))
+                o = i * 4
+                rgba[o] = min(255, max(0, int(base_r[i] * shade)))
+                rgba[o + 1] = min(255, max(0, int(base_g[i] * shade)))
+                rgba[o + 2] = min(255, max(0, int(base_b[i] * shade)))
+                rgba[o + 3] = 255
 
-    write_png_rgba(os.path.join(png_dir, f"r.{rx}.{rz}.png"), 512, 512, rgba)
+        write_png_rgba(os.path.join(png_dir, f"r.{rx}.{rz}.png"), 512, 512, rgba)
 
-    # Save 64x64 int16 surface heightmap (8 KB) for MTR rail depth classification
-    hm_vals = [heights[(gz * 8 + 4) * 512 + (gx * 8 + 4)] for gz in range(64) for gx in range(64)]
+    # Save 64x64 int16 natural-ground heightmap (8 KB) for 3D terrain mesh & MTR rail depth classification
+    hm_bytes = struct.pack("<4096h", *nat_hm)
     hm_path = os.path.join(hm_dir, f"r.{rx}.{rz}.bin")
     with open(hm_path + ".tmp", "wb") as f:
-        f.write(struct.pack("<4096h", *hm_vals))
+        f.write(hm_bytes)
     os.replace(hm_path + ".tmp", hm_path)
+    if dist_hm_dir:
+        dpath = os.path.join(dist_hm_dir, str(rx), f"{rz}.bin")
+        os.makedirs(os.path.dirname(dpath), exist_ok=True)
+        with open(dpath + ".tmp", "wb") as f:
+            f.write(hm_bytes)
+        os.replace(dpath + ".tmp", dpath)
 
     return (rx, rz, chunk_cnt)
 
@@ -496,6 +582,8 @@ def main():
     ap.add_argument("--box", default="", help="Optional rx0,rx1,rz0,rz1 region filter")
     ap.add_argument("--workers", type=int, default=0)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--hm-only", action="store_true", help="Fast refresh of 64x64 natural-ground heightmaps only (no PNG re-render)")
+    ap.add_argument("--output", default="", help="Optional dist dir to also update dist/hm/{rx}/{rz}.bin directly (for --hm-only)")
     args = ap.parse_args()
 
     region_dir = os.path.join(args.world, "region")
@@ -521,6 +609,17 @@ def main():
     all_regions = []
     todo = []
     new_state = dict(prev_state)
+    dist_hm_dir = os.path.join(args.output, "hm") if (args.hm_only and args.output) else ""
+    existing_dist_hm = set()
+    if dist_hm_dir and os.path.isdir(dist_hm_dir):
+        for rx_d in os.listdir(dist_hm_dir):
+            rx_p = os.path.join(dist_hm_dir, rx_d)
+            if not os.path.isdir(rx_p):
+                continue
+            for fn in os.listdir(rx_p):
+                if fn.endswith(".bin"):
+                    existing_dist_hm.add(f"{rx_d},{fn[:-4]}")
+
     for p in sorted(glob.glob(os.path.join(region_dir, "r.*.*.mca"))):
         m = re.match(r"r\.(-?\d+)\.(-?\d+)\.mca$", os.path.basename(p))
         if not m:
@@ -536,8 +635,11 @@ def main():
         png_exists = os.path.exists(os.path.join(png_dir, f"r.{rx}.{rz}.png"))
         hm_exists = os.path.exists(os.path.join(hm_dir, f"r.{rx}.{rz}.bin"))
         all_regions.append([rx, rz])
-        if args.force or not png_exists or not hm_exists or prev_state.get(key) != sig:
-            todo.append((p, rx, rz, png_dir, hm_dir))
+        if args.hm_only:
+            if not existing_dist_hm or key in existing_dist_hm:
+                todo.append((p, rx, rz, png_dir, hm_dir, True, dist_hm_dir))
+        elif args.force or not png_exists or not hm_exists or prev_state.get(key) != sig:
+            todo.append((p, rx, rz, png_dir, hm_dir, False, ""))
             new_state[key] = sig
 
     t0 = time.monotonic()
@@ -558,6 +660,10 @@ def main():
                     print(f"[render_regions]   progress: {done_cnt}/{len(todo)} ({time.monotonic() - t0:.1f}s)", flush=True)
     else:
         print(f"[render_regions] All {len(all_regions)} regions up to date (0 changed).", flush=True)
+
+    if args.hm_only:
+        print(f"[render_regions] --hm-only done in {time.monotonic() - t0:.2f}s ({len(changed)} heightmaps updated, {rendered_chunks:,} chunks).", flush=True)
+        return
 
     valid_regions = [
         [rx, rz] for rx, rz in all_regions
