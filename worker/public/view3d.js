@@ -177,6 +177,7 @@ export class RailMap3D {
     this.yExag = 2.0;
     this.terrainAlpha = 0.68;
     this.showTerrain = true;
+    this.showBuildings = true;
     this.showMtr = true;
     this.showCreate = true;
     this.showCreateSt = true;
@@ -218,6 +219,12 @@ export class RailMap3D {
     this._inflightSet = new Set();
     this._retryTimer = 0;
     this._retryAt = Infinity;
+    this.bldgSet = new Set();      // "rx,rz" regions with 3D building meshes
+    this.bldgVer = '1';
+    this._bldgIndexLoaded = false;
+    this.bldgCache = new Map();    // "rx,rz" -> { state, opaqueVbo, opaqueVerts, glassVbo, glassVerts, ts, abort }
+    this.maxBldgRegions = 24;
+    this._bldgInflight = new Set();
     this.z0TileSet = new Set();
     this.tileExt = 'jxl';
     this.tileVer = '1';
@@ -528,6 +535,202 @@ export class RailMap3D {
     return entry;
   }
 
+  _clearBldgCache() {
+    for (const [, v] of this.bldgCache) {
+      v.abort?.abort();
+      if (v.opaqueVbo) this.gl.deleteBuffer(v.opaqueVbo);
+      if (v.glassVbo) this.gl.deleteBuffer(v.glassVbo);
+    }
+    this.bldgCache.clear();
+    this._bldgInflight.clear();
+  }
+
+  _loadBldgIndex() {
+    if (this._bldgIndexLoaded) return;
+    this._bldgIndexLoaded = true;
+    fetch(`/bldg/index.json?v=${this.tileVer}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((idx) => {
+        if (!idx || !Array.isArray(idx.regions)) return;
+        this.bldgSet.clear();
+        for (let i = 0; i < idx.regions.length; i += 2) {
+          this.bldgSet.add(`${idx.regions[i]},${idx.regions[i + 1]}`);
+        }
+        this.bldgVer = String(Date.parse(idx.generatedAt || '') || this.tileVer);
+        if (this.active && this.showBuildings) this.scheduleRender();
+      })
+      .catch(() => {});
+  }
+
+  _buildBldgVbo(dv, startByte, count, bx0, bz0) {
+    if (count <= 0) return { vbo: null, verts: 0 };
+    const FACE_SHADE = [1.0, 0.50, 0.84, 0.78, 0.72, 0.66];
+    const arr = new Float32Array(count * 36); // 6 verts * 6 floats (x,y,z,r,g,b)
+    let p = 0;
+    let off = startByte;
+    for (let i = 0; i < count; i++) {
+      const lx = dv.getUint16(off, true);
+      const y0 = dv.getInt16(off + 2, true);
+      const lz = dv.getUint16(off + 4, true);
+      const w = dv.getUint8(off + 6);
+      const h = dv.getUint8(off + 7);
+      const face = dv.getUint8(off + 8);
+      const sh = FACE_SHADE[face] || 0.8;
+      const cr = (dv.getUint8(off + 9) / 255) * sh;
+      const cg = (dv.getUint8(off + 10) / 255) * sh;
+      const cb = (dv.getUint8(off + 11) / 255) * sh;
+      off += 12;
+
+      const x0 = bx0 + lx;
+      const z0 = bz0 + lz;
+      let ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz;
+      if (face === 0) { // +Y top
+        const y = y0 + 1;
+        ax = x0; ay = y; az = z0;
+        bx = x0; by = y; bz = z0 + h;
+        cx = x0 + w; cy = y; cz = z0 + h;
+        dx = x0 + w; dy = y; dz = z0;
+      } else if (face === 1) { // -Y bottom
+        const y = y0;
+        ax = x0; ay = y; az = z0;
+        bx = x0 + w; by = y; bz = z0;
+        cx = x0 + w; cy = y; cz = z0 + h;
+        dx = x0; dy = y; dz = z0 + h;
+      } else if (face === 2) { // +X east
+        const x = x0 + 1;
+        ax = x; ay = y0; az = z0;
+        bx = x; by = y0 + h; bz = z0;
+        cx = x; cy = y0 + h; cz = z0 + w;
+        dx = x; dy = y0; dz = z0 + w;
+      } else if (face === 3) { // -X west
+        const x = x0;
+        ax = x; ay = y0; az = z0;
+        bx = x; by = y0; bz = z0 + w;
+        cx = x; cy = y0 + h; cz = z0 + w;
+        dx = x; dy = y0 + h; dz = z0;
+      } else if (face === 4) { // +Z south
+        const z = z0 + 1;
+        ax = x0; ay = y0; az = z;
+        bx = x0 + w; by = y0; bz = z;
+        cx = x0 + w; cy = y0 + h; cz = z;
+        dx = x0; dy = y0 + h; dz = z;
+      } else { // 5: -Z north
+        const z = z0;
+        ax = x0; ay = y0; az = z;
+        bx = x0; by = y0 + h; bz = z;
+        cx = x0 + w; cy = y0 + h; cz = z;
+        dx = x0 + w; dy = y0; dz = z;
+      }
+
+      arr[p++] = ax; arr[p++] = ay; arr[p++] = az; arr[p++] = cr; arr[p++] = cg; arr[p++] = cb;
+      arr[p++] = bx; arr[p++] = by; arr[p++] = bz; arr[p++] = cr; arr[p++] = cg; arr[p++] = cb;
+      arr[p++] = cx; arr[p++] = cy; arr[p++] = cz; arr[p++] = cr; arr[p++] = cg; arr[p++] = cb;
+      arr[p++] = ax; arr[p++] = ay; arr[p++] = az; arr[p++] = cr; arr[p++] = cg; arr[p++] = cb;
+      arr[p++] = cx; arr[p++] = cy; arr[p++] = cz; arr[p++] = cr; arr[p++] = cg; arr[p++] = cb;
+      arr[p++] = dx; arr[p++] = dy; arr[p++] = dz; arr[p++] = cr; arr[p++] = cg; arr[p++] = cb;
+    }
+    const gl = this.gl;
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+    return { vbo, verts: count * 6 };
+  }
+
+  _ensureBldgRegion(rx, rz) {
+    const key = `${rx},${rz}`;
+    if (!this.bldgSet.has(key)) return null;
+    const now = performance.now();
+    let entry = this.bldgCache.get(key);
+    if (entry) {
+      if (entry.state === 'err' && now >= entry.retryAt) {
+        this.bldgCache.delete(key);
+      } else {
+        entry.ts = now;
+        return entry;
+      }
+    }
+    if (this._bldgInflight.size >= 4) return null;
+
+    if (this.bldgCache.size >= this.maxBldgRegions) {
+      const entries = Array.from(this.bldgCache.entries()).sort((a, b) => {
+        const aLoad = a[1].state === 'loading' ? 1 : 0;
+        const bLoad = b[1].state === 'loading' ? 1 : 0;
+        return aLoad - bLoad || a[1].ts - b[1].ts;
+      });
+      const [oldKey, oldVal] = entries[0];
+      oldVal.abort?.abort();
+      this._bldgInflight.delete(oldVal);
+      if (oldVal.opaqueVbo) this.gl.deleteBuffer(oldVal.opaqueVbo);
+      if (oldVal.glassVbo) this.gl.deleteBuffer(oldVal.glassVbo);
+      this.bldgCache.delete(oldKey);
+    }
+
+    const abort = new AbortController();
+    entry = { state: 'loading', opaqueVbo: null, opaqueVerts: 0, glassVbo: null, glassVerts: 0, ts: now, retryAt: 0, abort };
+    this.bldgCache.set(key, entry);
+    this._bldgInflight.add(entry);
+
+    fetch(`/bldg/${rx}/${rz}.bin?v=${this.bldgVer}`, { signal: abort.signal })
+      .then((r) => (r.ok ? r.arrayBuffer() : null))
+      .then(async (rawBuf) => {
+        if (!rawBuf || rawBuf.byteLength < 16) return null;
+        const u8 = new Uint8Array(rawBuf);
+        if (u8[0] === 0x1f && u8[1] === 0x8b && typeof DecompressionStream === 'function') {
+          const ds = new DecompressionStream('gzip');
+          return await new Response(new Blob([rawBuf]).stream().pipeThrough(ds)).arrayBuffer();
+        }
+        return rawBuf;
+      })
+      .then((buf) => {
+        if (!this.active || this.bldgCache.get(key) !== entry) return;
+        if (!buf || buf.byteLength < 16) {
+          entry.abort = null;
+          entry.state = 'err';
+          entry.retryAt = performance.now() + 20_000;
+          return;
+        }
+        const dv = new DataView(buf);
+        // Check magic "BLDG"
+        if (dv.getUint8(0) !== 66 || dv.getUint8(1) !== 76 || dv.getUint8(2) !== 68 || dv.getUint8(3) !== 71) {
+          entry.abort = null;
+          entry.state = 'err';
+          entry.retryAt = performance.now() + 60_000;
+          return;
+        }
+        const opCount = dv.getUint32(8, true);
+        const glCount = dv.getUint32(12, true);
+        if (16 + (opCount + glCount) * 12 > buf.byteLength) {
+          entry.abort = null;
+          entry.state = 'err';
+          entry.retryAt = performance.now() + 20_000;
+          return;
+        }
+        const bx0 = rx * 512;
+        const bz0 = rz * 512;
+        const op = this._buildBldgVbo(dv, 16, opCount, bx0, bz0);
+        const gls = this._buildBldgVbo(dv, 16 + opCount * 12, glCount, bx0, bz0);
+        entry.opaqueVbo = op.vbo;
+        entry.opaqueVerts = op.verts;
+        entry.glassVbo = gls.vbo;
+        entry.glassVerts = gls.verts;
+        entry.abort = null;
+        entry.state = 'ready';
+        entry.ts = performance.now();
+        this.scheduleRender();
+      })
+      .catch(() => {
+        if (this.bldgCache.get(key) === entry) {
+          entry.abort = null;
+          entry.state = 'err';
+          entry.retryAt = performance.now() + 20_000;
+        }
+      })
+      .finally(() => {
+        this._bldgInflight.delete(entry);
+      });
+    return entry;
+  }
+
   open(camX, camZ, scale2d) {
     this.targetX = camX;
     this.targetZ = camZ;
@@ -536,6 +739,7 @@ export class RailMap3D {
     this.active = true;
     this.container.classList.remove('hidden');
     this.resize();
+    this._loadBldgIndex();
     this.scheduleRender();
     clearInterval(this.liveTimer);
     this.liveTimer = setInterval(() => {
@@ -555,6 +759,7 @@ export class RailMap3D {
       this.rafId = 0;
     }
     this._clearTerrainCache();
+    this._clearBldgCache();
     return { x: this.targetX, z: this.targetZ };
   }
 
@@ -593,6 +798,7 @@ export class RailMap3D {
   setLayers(ly) {
     if (!ly) return;
     this.showTerrain = ly.terrain !== false;
+    this.showBuildings = ly.buildings !== false;
     this.showMtr = ly.mtr !== false;
     this.showCreate = ly.create !== false;
     this.showCreateSt = ly.createSt !== false;
@@ -898,30 +1104,74 @@ export class RailMap3D {
       }
     };
 
+    const drawBuildings = (glassPass) => {
+      if (!this.showBuildings || this.bldgSet.size === 0) return;
+      const crx = Math.floor(this.targetX / 512);
+      const crz = Math.floor(this.targetZ / 512);
+      const rad = this.dist > 1400 ? 2 : 1;
+      gl.useProgram(this.railProg);
+      gl.uniformMatrix4fv(this.railLoc.uMvp, false, mvp);
+      gl.uniform3f(this.railLoc.uOrigin, this.targetX, 0, this.targetZ);
+      gl.uniform1f(this.railLoc.uYExag, this.yExag);
+      gl.uniform1f(this.railLoc.uAlpha, glassPass ? 0.42 : 1.0);
+      if (glassPass) {
+        gl.disable(gl.CULL_FACE);
+        gl.depthMask(false);
+      } else {
+        gl.enable(gl.CULL_FACE);
+        gl.cullFace(gl.BACK);
+        gl.depthMask(true);
+      }
+      for (let rx = crx - rad; rx <= crx + rad; rx++) {
+        for (let rz = crz - rad; rz <= crz + rad; rz++) {
+          const entry = this._ensureBldgRegion(rx, rz);
+          if (!entry || entry.state !== 'ready') continue;
+          const vbo = glassPass ? entry.glassVbo : entry.opaqueVbo;
+          const verts = glassPass ? entry.glassVerts : entry.opaqueVerts;
+          if (!vbo || verts <= 0) continue;
+          gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+          gl.enableVertexAttribArray(this.railLoc.aPos);
+          gl.enableVertexAttribArray(this.railLoc.aCol);
+          gl.vertexAttribPointer(this.railLoc.aPos, 3, gl.FLOAT, false, 24, 0);
+          gl.vertexAttribPointer(this.railLoc.aCol, 3, gl.FLOAT, false, 24, 12);
+          gl.drawArrays(gl.TRIANGLES, 0, verts);
+        }
+      }
+      gl.depthMask(true);
+      gl.disable(gl.CULL_FACE);
+    };
+
     if (effectiveAlpha >= 0.99) {
       gl.enable(gl.CULL_FACE);
       gl.cullFace(gl.BACK);
       drawTerrainRegions();
       gl.disable(gl.CULL_FACE);
+      drawBuildings(false);
       drawRails();
+      drawBuildings(true);
     } else if (effectiveAlpha > 0.01) {
-      // 1. Draw opaque rails, pillars, and 3D train boxes first (writes rail depth & color)
+      // 1. Draw opaque rails, pillars, 3D train boxes, and opaque 3D buildings first (writes depth & color)
+      drawBuildings(false);
       drawRails();
-      // 2. Depth prepass for terrain: records ONLY the nearest terrain surface where no rail is in front,
+      // 2. Depth prepass for terrain: records ONLY the nearest terrain surface where no rail/building is in front,
       //    preventing distant mountains from bleeding through foreground terrain!
       gl.enable(gl.CULL_FACE);
       gl.cullFace(gl.BACK);
       gl.colorMask(false, false, false, false);
       gl.depthMask(true);
       drawTerrainRegions();
-      // 3. Color pass for terrain: blends ONLY that single nearest terrain shell over underground rails
+      // 3. Color pass for terrain: blends ONLY that single nearest terrain shell over underground rails/stations
       gl.colorMask(true, true, true, true);
       gl.depthMask(false);
       drawTerrainRegions();
       gl.depthMask(true);
       gl.disable(gl.CULL_FACE);
+      // 4. Translucent glass roofs & windows blended cleanly on top
+      drawBuildings(true);
     } else {
+      drawBuildings(false);
       drawRails();
+      drawBuildings(true);
     }
 
     // 3. Project Station Pins & Labels + Live Players + Coordinate Pin onto crisp Retina 2D overlay

@@ -38,6 +38,21 @@ export function collectManifestFiles(outDir, manifest) {
       }
     }
   }
+  // Optional 3D building/viaduct greedy meshes (bldg/index.json + bldg/{rx}/{rz}.bin)
+  const bldgIdxPath = path.join(outDir, 'bldg', 'index.json');
+  if (fs.existsSync(bldgIdxPath)) {
+    try {
+      const bidx = JSON.parse(fs.readFileSync(bldgIdxPath, 'utf8'));
+      rels.add('bldg/index.json');
+      const regs = Array.isArray(bidx?.regions) ? bidx.regions : [];
+      for (let i = 0; i < regs.length; i += 2) {
+        const bp = `bldg/${regs[i]}/${regs[i + 1]}.bin`;
+        if (fs.existsSync(path.join(outDir, bp))) rels.add(bp);
+      }
+    } catch {
+      // Ignore malformed optional index
+    }
+  }
   return Array.from(rels).map((rel) => ({ full: path.join(outDir, rel), rel }));
 }
 

@@ -12,6 +12,7 @@ export interface Env extends AuthEnv {
 
 const TILE_RE = /^\/tiles\/(\d+)\/(-?\d+)\/(-?\d+)\.(jxl|webp|auto)$/;
 const HM_RE = /^\/hm\/(-?\d+)\/(-?\d+)\.bin$/;
+const BLDG_RE = /^\/bldg\/(-?\d+)\/(-?\d+)\.bin$/;
 
 function contentTypeFor(key: string): string {
   if (key.endsWith('.jxl')) return 'image/jxl';
@@ -132,10 +133,20 @@ export default {
       return serveFromR2(request, env, 'data/overlay.json', 60);
     }
 
+    if (url.pathname === '/bldg/index.json') {
+      return serveFromR2(request, env, 'bldg/index.json', 60);
+    }
+
     const hm = url.pathname.match(HM_RE);
     if (hm) {
       const [, rx, rz] = hm;
       return serveFromR2(request, env, `hm/${rx}/${rz}.bin`, tileCache);
+    }
+
+    const bm = url.pathname.match(BLDG_RE);
+    if (bm) {
+      const [, rx, rz] = bm;
+      return serveFromR2(request, env, `bldg/${rx}/${rz}.bin`, tileCache);
     }
 
     const tm = url.pathname.match(TILE_RE);

@@ -89,3 +89,13 @@ if (workers > 0) tileArgs.push('--workers', String(workers));
 if (args.force) tileArgs.push('--force');
 
 run('node', tileArgs);
+
+const bldgArgs = [
+  path.join(__dirname, 'build_buildings.py'),
+  '--world', worldPath,
+  '--overlay', path.join(outputDir, 'data', 'overlay.json'),
+  '--output', outputDir,
+];
+if (box) bldgArgs.push(`--box=${box}`);
+if (workers > 0) bldgArgs.push('--workers', String(workers));
+run('python3', bldgArgs);

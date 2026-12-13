@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=30';
+import { RailMap3D } from './view3d.js?v=31';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
@@ -132,6 +132,7 @@ let dpr = 1;
 
 const layers = {
   terrain: true,
+  buildings: true,
   mtr: true,
   trains: true,
   trainCars: true,
@@ -3715,7 +3716,7 @@ document.getElementById('btn-clear-measure').onclick = () => {
 routeFilter.addEventListener('input', renderRouteList);
 
 for (const [id, key] of [
-  ['t-terrain', 'terrain'], ['t-mtr', 'mtr'], ['t-trains', 'trains'], ['t-train-cars', 'trainCars'], ['t-players', 'players'],
+  ['t-terrain', 'terrain'], ['t-buildings', 'buildings'], ['t-mtr', 'mtr'], ['t-trains', 'trains'], ['t-train-cars', 'trainCars'], ['t-players', 'players'],
   ['t-depth', 'depth'], ['t-routes', 'routes'],
   ['t-create', 'create'], ['t-create-st', 'createSt'],
   ['t-ftb', 'ftb'], ['t-labels', 'labels'], ['t-grid', 'grid'],
