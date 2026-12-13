@@ -559,6 +559,15 @@ def build_one_region(job):
     out_glass = []
     built_chunks = 0
 
+    # Load 64x64 pure-natural-ground heightmap if available (so tall roofs NEVER inflate y_floor!)
+    nat_hm = None
+    hm_p = os.path.join(out_dir, "hm", str(rx), f"{rz}.bin")
+    if os.path.isfile(hm_p) and os.path.getsize(hm_p) == 8192:
+        try:
+            nat_hm = struct.unpack("<4096h", open(hm_p, "rb").read())
+        except Exception:
+            nat_hm = None
+
     for idx in range(1024):
         loc = struct.unpack_from(">I", data, idx * 4)[0]
         if loc == 0:
@@ -597,15 +606,24 @@ def build_one_region(job):
         if not is_important and inhabited < 300 and any(r in VANILLA_WORLDGEN_STRUCTS for r in struct_refs):
             continue
 
-        min_surf = decode_min_surface(hm_ws)
-        if st_y is not None:
-            y_floor = min(st_y - 6, min_surf - 3)
-        elif rl_y is not None:
-            y_floor = min(max(-16, rl_y - 8), min_surf - 3)
-        elif is_ftb:
-            y_floor = min(40, min_surf - 3)
+        # Determine y_floor from pure natural ground (NOT building roof!) and take the LOWEST across all masks
+        if nat_hm is not None:
+            g0 = nat_hm[(lcz * 2) * 64 + (lcx * 2)]
+            g1 = nat_hm[(lcz * 2) * 64 + (lcx * 2 + 1)]
+            g2 = nat_hm[(lcz * 2 + 1) * 64 + (lcx * 2)]
+            g3 = nat_hm[(lcz * 2 + 1) * 64 + (lcx * 2 + 1)]
+            valid_g = [g for g in (g0, g1, g2, g3) if g > -500]
+            nat_ground = min(valid_g) if valid_g else 62
         else:
-            y_floor = max(44, min_surf - 3)
+            nat_ground = min(62, decode_min_surface(hm_ws))
+
+        y_floor = nat_ground - 4
+        if st_y is not None:
+            y_floor = min(y_floor, st_y - 8)
+        if rl_y is not None:
+            y_floor = min(y_floor, max(-32, rl_y - 10))
+        if is_ftb:
+            y_floor = min(y_floor, 20)
 
         vox = {}
         for s in sections:
