@@ -3903,6 +3903,29 @@ if (btnShareM) btnShareM.onclick = () => {
   doShareView();
 };
 
+const helpModal = document.getElementById('help-modal');
+function openHelpModal() {
+  closeContextMenu();
+  layersBar?.classList.remove('open');
+  btnLayersMobile?.classList.remove('active');
+  licenseModal?.classList.add('hidden');
+  helpModal?.classList.remove('hidden');
+}
+function closeHelpModal() {
+  helpModal?.classList.add('hidden');
+}
+const btnHelp = document.getElementById('btn-help');
+if (btnHelp) btnHelp.onclick = openHelpModal;
+const btnHelpM = document.getElementById('btn-help-m');
+if (btnHelpM) btnHelpM.onclick = openHelpModal;
+const btnCloseHelp = document.getElementById('btn-close-help');
+if (btnCloseHelp) btnCloseHelp.onclick = closeHelpModal;
+if (helpModal) {
+  helpModal.addEventListener('click', (e) => {
+    if (e.target === helpModal) closeHelpModal();
+  });
+}
+
 const licenseModal = document.getElementById('license-modal');
 function openLicenseModal() {
   layersBar?.classList.remove('open');
@@ -4104,6 +4127,10 @@ window.addEventListener('keydown', (e) => {
     closeContextMenu();
     return;
   }
+  if (helpModal && !helpModal.classList.contains('hidden')) {
+    if (e.key === 'Escape' || e.key === '?') closeHelpModal();
+    return;
+  }
   if (licenseModal && !licenseModal.classList.contains('hidden')) {
     if (e.key === 'Escape') closeLicenseModal();
     return;
@@ -4111,6 +4138,11 @@ window.addEventListener('keydown', (e) => {
   const activeTag = document.activeElement?.tagName;
   if (activeTag === 'INPUT' || activeTag === 'SELECT' || activeTag === 'TEXTAREA') {
     if (e.key === 'Escape') { document.activeElement.blur(); searchResults.classList.add('hidden'); }
+    return;
+  }
+  if (e.key === '?') {
+    e.preventDefault();
+    openHelpModal();
     return;
   }
   if (mapPickTarget && e.key === 'Escape') {
