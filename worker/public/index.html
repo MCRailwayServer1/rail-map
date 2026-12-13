@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Rail Map</title>
-  <link rel="stylesheet" href="/style.css?v=25">
+  <link rel="stylesheet" href="/style.css?v=26">
 </head>
 <body>
   <div id="app">
@@ -136,6 +136,10 @@
           <div id="scale-line" class="scale-line" style="width:80px"><span class="scale-mid"></span></div>
         </div>
         <div id="hud-coords" class="hud-text">読込中...</div>
+        <div id="pin-chip" class="pin-chip hidden">
+          <button id="btn-pin-jump" class="pin-chip-jump" title="ピンの座標へ移動">📍 0, 0</button>
+          <button id="btn-pin-clear" class="pin-chip-clear" title="ピンを消す">×</button>
+        </div>
       </div>
       <div class="legend-inline">
         <span class="leg"><i class="l-surf"></i>MTR</span>
@@ -268,6 +272,6 @@ SOFTWARE.</pre>
 
     <div id="toast" class="toast hidden"></div>
   </div>
-  <script type="module" src="/app.js?v=29"></script>
+  <script type="module" src="/app.js?v=30"></script>
 </body>
 </html>

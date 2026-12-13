@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=29';
+import { RailMap3D } from './view3d.js?v=30';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
@@ -28,6 +28,9 @@ const followBannerEl = document.getElementById('follow-banner');
 const followBannerInfoBtn = document.getElementById('follow-banner-info');
 const followBannerTextEl = document.getElementById('follow-banner-text');
 const btnUnfollow = document.getElementById('btn-unfollow');
+const pinChipEl = document.getElementById('pin-chip');
+const btnPinJump = document.getElementById('btn-pin-jump');
+const btnPinClear = document.getElementById('btn-pin-clear');
 
 const sidePanel = document.getElementById('side-panel');
 const tabInfo = document.getElementById('tab-info');
@@ -104,6 +107,8 @@ let liveAnimTimer = 0;
 let liveFreshTimer = 0;
 let selectedTrainUid = null; // currently inspected live train in JR East view
 let followTrainUid = null;   // camera auto-follow target train uid
+let lastFollowPerf = 0;      // previous frame timestamp for smooth 60-120fps follow damping
+let coordPin = null;         // { x, z, y } placed on coordinate jump
 let trainFilterText = '';    // filter text inside running trains list
 let trainUiTimer = 0;
 
@@ -1297,6 +1302,38 @@ function frame() {
   dirty = false;
   if (view3d && view3d.active) return;
 
+  const nowPerf = performance.now();
+  // Compute live trains & smoothly track follow target BEFORE drawing terrain/rails (0-frame lag!)
+  if (layers.trains && liveSnapshot?.ok) {
+    liveTrainsCache = computeLiveTrains(nowPerf);
+    if (followTrainUid) {
+      const ftr = liveTrainsCache.find((t) => t.uid === followTrainUid);
+      if (ftr) {
+        const dtSec = lastFollowPerf ? Math.min(0.1, Math.max(0.001, (nowPerf - lastFollowPerf) / 1000)) : 1;
+        lastFollowPerf = nowPerf;
+        const distErr = Math.hypot(ftr.x - camX, ftr.z - camZ);
+        if (distErr > 450 || dtSec >= 0.5) {
+          camX = ftr.x;
+          camZ = ftr.z;
+        } else {
+          const alpha = 1 - Math.exp(-dtSec * 14);
+          camX += (ftr.x - camX) * alpha;
+          camZ += (ftr.z - camZ) * alpha;
+        }
+        updateFollowBanner(ftr);
+      } else {
+        setFollowTrain(null);
+      }
+    } else {
+      lastFollowPerf = 0;
+      if (_lastFollowBannerSig) updateFollowBanner(null);
+    }
+  } else {
+    liveTrainsCache = [];
+    lastFollowPerf = 0;
+    if (_lastFollowBannerSig) updateFollowBanner(null);
+  }
+
   updateScaleBar(scale, false);
   updateCompass(0, false);
 
@@ -1621,21 +1658,8 @@ function frame() {
       }
     }
 
-  // 10. Live MTR Trains (real-scale articulated multi-car consists OR directional icons!)
-  if (layers.trains && liveSnapshot?.ok) {
-    liveTrainsCache = computeLiveTrains(performance.now());
-    if (followTrainUid) {
-      const ftr = liveTrainsCache.find((t) => t.uid === followTrainUid);
-      if (ftr) {
-        camX = ftr.x;
-        camZ = ftr.z;
-        updateFollowBanner(ftr);
-      } else {
-        setFollowTrain(null);
-      }
-    } else if (_lastFollowBannerSig) {
-      updateFollowBanner(null);
-    }
+  // 10. Live MTR Trains (already computed at top of frame for zero-lag follow camera!)
+  if (layers.trains && liveTrainsCache.length > 0) {
     const capLen = Math.max(5.5, Math.min(11, 8 * Math.sqrt(Math.max(0.15, scale))));
     const capW = Math.max(3.2, Math.min(5.5, capLen * 0.52));
     const carBodyW = Math.max(3.8, Math.min(10, 3.4 * scale));
@@ -1759,6 +1783,63 @@ function frame() {
       ctx.fillStyle = '#dcfce7';
       ctx.fillText(pl.name, lx + 6, ly + 12);
     }
+  }
+
+  // 12. Coordinate Jump Pin (teardrop marker + crisp monospace label, zero measureText!)
+  if (coordPin) {
+    const px = w2sX(coordPin.x);
+    const py = w2sZ(coordPin.z);
+    if (px >= -180 && px <= viewW + 180 && py >= -80 && py <= viewH + 80) {
+      // Soft ground halo
+      ctx.beginPath();
+      ctx.arc(px, py, 10, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.25)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(px, py, 3, 0, Math.PI * 2);
+      ctx.fillStyle = '#fef2f2';
+      ctx.fill();
+
+      // Classic teardrop pin anchored at (px, py)
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.bezierCurveTo(-9, -11, -11, -22, 0, -25);
+      ctx.bezierCurveTo(11, -22, 9, -11, 0, 0);
+      ctx.closePath();
+      ctx.fillStyle = '#ef4444';
+      ctx.fill();
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = '#450a0a';
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, -16, 3.6, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.restore();
+
+      const lbl = coordPin.y !== null
+        ? `X=${coordPin.x}, Y=${coordPin.y}, Z=${coordPin.z}`
+        : `X=${coordPin.x}, Z=${coordPin.z}`;
+      const lw = Math.ceil(lbl.length * 6.4) + 12;
+      const lx = Math.round(px - lw * 0.5);
+      const ly = Math.round(py - 46);
+      ctx.font = 'bold 10.5px ui-monospace, monospace';
+      ctx.fillStyle = 'rgba(69, 10, 10, 0.92)';
+      ctx.fillRect(lx, ly, lw, 17);
+      ctx.strokeStyle = 'rgba(248, 113, 113, 0.85)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(lx + 0.5, ly + 0.5, lw - 1, 16);
+      ctx.fillStyle = '#fef2f2';
+      ctx.fillText(lbl, lx + 6, ly + 12);
+    }
+  }
+
+  // Native 60-120fps VSync loop while actively following a train!
+  if (followTrainUid && !document.hidden) {
+    dirty = true;
+    rafId = requestAnimationFrame(frame);
   }
 }
 
@@ -3159,15 +3240,32 @@ function setFollowTrain(uid, trObj = null, notify = false) {
   const prev = followTrainUid;
   followTrainUid = uid || null;
   if (followTrainUid) {
+    lastFollowPerf = 0;
     const tr = trObj || liveTrainsCache.find((t) => t.uid === followTrainUid) || null;
     updateFollowBanner(tr);
   } else {
+    lastFollowPerf = 0;
     updateFollowBanner(null);
     if (prev && notify) showToast('追尾を解除しました');
     if (prev && sidePanel && !sidePanel.classList.contains('hidden') && !tabTrains?.classList.contains('hidden')) {
       renderTrainTab();
     }
   }
+}
+
+function setCoordPin(pin) {
+  coordPin = pin ? { x: pin.x, z: pin.z, y: Number.isFinite(pin.y) ? pin.y : null } : null;
+  if (pinChipEl && btnPinJump) {
+    if (coordPin) {
+      btnPinJump.textContent = coordPin.y !== null
+        ? `📍 ${coordPin.x}, ${coordPin.y}, ${coordPin.z}`
+        : `📍 ${coordPin.x}, ${coordPin.z}`;
+      pinChipEl.classList.remove('hidden');
+    } else {
+      pinChipEl.classList.add('hidden');
+    }
+  }
+  scheduleRender();
 }
 
 function syncTopbarHeight() {
@@ -3442,6 +3540,7 @@ function ensureView3d() {
         trains,
         players: (layers.players && fresh) ? livePlayersCache : [],
         followTrain,
+        coordPin,
       };
     });
     view3d.setLayers(layers);
@@ -3563,6 +3662,20 @@ if (followBannerInfoBtn) {
     }
   };
 }
+if (btnPinJump) {
+  btnPinJump.onclick = () => {
+    if (!coordPin) return;
+    setFollowTrain(null);
+    focusWorld(coordPin.x, coordPin.z, { y: coordPin.y ?? undefined, minScale: 1.0, dist3d: 260 });
+    scheduleRender();
+  };
+}
+if (btnPinClear) {
+  btnPinClear.onclick = () => {
+    setCoordPin(null);
+    showToast('座標ピンを消去しました');
+  };
+}
 document.querySelectorAll('.js-logout').forEach((el) => {
   el.addEventListener('click', (e) => {
     if (!window.confirm('マップからログアウトしますか？')) {
@@ -3656,11 +3769,19 @@ window.addEventListener('keydown', (e) => {
 // Universal Search (Stations + Routes + Live Trains + Online Players + Coordinates)
 let currentSearchActions = [];
 function parseCoordQuery(raw) {
-  const m = raw.match(/^\s*(?:x\s*=?\s*)?(-?\d+)\s*[,\s]\s*(?:z\s*=?\s*)?(-?\d+)\s*$/i);
-  if (!m) return null;
-  const x = Number(m[1]), z = Number(m[2]);
+  // Supports "X Z", "X, Z", "x=X z=Z" AND 3-value Minecraft coords "X Y Z", "x=X y=Y z=Z"
+  const m3 = raw.match(/^\s*(?:x\s*=?\s*)?(-?\d+)\s*[,\s]\s*(?:y\s*=?\s*)?(-?\d+)\s*[,\s]\s*(?:z\s*=?\s*)?(-?\d+)\s*$/i);
+  if (m3) {
+    const x = Number(m3[1]), y = Number(m3[2]), z = Number(m3[3]);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) && Math.abs(x) <= 100000 && Math.abs(z) <= 100000 && y >= -128 && y <= 512) {
+      return { x, y, z };
+    }
+  }
+  const m2 = raw.match(/^\s*(?:x\s*=?\s*)?(-?\d+)\s*[,\s]\s*(?:z\s*=?\s*)?(-?\d+)\s*$/i);
+  if (!m2) return null;
+  const x = Number(m2[1]), z = Number(m2[2]);
   if (!Number.isFinite(x) || !Number.isFinite(z) || Math.abs(x) > 100000 || Math.abs(z) > 100000) return null;
-  return { x, z };
+  return { x, y: null, z };
 }
 
 function updateSearchDropdown() {
@@ -3675,19 +3796,21 @@ function updateSearchDropdown() {
   const actions = [];
   const sections = [];
 
-  // 1. Coordinate Jump ("1200, -450" or "x=1200 z=-450")
+  // 1. Coordinate Jump ("1200, -450", "x=1200 z=-450", or "1200 70 -450") -> places pin!
   const coord = parseCoordQuery(raw);
   if (coord) {
     const idx = actions.length;
+    const coordLabel = coord.y !== null ? `X=${coord.x}, Y=${coord.y}, Z=${coord.z}` : `X=${coord.x}, Z=${coord.z}`;
     actions.push(() => {
       setFollowTrain(null);
-      focusWorld(coord.x, coord.z, { minScale: 1.0, dist3d: 260 });
+      setCoordPin(coord);
+      focusWorld(coord.x, coord.z, { y: coord.y ?? undefined, minScale: 1.0, dist3d: 260 });
       scheduleRender();
-      showToast(`座標へ移動: X=${coord.x}, Z=${coord.z}`);
+      showToast(`📍 ピン設置: ${coordLabel}`);
     });
     sections.push({
-      title: '座標ジャンプ',
-      html: `<div class="dd-item" data-sidx="${idx}"><span class="dd-left"><span class="tag-coord">座標</span><span class="dd-name">X=${coord.x}, Z=${coord.z} へ移動</span></span><span class="dd-coord">r.${coord.x >> 9}.${coord.z >> 9}</span></div>`,
+      title: '座標ジャンプ（ピン設置）',
+      html: `<div class="dd-item" data-sidx="${idx}"><span class="dd-left"><span class="tag-coord">座標</span><span class="dd-name">📍 ${coordLabel} へ移動</span></span><span class="dd-coord">r.${coord.x >> 9}.${coord.z >> 9}</span></div>`,
     });
   }
 

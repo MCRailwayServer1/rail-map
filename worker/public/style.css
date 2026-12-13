@@ -951,6 +951,47 @@ html, body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.pin-chip {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 7px;
+  background: rgba(69, 10, 10, 0.88);
+  border: 1px solid rgba(248, 113, 113, 0.65);
+  color: #fecaca;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+  backdrop-filter: blur(8px);
+}
+.pin-chip.hidden { display: none; }
+.pin-chip-jump {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 2px 3px;
+  cursor: pointer;
+}
+.pin-chip-jump:hover { color: #ffffff; text-decoration: underline; }
+.pin-chip-clear {
+  border: none;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fca5a5;
+  border-radius: 4px;
+  width: 18px;
+  height: 18px;
+  line-height: 16px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+}
+.pin-chip-clear:hover { background: rgba(239, 68, 68, 0.85); color: #ffffff; }
 .legend-inline { display: flex; gap: 10px; color: #c9d1d9; flex-wrap: wrap; }
 .leg { display: inline-flex; align-items: center; gap: 5px; }
 .l-surf { display: inline-block; width: 14px; height: 3px; background: #38bdf8; border-radius: 2px; }

@@ -188,6 +188,7 @@ export class RailMap3D {
     this.pickMode = false;
     this.liveProvider = null;
     this.liveTimer = 0;
+    this._lastFollowPerf = 0;
 
     this.active = false;
     this.dirty = true;
@@ -751,11 +752,26 @@ export class RailMap3D {
 
     const liveData = this.liveProvider ? this.liveProvider() : null;
     if (liveData?.followTrain) {
-      this.targetX = liveData.followTrain.x;
-      this.targetZ = liveData.followTrain.z;
-      if (Number.isFinite(liveData.followTrain.y)) {
-        this.targetY = liveData.followTrain.y;
+      const nowPerf = performance.now();
+      const dtSec = this._lastFollowPerf ? Math.min(0.1, Math.max(0.001, (nowPerf - this._lastFollowPerf) / 1000)) : 1;
+      this._lastFollowPerf = nowPerf;
+      const ft = liveData.followTrain;
+      const err = Math.hypot(ft.x - this.targetX, ft.z - this.targetZ);
+      if (err > 450 || dtSec >= 0.5) {
+        this.targetX = ft.x;
+        this.targetZ = ft.z;
+        if (Number.isFinite(ft.y)) this.targetY = ft.y;
+      } else {
+        const a = 1 - Math.exp(-dtSec * 12);
+        this.targetX += (ft.x - this.targetX) * a;
+        this.targetZ += (ft.z - this.targetZ) * a;
+        if (Number.isFinite(ft.y)) {
+          const ay = 1 - Math.exp(-dtSec * 7);
+          this.targetY += (ft.y - this.targetY) * ay;
+        }
       }
+    } else {
+      this._lastFollowPerf = 0;
     }
 
     // Camera in local coordinates centered at (targetX, 0, targetZ) for crisp float32 precision!
@@ -908,9 +924,14 @@ export class RailMap3D {
       drawRails();
     }
 
-    // 3. Project Station Pins & Labels + Live Players onto crisp Retina 2D overlay
+    // 3. Project Station Pins & Labels + Live Players + Coordinate Pin onto crisp Retina 2D overlay
     this._drawStationLabels(mvp);
     this._drawLiveOverlay(mvp, liveData);
+
+    // Native 60-120fps VSync loop while actively following a train in 3D!
+    if (liveData?.followTrain && !document.hidden) {
+      this.scheduleRender();
+    }
   }
 
   _hexToRgb(hex) {
@@ -1058,47 +1079,97 @@ export class RailMap3D {
       }
     }
 
-    if (!live.players || live.players.length === 0) return;
-    c.font = 'bold 11px system-ui, sans-serif';
-    for (const pl of live.players) {
-      const groundY = this.sampleTerrainY(pl.x, pl.z);
-      const stObj = pl.stationId ? this.stationByHex.get(pl.stationId) : null;
-      let py = groundY !== null ? groundY : (stObj ? stObj.cy : 68);
-      // If inside an underground station, place player at station elevation instead of roof!
-      if (stObj && groundY !== null && stObj.cy < groundY - 6) {
-        py = stObj.cy;
-      }
-      const pGround = project(pl.x, py, pl.z);
-      const pTop = project(pl.x, py + 8, pl.z);
-      if (!pTop) continue;
-      if (pGround) {
+    if (live.players && live.players.length > 0) {
+      c.font = 'bold 11px system-ui, sans-serif';
+      for (const pl of live.players) {
+        const groundY = this.sampleTerrainY(pl.x, pl.z);
+        const stObj = pl.stationId ? this.stationByHex.get(pl.stationId) : null;
+        let py = groundY !== null ? groundY : (stObj ? stObj.cy : 68);
+        // If inside an underground station, place player at station elevation instead of roof!
+        if (stObj && groundY !== null && stObj.cy < groundY - 6) {
+          py = stObj.cy;
+        }
+        const pGround = project(pl.x, py, pl.z);
+        const pTop = project(pl.x, py + 8, pl.z);
+        if (!pTop) continue;
+        if (pGround) {
+          c.beginPath();
+          c.moveTo(pGround.sx, pGround.sy);
+          c.lineTo(pTop.sx, pTop.sy);
+          c.strokeStyle = 'rgba(74, 222, 128, 0.85)';
+          c.lineWidth = 2;
+          c.stroke();
+          c.beginPath();
+          c.arc(pGround.sx, pGround.sy, 3, 0, Math.PI * 2);
+          c.fillStyle = 'rgba(74, 222, 128, 0.65)';
+          c.fill();
+        }
         c.beginPath();
-        c.moveTo(pGround.sx, pGround.sy);
-        c.lineTo(pTop.sx, pTop.sy);
-        c.strokeStyle = 'rgba(74, 222, 128, 0.85)';
+        c.arc(pTop.sx, pTop.sy, 5.5, 0, Math.PI * 2);
+        c.fillStyle = '#22c55e';
+        c.fill();
         c.lineWidth = 2;
+        c.strokeStyle = '#052e16';
+        c.stroke();
+        const label = pl.name || 'Player';
+        const lw = label.length * 7 + 12;
+        c.fillStyle = 'rgba(5, 46, 22, 0.90)';
+        c.fillRect(pTop.sx + 7, pTop.sy - 8, lw, 16);
+        c.strokeStyle = 'rgba(74, 222, 128, 0.7)';
+        c.lineWidth = 1;
+        c.strokeRect(pTop.sx + 7, pTop.sy - 8, lw, 16);
+        c.fillStyle = '#dcfce7';
+        c.fillText(label, pTop.sx + 12, pTop.sy + 4);
+      }
+    }
+
+    // Coordinate Jump Pin in 3D (vertical beacon stem + coral teardrop head + coordinate label)
+    if (live.coordPin) {
+      const pin = live.coordPin;
+      const groundY = this.sampleTerrainY(pin.x, pin.z);
+      const baseY = Number.isFinite(pin.y) ? pin.y : (groundY !== null ? groundY : 68);
+      const pBase = project(pin.x, baseY, pin.z);
+      const pTop = project(pin.x, baseY + 18, pin.z);
+      if (pTop) {
+        if (pBase) {
+          c.beginPath();
+          c.moveTo(pBase.sx, pBase.sy);
+          c.lineTo(pTop.sx, pTop.sy);
+          c.strokeStyle = 'rgba(248, 113, 113, 0.92)';
+          c.lineWidth = 2.4;
+          c.stroke();
+          c.beginPath();
+          c.arc(pBase.sx, pBase.sy, 4, 0, Math.PI * 2);
+          c.fillStyle = 'rgba(239, 68, 68, 0.75)';
+          c.fill();
+        }
+        c.beginPath();
+        c.arc(pTop.sx, pTop.sy, 6.5, 0, Math.PI * 2);
+        c.fillStyle = '#ef4444';
+        c.fill();
+        c.lineWidth = 2;
+        c.strokeStyle = '#450a0a';
         c.stroke();
         c.beginPath();
-        c.arc(pGround.sx, pGround.sy, 3, 0, Math.PI * 2);
-        c.fillStyle = 'rgba(74, 222, 128, 0.65)';
+        c.arc(pTop.sx, pTop.sy, 2.4, 0, Math.PI * 2);
+        c.fillStyle = '#ffffff';
         c.fill();
+
+        const lbl = Number.isFinite(pin.y)
+          ? `X=${pin.x}, Y=${pin.y}, Z=${pin.z}`
+          : `X=${pin.x}, Z=${pin.z}`;
+        const lw = Math.ceil(lbl.length * 6.4) + 12;
+        const lx = Math.round(pTop.sx + 9);
+        const ly = Math.round(pTop.sy - 9);
+        c.font = 'bold 10.5px ui-monospace, monospace';
+        c.fillStyle = 'rgba(69, 10, 10, 0.92)';
+        c.fillRect(lx, ly, lw, 17);
+        c.strokeStyle = 'rgba(248, 113, 113, 0.85)';
+        c.lineWidth = 1;
+        c.strokeRect(lx + 0.5, ly + 0.5, lw - 1, 16);
+        c.fillStyle = '#fef2f2';
+        c.fillText(lbl, lx + 6, ly + 12);
       }
-      c.beginPath();
-      c.arc(pTop.sx, pTop.sy, 5.5, 0, Math.PI * 2);
-      c.fillStyle = '#22c55e';
-      c.fill();
-      c.lineWidth = 2;
-      c.strokeStyle = '#052e16';
-      c.stroke();
-      const label = pl.name || 'Player';
-      const lw = label.length * 7 + 12;
-      c.fillStyle = 'rgba(5, 46, 22, 0.90)';
-      c.fillRect(pTop.sx + 7, pTop.sy - 8, lw, 16);
-      c.strokeStyle = 'rgba(74, 222, 128, 0.7)';
-      c.lineWidth = 1;
-      c.strokeRect(pTop.sx + 7, pTop.sy - 8, lw, 16);
-      c.fillStyle = '#dcfce7';
-      c.fillText(label, pTop.sx + 12, pTop.sy + 4);
     }
   }
 
