@@ -179,6 +179,7 @@ export class RailMap3D {
     this.showTerrain = true;
     this.showBuildings = true;
     this.showMtr = true;
+    this.showRoutes = false;
     this.showCreate = true;
     this.showCreateSt = true;
     this.showLabels = true;
@@ -202,6 +203,8 @@ export class RailMap3D {
     this.railVbo = null;
     this.railVertCount = 0;
     this.mtrRailVertCount = 0;
+    this.routeRailVbo = null;
+    this.routeRailVertCount = 0;
     this.highlightVbo = gl.createBuffer();
     this.highlightVertCount = 0;
     this.trainVbo = gl.createBuffer();
@@ -362,6 +365,58 @@ export class RailMap3D {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.pillarVbo);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pillars), gl.STATIC_DRAW);
     this.pillarVertCount = pillars.length / 6;
+
+    // Build 3D MTR route-colored ribbons (for 路線色 toggle in 3D!)
+    const routes = overlay.routes || [];
+    let rtSegs = 0;
+    for (let ri = 0; ri < routes.length; ri++) {
+      const pts = routes[ri].pts;
+      if (pts && pts.length >= 2) rtSegs += pts.length - 1;
+    }
+    const rData = new Float32Array(rtSegs * 12 * 6);
+    let rOff = 0;
+    const putR = (x, y, z, cr_, cg_, cb_) => {
+      rData[rOff++] = x; rData[rOff++] = y; rData[rOff++] = z;
+      rData[rOff++] = cr_; rData[rOff++] = cg_; rData[rOff++] = cb_;
+    };
+    for (let ri = 0; ri < routes.length; ri++) {
+      const rt = routes[ri];
+      const pts = rt.pts;
+      if (!pts || pts.length < 2) continue;
+      const [rr, rg, rb] = this._hexToRgb(rt.color || '#38bdf8');
+      const halfW = 1.95;
+      // Tiny per-route vertical stagger prevents shared-corridor Z-fighting
+      const lift = 1.48 + (ri % 7) * 0.04;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i], b = pts[i + 1];
+        const x1 = a[0], z1 = a[1], y1 = Number.isFinite(a[2]) ? a[2] : 64;
+        const x2 = b[0], z2 = b[1], y2 = Number.isFinite(b[2]) ? b[2] : 64;
+        const dx = x2 - x1, dz = z2 - z1;
+        const len = Math.hypot(dx, dz);
+        if (len < 0.05) continue;
+        const nx = (-dz / len) * halfW, nz = (dx / len) * halfW;
+        const nx2 = nx * 1.38, nz2 = nz * 1.38;
+        const ay = y1 + lift, by = y2 + lift;
+        const ayD = ay - 0.25, byD = by - 0.25;
+        putR(x1 - nx2, ayD, z1 - nz2, 0.05, 0.07, 0.10);
+        putR(x1 + nx2, ayD, z1 + nz2, 0.05, 0.07, 0.10);
+        putR(x2 + nx2, byD, z2 + nz2, 0.05, 0.07, 0.10);
+        putR(x1 - nx2, ayD, z1 - nz2, 0.05, 0.07, 0.10);
+        putR(x2 + nx2, byD, z2 + nz2, 0.05, 0.07, 0.10);
+        putR(x2 - nx2, byD, z2 - nz2, 0.05, 0.07, 0.10);
+        putR(x1 - nx, ay, z1 - nz, rr, rg, rb);
+        putR(x1 + nx, ay, z1 + nz, rr, rg, rb);
+        putR(x2 + nx, by, z2 + nz, rr, rg, rb);
+        putR(x1 - nx, ay, z1 - nz, rr, rg, rb);
+        putR(x2 + nx, by, z2 + nz, rr, rg, rb);
+        putR(x2 - nx, by, z2 - nz, rr, rg, rb);
+      }
+    }
+    if (this.routeRailVbo) gl.deleteBuffer(this.routeRailVbo);
+    this.routeRailVbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.routeRailVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, rData.subarray(0, rOff), gl.STATIC_DRAW);
+    this.routeRailVertCount = rOff / 6;
 
     // Build reusable sea-level reference grid (local around origin, 2000x2000 every 64 blocks)
     const gVerts = [];
@@ -834,6 +889,7 @@ export class RailMap3D {
     this.showTerrain = ly.terrain !== false;
     this.showBuildings = ly.buildings !== false;
     this.showMtr = ly.mtr !== false;
+    this.showRoutes = !!ly.routes;
     this.showCreate = ly.create !== false;
     this.showCreateSt = ly.createSt !== false;
     this.showLabels = ly.labels !== false;
@@ -857,6 +913,80 @@ export class RailMap3D {
   setPickMode(active) {
     this.pickMode = !!active;
     this.glCanvas.classList.toggle('pick-mode', this.pickMode);
+  }
+
+  getCameraState() {
+    return {
+      x: this.targetX,
+      y: this.targetY,
+      z: this.targetZ,
+      dist: this.dist,
+      yaw: this.yaw,
+      pitch: this.pitch,
+      yExag: this.yExag,
+      terrainAlpha: this.terrainAlpha,
+    };
+  }
+
+  setCameraState(st) {
+    if (!st) return;
+    if (Number.isFinite(st.x)) this.targetX = st.x;
+    if (Number.isFinite(st.y)) this.targetY = st.y;
+    if (Number.isFinite(st.z)) this.targetZ = st.z;
+    if (Number.isFinite(st.dist)) this.dist = Math.max(40, Math.min(5000, st.dist));
+    if (Number.isFinite(st.yaw)) this.yaw = st.yaw;
+    if (Number.isFinite(st.pitch)) this.pitch = Math.max(0.08, Math.min(1.48, st.pitch));
+    if (Number.isFinite(st.yExag)) this.yExag = Math.max(1, Math.min(3, st.yExag));
+    if (Number.isFinite(st.terrainAlpha)) this.terrainAlpha = Math.max(0, Math.min(1, st.terrainAlpha));
+    this.scheduleRender();
+  }
+
+  _pickWorldAt(clientX, clientY) {
+    const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
+    const ex = Math.sin(this.yaw) * cp * this.dist;
+    const ey = sp * this.dist;
+    const ez = Math.cos(this.yaw) * cp * this.dist;
+    const tyLocal = (this.targetY - 63.0) * this.yExag;
+    // Camera eye in local space: (ex, ey + tyLocal, ez), looking at (0, tyLocal, 0)
+    let fx = -ex, fy = -ey, fz = -ez;
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    fx /= fl; fy /= fl; fz /= fl;
+    // right = normalize(cross(forward, up(0,1,0))) = normalize(-fz, 0, fx)
+    let rx = -fz, ry = 0, rz = fx;
+    const rl = Math.hypot(rx, rz) || 1;
+    rx /= rl; rz /= rl;
+    // camUp = cross(right, forward)
+    const ux = ry * fz - rz * fy;
+    const uy = rz * fx - rx * fz;
+    const uz = rx * fy - ry * fx;
+
+    const ndcX = (clientX / Math.max(1, this.viewW)) * 2 - 1;
+    const ndcY = 1 - (clientY / Math.max(1, this.viewH)) * 2;
+    const tanHalf = Math.tan(Math.PI / 7.6);
+    const aspect = this.viewW / Math.max(1, this.viewH);
+    let dx = fx + rx * (ndcX * aspect * tanHalf) + ux * (ndcY * tanHalf);
+    let dy = fy + ry * (ndcX * aspect * tanHalf) + uy * (ndcY * tanHalf);
+    let dz = fz + rz * (ndcX * aspect * tanHalf) + uz * (ndcY * tanHalf);
+    const dl = Math.hypot(dx, dy, dz) || 1;
+    dx /= dl; dy /= dl; dz /= dl;
+
+    const eyeY = ey + tyLocal;
+    if (Math.abs(dy) < 1e-4) return null;
+    // Initial intersection with targetY plane, then refine against heightmap terrain
+    let t = (tyLocal - eyeY) / dy;
+    if (t <= 0 || t > 12000) return null;
+    for (let iter = 0; iter < 5; iter++) {
+      const wx = this.targetX + ex + dx * t;
+      const wz = this.targetZ + ez + dz * t;
+      const gy = this.sampleTerrainY(wx, wz);
+      const planeY = ((gy !== null ? gy : this.targetY) - 63.0) * this.yExag;
+      const nt = (planeY - eyeY) / dy;
+      if (nt > 0 && nt < 12000) t = t * 0.4 + nt * 0.6;
+    }
+    const wx = Math.round(this.targetX + ex + dx * t);
+    const wz = Math.round(this.targetZ + ez + dz * t);
+    const gy = this.sampleTerrainY(wx, wz);
+    return { x: wx, y: gy !== null ? Math.round(gy) : Math.round(this.targetY), z: wz };
   }
 
   focusOn(x, z, y = null, maxDist = null) {
@@ -1101,6 +1231,16 @@ export class RailMap3D {
         if (this.showCreate && crRails > 0) {
           gl.drawArrays(gl.TRIANGLES, this.mtrRailVertCount, crRails);
         }
+      }
+
+      if (this.showRoutes && this.routeRailVbo && this.routeRailVertCount > 0) {
+        gl.uniform1f(this.railLoc.uAlpha, 1.0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.routeRailVbo);
+        gl.enableVertexAttribArray(this.railLoc.aPos);
+        gl.enableVertexAttribArray(this.railLoc.aCol);
+        gl.vertexAttribPointer(this.railLoc.aPos, 3, gl.FLOAT, false, 24, 0);
+        gl.vertexAttribPointer(this.railLoc.aCol, 3, gl.FLOAT, false, 24, 12);
+        gl.drawArrays(gl.TRIANGLES, 0, this.routeRailVertCount);
       }
 
       if (this.highlightVbo && this.highlightVertCount > 0) {
@@ -1426,14 +1566,61 @@ export class RailMap3D {
       }
     }
 
-    // Coordinate Jump Pin in 3D (vertical beacon stem + coral teardrop head + coordinate label)
-    if (live.coordPin) {
-      const pin = live.coordPin;
-      const groundY = this.sampleTerrainY(pin.x, pin.z);
-      const baseY = Number.isFinite(pin.y) ? pin.y : (groundY !== null ? groundY : 68);
-      const pBase = project(pin.x, baseY, pin.z);
-      const pTop = project(pin.x, baseY + 18, pin.z);
-      if (pTop) {
+    // Coordinate Pins + Straight-Line Distance Connectors in 3D
+    const pins = Array.isArray(live.coordPins) ? live.coordPins : [];
+    if (pins.length > 0) {
+      const projPins = pins.map((pin) => {
+        const groundY = this.sampleTerrainY(pin.x, pin.z);
+        const baseY = Number.isFinite(pin.y) ? pin.y : (groundY !== null ? groundY : 68);
+        return {
+          pin,
+          baseY,
+          pBase: project(pin.x, baseY, pin.z),
+          pTop: project(pin.x, baseY + 18, pin.z),
+        };
+      });
+
+      // Draw dashed straight-line segments & midpoint distance labels between consecutive pins
+      if (projPins.length >= 2) {
+        for (let i = 0; i < projPins.length - 1; i++) {
+          const a = projPins[i], b = projPins[i + 1];
+          const pa = a.pTop || a.pBase;
+          const pb = b.pTop || b.pBase;
+          if (!pa || !pb) continue;
+          c.save();
+          c.setLineDash([6, 4]);
+          c.beginPath();
+          c.moveTo(pa.sx, pa.sy);
+          c.lineTo(pb.sx, pb.sy);
+          c.strokeStyle = 'rgba(15, 23, 42, 0.8)';
+          c.lineWidth = 4;
+          c.stroke();
+          c.strokeStyle = '#f87171';
+          c.lineWidth = 2;
+          c.stroke();
+          c.restore();
+
+          const d2 = Math.hypot(b.pin.x - a.pin.x, b.pin.z - a.pin.z);
+          const dLbl = d2 >= 1000 ? `${(d2 / 1000).toFixed(2)} km` : `${Math.round(d2)} m`;
+          const mx = (pa.sx + pb.sx) * 0.5;
+          const my = (pa.sy + pb.sy) * 0.5;
+          const lw = Math.ceil(dLbl.length * 6.4) + 10;
+          const bx = Math.round(mx - lw * 0.5);
+          const by = Math.round(my - 9);
+          c.font = 'bold 10.5px ui-monospace, monospace';
+          c.fillStyle = 'rgba(69, 10, 10, 0.92)';
+          c.fillRect(bx, by, lw, 17);
+          c.strokeStyle = 'rgba(248, 113, 113, 0.85)';
+          c.lineWidth = 1;
+          c.strokeRect(bx + 0.5, by + 0.5, lw - 1, 16);
+          c.fillStyle = '#fef2f2';
+          c.fillText(dLbl, bx + 5, by + 12);
+        }
+      }
+
+      for (let i = 0; i < projPins.length; i++) {
+        const { pin, pBase, pTop } = projPins[i];
+        if (!pTop) continue;
         if (pBase) {
           c.beginPath();
           c.moveTo(pBase.sx, pBase.sy);
@@ -1447,22 +1634,22 @@ export class RailMap3D {
           c.fill();
         }
         c.beginPath();
-        c.arc(pTop.sx, pTop.sy, 6.5, 0, Math.PI * 2);
+        c.arc(pTop.sx, pTop.sy, 8, 0, Math.PI * 2);
         c.fillStyle = '#ef4444';
         c.fill();
         c.lineWidth = 2;
         c.strokeStyle = '#450a0a';
         c.stroke();
-        c.beginPath();
-        c.arc(pTop.sx, pTop.sy, 2.4, 0, Math.PI * 2);
+        c.font = 'bold 10px ui-monospace, monospace';
         c.fillStyle = '#ffffff';
-        c.fill();
+        const numStr = String(i + 1);
+        c.fillText(numStr, pTop.sx - (numStr.length * 3), pTop.sy + 3.5);
 
         const lbl = Number.isFinite(pin.y)
-          ? `X=${pin.x}, Y=${pin.y}, Z=${pin.z}`
-          : `X=${pin.x}, Z=${pin.z}`;
+          ? `#${i + 1} X=${pin.x}, Y=${pin.y}, Z=${pin.z}`
+          : `#${i + 1} X=${pin.x}, Z=${pin.z}`;
         const lw = Math.ceil(lbl.length * 6.4) + 12;
-        const lx = Math.round(pTop.sx + 9);
+        const lx = Math.round(pTop.sx + 10);
         const ly = Math.round(pTop.sy - 9);
         c.font = 'bold 10.5px ui-monospace, monospace';
         c.fillStyle = 'rgba(69, 10, 10, 0.92)';
@@ -1693,10 +1880,17 @@ export class RailMap3D {
     const endPtr = (e) => {
       if (!ptrs.has(e.pointerId)) return;
       ptrs.delete(e.pointerId);
-      if (ptrs.size === 0 && !dragMoved && e.button === 0) {
-        const hit = this._hitTest(e.clientX, e.clientY);
-        if (hit.st) this.callbacks.onClickStation?.(hit.st);
-        else if (hit.tr) this.callbacks.onClickTrain?.(hit.tr);
+      if (ptrs.size === 0 && !dragMoved) {
+        if (e.button === 0) {
+          const hit = this._hitTest(e.clientX, e.clientY);
+          if (hit.st) this.callbacks.onClickStation?.(hit.st);
+          else if (hit.tr) this.callbacks.onClickTrain?.(hit.tr);
+        } else if (e.button === 2) {
+          const wp = this._pickWorldAt(e.clientX, e.clientY);
+          if (wp) {
+            this.callbacks.onContextMenu?.({ x: wp.x, y: wp.y, z: wp.z, clientX: e.clientX, clientY: e.clientY });
+          }
+        }
       }
       if (ptrs.size < 2) { prevPinch = 0; prevMid = null; }
     };

@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=33';
+import { RailMap3D } from './view3d.js?v=34';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
@@ -30,7 +30,15 @@ const followBannerTextEl = document.getElementById('follow-banner-text');
 const btnUnfollow = document.getElementById('btn-unfollow');
 const pinChipEl = document.getElementById('pin-chip');
 const btnPinJump = document.getElementById('btn-pin-jump');
+const btnPinUndo = document.getElementById('btn-pin-undo');
 const btnPinClear = document.getElementById('btn-pin-clear');
+const ctxMenuEl = document.getElementById('ctx-menu');
+const ctxHeadEl = document.getElementById('ctx-head');
+const ctxPinBtn = document.getElementById('ctx-pin');
+const ctxDelPinBtn = document.getElementById('ctx-del-pin');
+const ctxCopyCoordBtn = document.getElementById('ctx-copy-coord');
+const ctxCopyTpBtn = document.getElementById('ctx-copy-tp');
+const ctxShareSpotBtn = document.getElementById('ctx-share-spot');
 
 const sidePanel = document.getElementById('side-panel');
 const tabInfo = document.getElementById('tab-info');
@@ -108,7 +116,8 @@ let liveFreshTimer = 0;
 let selectedTrainUid = null; // currently inspected live train in JR East view
 let followTrainUid = null;   // camera auto-follow target train uid
 let lastFollowPerf = 0;      // previous frame timestamp for smooth 60-120fps follow damping
-let coordPin = null;         // { x, z, y } placed on coordinate jump
+let coordPins = [];          // [{ x, z, y }] multi-pin coordinates + straight-line distance
+let ctxTarget = null;        // { x, y, z, nearPinIdx } for right-click context menu
 let trainFilterText = '';    // filter text inside running trains list
 let trainUiTimer = 0;
 
@@ -1786,46 +1795,86 @@ function frame() {
     }
   }
 
-  // 12. Coordinate Jump Pin (teardrop marker + crisp monospace label, zero measureText!)
-  if (coordPin) {
-    const px = w2sX(coordPin.x);
-    const py = w2sZ(coordPin.z);
-    if (px >= -180 && px <= viewW + 180 && py >= -80 && py <= viewH + 80) {
-      // Soft ground halo
+  // 12. Multi-Pin Markers & Straight-Line Distance Segments (zero measureText in frame!)
+  if (coordPins.length > 0) {
+    if (coordPins.length >= 2) {
+      ctx.save();
+      ctx.setLineDash([7, 5]);
       ctx.beginPath();
-      ctx.arc(px, py, 10, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(239, 68, 68, 0.25)';
+      for (let i = 0; i < coordPins.length; i++) {
+        const px = w2sX(coordPins[i].x), py = w2sZ(coordPins[i].z);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+      ctx.lineWidth = 4.6;
+      ctx.stroke();
+      ctx.strokeStyle = '#f87171';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+      ctx.restore();
+
+      // Segment midpoint straight-line distance badges
+      ctx.font = 'bold 10.5px ui-monospace, monospace';
+      for (let i = 0; i < coordPins.length - 1; i++) {
+        const a = coordPins[i], b = coordPins[i + 1];
+        const ax = w2sX(a.x), ay = w2sZ(a.z);
+        const bx = w2sX(b.x), by = w2sZ(b.z);
+        const mx = (ax + bx) * 0.5, my = (ay + by) * 0.5;
+        if (mx < -100 || mx > viewW + 100 || my < -40 || my > viewH + 40) continue;
+        const d = Math.hypot(b.x - a.x, b.z - a.z);
+        const dLbl = d >= 1000 ? `${(d / 1000).toFixed(2)} km` : `${Math.round(d)} m`;
+        const lw = Math.ceil(dLbl.length * 6.4) + 10;
+        const lx = Math.round(mx - lw * 0.5);
+        const ly = Math.round(my - 9);
+        ctx.fillStyle = 'rgba(69, 10, 10, 0.92)';
+        ctx.fillRect(lx, ly, lw, 17);
+        ctx.strokeStyle = 'rgba(248, 113, 113, 0.85)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(lx + 0.5, ly + 0.5, lw - 1, 16);
+        ctx.fillStyle = '#fef2f2';
+        ctx.fillText(dLbl, lx + 5, ly + 12);
+      }
+    }
+
+    for (let i = 0; i < coordPins.length; i++) {
+      const pin = coordPins[i];
+      const px = w2sX(pin.x);
+      const py = w2sZ(pin.z);
+      if (px < -180 || px > viewW + 180 || py < -80 || py > viewH + 80) continue;
+
+      ctx.beginPath();
+      ctx.arc(px, py, 9, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
       ctx.fill();
       ctx.beginPath();
-      ctx.arc(px, py, 3, 0, Math.PI * 2);
+      ctx.arc(px, py, 2.8, 0, Math.PI * 2);
       ctx.fillStyle = '#fef2f2';
       ctx.fill();
 
-      // Classic teardrop pin anchored at (px, py)
       ctx.save();
       ctx.translate(px, py);
       ctx.beginPath();
       ctx.moveTo(0, 0);
-      ctx.bezierCurveTo(-9, -11, -11, -22, 0, -25);
-      ctx.bezierCurveTo(11, -22, 9, -11, 0, 0);
+      ctx.bezierCurveTo(-10, -11, -12, -23, 0, -27);
+      ctx.bezierCurveTo(12, -23, 10, -11, 0, 0);
       ctx.closePath();
       ctx.fillStyle = '#ef4444';
       ctx.fill();
       ctx.lineWidth = 1.8;
       ctx.strokeStyle = '#450a0a';
       ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(0, -16, 3.6, 0, Math.PI * 2);
+      ctx.font = 'bold 10px ui-monospace, monospace';
       ctx.fillStyle = '#ffffff';
-      ctx.fill();
+      const nStr = String(i + 1);
+      ctx.fillText(nStr, -nStr.length * 3, -13);
       ctx.restore();
 
-      const lbl = coordPin.y !== null
-        ? `X=${coordPin.x}, Y=${coordPin.y}, Z=${coordPin.z}`
-        : `X=${coordPin.x}, Z=${coordPin.z}`;
+      const lbl = pin.y !== null
+        ? `#${i + 1} X=${pin.x}, Y=${pin.y}, Z=${pin.z}`
+        : `#${i + 1} X=${pin.x}, Z=${pin.z}`;
       const lw = Math.ceil(lbl.length * 6.4) + 12;
       const lx = Math.round(px - lw * 0.5);
-      const ly = Math.round(py - 46);
+      const ly = Math.round(py - 48);
       ctx.font = 'bold 10.5px ui-monospace, monospace';
       ctx.fillStyle = 'rgba(69, 10, 10, 0.92)';
       ctx.fillRect(lx, ly, lw, 17);
@@ -3254,19 +3303,183 @@ function setFollowTrain(uid, trObj = null, notify = false) {
   }
 }
 
-function setCoordPin(pin) {
-  coordPin = pin ? { x: pin.x, z: pin.z, y: Number.isFinite(pin.y) ? pin.y : null } : null;
-  if (pinChipEl && btnPinJump) {
-    if (coordPin) {
-      btnPinJump.textContent = coordPin.y !== null
-        ? `📍 ${coordPin.x}, ${coordPin.y}, ${coordPin.z}`
-        : `📍 ${coordPin.x}, ${coordPin.z}`;
-      pinChipEl.classList.remove('hidden');
-    } else {
-      pinChipEl.classList.add('hidden');
+function totalPinDist() {
+  let sum = 0;
+  for (let i = 0; i < coordPins.length - 1; i++) {
+    sum += Math.hypot(coordPins[i + 1].x - coordPins[i].x, coordPins[i + 1].z - coordPins[i].z);
+  }
+  return sum;
+}
+
+function updatePinChip() {
+  if (!pinChipEl || !btnPinJump) return;
+  if (coordPins.length === 0) {
+    pinChipEl.classList.add('hidden');
+    return;
+  }
+  if (coordPins.length === 1) {
+    const p = coordPins[0];
+    btnPinJump.textContent = p.y !== null
+      ? `📍 #1 (${p.x}, ${p.y}, ${p.z})`
+      : `📍 #1 (${p.x}, ${p.z})`;
+    btnPinUndo?.classList.add('hidden');
+  } else {
+    btnPinJump.textContent = `📍 ピン${coordPins.length}個 | 直線 ${fmtDistShort(totalPinDist())}`;
+    btnPinUndo?.classList.remove('hidden');
+  }
+  pinChipEl.classList.remove('hidden');
+}
+
+function addCoordPin(pin) {
+  if (!pin || !Number.isFinite(pin.x) || !Number.isFinite(pin.z)) return;
+  const x = Math.round(pin.x), z = Math.round(pin.z);
+  const y = Number.isFinite(pin.y) ? Math.round(pin.y) : null;
+  if (coordPins.length >= 24) coordPins.shift();
+  const last = coordPins[coordPins.length - 1];
+  if (last && last.x === x && last.z === z && last.y === y) return;
+  coordPins.push({ x, z, y });
+  updatePinChip();
+  scheduleRender();
+}
+
+function removeCoordPin(idx) {
+  if (idx < 0 || idx >= coordPins.length) return;
+  coordPins.splice(idx, 1);
+  updatePinChip();
+  scheduleRender();
+}
+
+function clearCoordPins() {
+  coordPins = [];
+  updatePinChip();
+  scheduleRender();
+}
+
+function copyText(text, okMsg) {
+  const done = () => showToast(okMsg);
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard.writeText(text).then(done).catch(() => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch {}
+      ta.remove();
+      done();
+    });
+  } else {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch {}
+    ta.remove();
+    done();
+  }
+}
+
+function encodePinsParam(pins) {
+  return pins.map((p) => (p.y !== null ? `${p.x},${p.z},${p.y}` : `${p.x},${p.z}`)).join(';');
+}
+
+function decodePinsParam(str) {
+  if (!str) return [];
+  const out = [];
+  for (const part of str.split(';').slice(0, 24)) {
+    const nums = part.split(',').map(Number);
+    if (nums.length >= 2 && Number.isFinite(nums[0]) && Number.isFinite(nums[1])) {
+      const y = (nums.length >= 3 && Number.isFinite(nums[2])) ? Math.round(nums[2]) : null;
+      out.push({ x: Math.round(nums[0]), z: Math.round(nums[1]), y });
     }
   }
-  scheduleRender();
+  return out;
+}
+
+function buildShareUrl(overrideSpot = null) {
+  const p = new URLSearchParams();
+  if (overrideSpot) {
+    p.set('x', String(Math.round(overrideSpot.x)));
+    p.set('z', String(Math.round(overrideSpot.z)));
+    p.set('s', Math.max(0.8, scale).toFixed(3));
+    const sp = { x: Math.round(overrideSpot.x), z: Math.round(overrideSpot.z), y: Number.isFinite(overrideSpot.y) ? Math.round(overrideSpot.y) : null };
+    p.set('pins', encodePinsParam([sp]));
+  } else if (view3d && view3d.active) {
+    const st = view3d.getCameraState();
+    p.set('v', '3d');
+    p.set('x', String(Math.round(st.x)));
+    p.set('y', String(Math.round(st.y)));
+    p.set('z', String(Math.round(st.z)));
+    p.set('d', String(Math.round(st.dist)));
+    p.set('yaw', st.yaw.toFixed(3));
+    p.set('pitch', st.pitch.toFixed(3));
+    p.set('exag', String(Math.round(st.yExag)));
+    p.set('ta', String(Math.round(st.terrainAlpha * 100)));
+    if (!layers.buildings) p.set('bldg', '0');
+    if (!layers.terrain) p.set('terrain', '0');
+    if (layers.routes) p.set('routes', '1');
+    if (layers.grid) p.set('grid', '1');
+    if (coordPins.length > 0) p.set('pins', encodePinsParam(coordPins));
+  } else {
+    p.set('x', String(Math.round(camX)));
+    p.set('z', String(Math.round(camZ)));
+    p.set('s', scale.toFixed(3));
+    if (layers.routes) p.set('routes', '1');
+    if (layers.grid) p.set('grid', '1');
+    if (!layers.terrain) p.set('terrain', '0');
+    if (coordPins.length > 0) p.set('pins', encodePinsParam(coordPins));
+  }
+  return `${location.origin}${location.pathname}#${p.toString()}`;
+}
+
+function closeContextMenu() {
+  ctxTarget = null;
+  ctxMenuEl?.classList.add('hidden');
+}
+
+function openContextMenu({ x, y = null, z, clientX, clientY }) {
+  if (!ctxMenuEl || !ctxHeadEl) return;
+  let nearPinIdx = -1;
+  if (!(view3d && view3d.active)) {
+    let bestD = 24;
+    for (let i = 0; i < coordPins.length; i++) {
+      const d = Math.hypot(w2sX(coordPins[i].x) - clientX, w2sZ(coordPins[i].z) - clientY);
+      if (d < bestD) { bestD = d; nearPinIdx = i; }
+    }
+  } else {
+    let bestD = 20;
+    for (let i = 0; i < coordPins.length; i++) {
+      const d = Math.hypot(coordPins[i].x - x, coordPins[i].z - z);
+      if (d < bestD) { bestD = d; nearPinIdx = i; }
+    }
+  }
+  ctxTarget = { x: Math.round(x), y: Number.isFinite(y) ? Math.round(y) : null, z: Math.round(z), nearPinIdx };
+  const coordStr = ctxTarget.y !== null
+    ? `X=${ctxTarget.x}, Y=${ctxTarget.y}, Z=${ctxTarget.z}`
+    : `X=${ctxTarget.x}, Z=${ctxTarget.z}`;
+  ctxHeadEl.textContent = `${coordStr} (r.${ctxTarget.x >> 9}.${ctxTarget.z >> 9})`;
+  if (ctxCopyTpBtn) {
+    const tpY = ctxTarget.y !== null ? ctxTarget.y + 2 : '~';
+    ctxCopyTpBtn.textContent = `⚡ /tp @s ${ctxTarget.x} ${tpY} ${ctxTarget.z}`;
+  }
+  if (ctxDelPinBtn) {
+    if (nearPinIdx >= 0) {
+      ctxDelPinBtn.textContent = `🗑️ ピン #${nearPinIdx + 1} を削除`;
+      ctxDelPinBtn.classList.remove('hidden');
+    } else {
+      ctxDelPinBtn.classList.add('hidden');
+    }
+  }
+  ctxMenuEl.classList.remove('hidden');
+  const mw = ctxMenuEl.offsetWidth || 220;
+  const mh = ctxMenuEl.offsetHeight || 180;
+  const left = Math.max(8, Math.min(window.innerWidth - mw - 8, clientX));
+  const top = Math.max(8, Math.min(window.innerHeight - mh - 8, clientY));
+  ctxMenuEl.style.left = `${left}px`;
+  ctxMenuEl.style.top = `${top}px`;
 }
 
 function syncTopbarHeight() {
@@ -3313,9 +3526,53 @@ function applyHash() {
   const h = location.hash.replace(/^#/, '');
   if (!h) return false;
   const p = new URLSearchParams(h);
-  const x = Number(p.get('x')), z = Number(p.get('z')), s = Number(p.get('s'));
+
+  // Restore optional layers & pins from shared URL
+  const setLayerFlag = (key, elId, val) => {
+    layers[key] = val;
+    const el = document.getElementById(elId);
+    if (el) el.checked = val;
+  };
+  if (p.has('routes')) setLayerFlag('routes', 't-routes', p.get('routes') === '1');
+  if (p.has('grid')) setLayerFlag('grid', 't-grid', p.get('grid') === '1');
+  if (p.has('bldg')) setLayerFlag('buildings', 't-buildings', p.get('bldg') !== '0');
+  if (p.has('terrain')) setLayerFlag('terrain', 't-terrain', p.get('terrain') !== '0');
+  if (p.has('pins')) {
+    coordPins = decodePinsParam(p.get('pins'));
+    updatePinChip();
+  }
+
+  const x = Number(p.get('x')), z = Number(p.get('z'));
+  if (p.get('v') === '3d' && Number.isFinite(x) && Number.isFinite(z)) {
+    camX = x; camZ = z; scale = 0.5;
+    const exag = Number(p.get('exag'));
+    const ta = Number(p.get('ta'));
+    if (Number.isFinite(ta) && rngTerrainAlpha) {
+      rngTerrainAlpha.value = String(Math.max(0, Math.min(100, Math.round(ta))));
+    }
+    if (Number.isFinite(exag)) {
+      document.querySelectorAll('.exag-btn').forEach((b) => {
+        b.classList.toggle('active', Number(b.dataset.exag) === Math.round(exag));
+      });
+    }
+    open3dView();
+    view3d?.setCameraState({
+      x,
+      y: p.has('y') ? Number(p.get('y')) : undefined,
+      z,
+      dist: p.has('d') ? Number(p.get('d')) : undefined,
+      yaw: p.has('yaw') ? Number(p.get('yaw')) : undefined,
+      pitch: p.has('pitch') ? Number(p.get('pitch')) : undefined,
+      yExag: Number.isFinite(exag) ? Math.round(exag) : undefined,
+      terrainAlpha: Number.isFinite(ta) ? ta / 100 : undefined,
+    });
+    return true;
+  }
+
+  const s = Number(p.get('s'));
   if (Number.isFinite(x) && Number.isFinite(z) && Number.isFinite(s) && s > 0) {
     camX = x; camZ = z; scale = Math.max(0.008, Math.min(8, s));
+    invalidateVectorLayer();
     return true;
   }
   return false;
@@ -3328,7 +3585,18 @@ let dragMoved = false;
 let prevPinchDist = 0;
 let lastHoverTs = 0;
 
+canvas.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  if (dragMoved) return;
+  const rect = canvas.getBoundingClientRect();
+  const wx = Math.round(s2wX(e.clientX - rect.left));
+  const wz = Math.round(s2wZ(e.clientY - rect.top));
+  openContextMenu({ x: wx, y: null, z: wz, clientX: e.clientX, clientY: e.clientY });
+});
+
 canvas.addEventListener('pointerdown', (e) => {
+  if (ctxMenuEl && !ctxMenuEl.classList.contains('hidden')) closeContextMenu();
+  if (e.button === 2) return; // right-click handled by contextmenu without starting 2D drag
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (pointers.size === 1) {
@@ -3504,6 +3772,9 @@ function ensureView3d() {
       onClickTrain: (tr) => {
         selectLiveTrain(tr, false);
       },
+      onContextMenu: (info) => {
+        openContextMenu(info);
+      },
       onUserPan: () => {
         if (followTrainUid) {
           setFollowTrain(null);
@@ -3541,7 +3812,7 @@ function ensureView3d() {
         trains,
         players: (layers.players && fresh) ? livePlayersCache : [],
         followTrain,
-        coordPin,
+        coordPins,
       };
     });
     view3d.setLayers(layers);
@@ -3618,6 +3889,20 @@ if (btn3dResetM) btn3dResetM.onclick = () => {
   view3d?.resetAngle();
 };
 
+const btnShare = document.getElementById('btn-share');
+const doShareView = () => {
+  const url = buildShareUrl();
+  history.replaceState(null, '', url);
+  copyText(url, '🔗 現在の表示の共有リンクをコピーしました');
+};
+if (btnShare) btnShare.onclick = doShareView;
+const btnShareM = document.getElementById('btn-share-m');
+if (btnShareM) btnShareM.onclick = () => {
+  layersBar?.classList.remove('open');
+  btnLayersMobile?.classList.remove('active');
+  doShareView();
+};
+
 const licenseModal = document.getElementById('license-modal');
 function openLicenseModal() {
   layersBar?.classList.remove('open');
@@ -3665,18 +3950,97 @@ if (followBannerInfoBtn) {
 }
 if (btnPinJump) {
   btnPinJump.onclick = () => {
-    if (!coordPin) return;
+    if (coordPins.length === 0) return;
     setFollowTrain(null);
-    focusWorld(coordPin.x, coordPin.z, { y: coordPin.y ?? undefined, minScale: 1.0, dist3d: 260 });
+    if (coordPins.length === 1) {
+      const p = coordPins[0];
+      focusWorld(p.x, p.z, { y: p.y ?? undefined, minScale: 1.0, dist3d: 260 });
+    } else {
+      let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+      for (const p of coordPins) {
+        if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x;
+        if (p.z < z0) z0 = p.z; if (p.z > z1) z1 = p.z;
+      }
+      if (view3d && view3d.active) {
+        view3d.fitBounds(x0, z0, x1, z1);
+      } else {
+        camX = (x0 + x1) * 0.5;
+        camZ = (z0 + z1) * 0.5;
+        const pad = 160;
+        scale = Math.max(0.015, Math.min(2.0, Math.min((viewW * 0.72) / Math.max(200, x1 - x0 + pad), (viewH * 0.72) / Math.max(200, z1 - z0 + pad))));
+        updateHash();
+      }
+    }
     scheduleRender();
+  };
+}
+if (btnPinUndo) {
+  btnPinUndo.onclick = () => {
+    if (coordPins.length > 0) {
+      removeCoordPin(coordPins.length - 1);
+      showToast('最後のピンを消去しました');
+    }
   };
 }
 if (btnPinClear) {
   btnPinClear.onclick = () => {
-    setCoordPin(null);
-    showToast('座標ピンを消去しました');
+    clearCoordPins();
+    showToast('座標ピンをすべて消去しました');
   };
 }
+if (ctxPinBtn) {
+  ctxPinBtn.onclick = () => {
+    if (!ctxTarget) return;
+    const t = ctxTarget;
+    closeContextMenu();
+    addCoordPin(t);
+    const msg = coordPins.length >= 2
+      ? `📍 ピン #${coordPins.length} 設置（直線計 ${fmtDistShort(totalPinDist())}）`
+      : `📍 ピン #1 設置: X=${t.x}, Z=${t.z}`;
+    showToast(msg);
+  };
+}
+if (ctxDelPinBtn) {
+  ctxDelPinBtn.onclick = () => {
+    if (!ctxTarget || ctxTarget.nearPinIdx < 0) return;
+    const idx = ctxTarget.nearPinIdx;
+    closeContextMenu();
+    removeCoordPin(idx);
+    showToast(`ピン #${idx + 1} を削除しました`);
+  };
+}
+if (ctxCopyCoordBtn) {
+  ctxCopyCoordBtn.onclick = () => {
+    if (!ctxTarget) return;
+    const t = ctxTarget;
+    closeContextMenu();
+    const txt = t.y !== null ? `${t.x} ${t.y} ${t.z}` : `${t.x} ${t.z}`;
+    copyText(txt, `📋 座標をコピー: ${txt}`);
+  };
+}
+if (ctxCopyTpBtn) {
+  ctxCopyTpBtn.onclick = () => {
+    if (!ctxTarget) return;
+    const t = ctxTarget;
+    closeContextMenu();
+    const tpY = t.y !== null ? t.y + 2 : '~';
+    const cmd = `/tp @s ${t.x} ${tpY} ${t.z}`;
+    copyText(cmd, `⚡ コピー: ${cmd}`);
+  };
+}
+if (ctxShareSpotBtn) {
+  ctxShareSpotBtn.onclick = () => {
+    if (!ctxTarget) return;
+    const t = ctxTarget;
+    closeContextMenu();
+    copyText(buildShareUrl(t), `🔗 X=${t.x}, Z=${t.z} の共有リンクをコピーしました`);
+  };
+}
+document.addEventListener('pointerdown', (e) => {
+  if (ctxMenuEl && !ctxMenuEl.classList.contains('hidden') && !e.target.closest('#ctx-menu')) {
+    closeContextMenu();
+  }
+});
 document.querySelectorAll('.js-logout').forEach((el) => {
   el.addEventListener('click', (e) => {
     if (!window.confirm('マップからログアウトしますか？')) {
@@ -3736,6 +4100,10 @@ for (const [id, key] of [
 }
 
 window.addEventListener('keydown', (e) => {
+  if (ctxMenuEl && !ctxMenuEl.classList.contains('hidden') && e.key === 'Escape') {
+    closeContextMenu();
+    return;
+  }
   if (licenseModal && !licenseModal.classList.contains('hidden')) {
     if (e.key === 'Escape') closeLicenseModal();
     return;
@@ -3804,10 +4172,10 @@ function updateSearchDropdown() {
     const coordLabel = coord.y !== null ? `X=${coord.x}, Y=${coord.y}, Z=${coord.z}` : `X=${coord.x}, Z=${coord.z}`;
     actions.push(() => {
       setFollowTrain(null);
-      setCoordPin(coord);
+      addCoordPin(coord);
       focusWorld(coord.x, coord.z, { y: coord.y ?? undefined, minScale: 1.0, dist3d: 260 });
       scheduleRender();
-      showToast(`📍 ピン設置: ${coordLabel}`);
+      showToast(`📍 ピン #${coordPins.length} 設置: ${coordLabel}`);
     });
     sections.push({
       title: '座標ジャンプ（ピン設置）',

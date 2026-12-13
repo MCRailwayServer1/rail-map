@@ -992,6 +992,44 @@ html, body {
   padding: 0;
 }
 .pin-chip-clear:hover { background: rgba(239, 68, 68, 0.85); color: #ffffff; }
+
+.ctx-menu {
+  position: fixed;
+  min-width: 215px;
+  background: rgba(13, 17, 23, 0.97);
+  border: 1px solid rgba(255, 255, 255, 0.20);
+  border-radius: 10px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
+  padding: 4px;
+  z-index: 55;
+  backdrop-filter: blur(10px);
+}
+.ctx-menu.hidden { display: none; }
+.ctx-head {
+  padding: 6px 10px;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: #7dd3fc;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+  margin-bottom: 3px;
+}
+.ctx-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: #e6edf3;
+  font-size: 12.5px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.ctx-item:hover { background: rgba(56, 189, 248, 0.22); color: #ffffff; }
+.ctx-item.danger { color: #fca5a5; }
+.ctx-item.danger:hover { background: rgba(220, 38, 38, 0.35); color: #ffffff; }
+.ctx-item.hidden { display: none; }
 .legend-inline { display: flex; gap: 10px; color: #c9d1d9; flex-wrap: wrap; }
 .leg { display: inline-flex; align-items: center; gap: 5px; }
 .l-surf { display: inline-block; width: 14px; height: 3px; background: #38bdf8; border-radius: 2px; }
