@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=32';
+import { RailMap3D } from './view3d.js?v=33';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');

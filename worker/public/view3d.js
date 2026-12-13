@@ -215,7 +215,7 @@ export class RailMap3D {
     this.terrainIdxBuf = null;
     this.terrainIdxCount = 0;
     this.terrainCache = new Map(); // "rx,rz" -> { state, vbo, tex, hm, ts, retryAt, abort }
-    this.maxTerrainRegions = 56;
+    this.maxTerrainRegions = 72;
     this._inflightSet = new Set();
     this._retryTimer = 0;
     this._retryAt = Infinity;
@@ -223,7 +223,7 @@ export class RailMap3D {
     this.bldgVer = '1';
     this._bldgIndexLoaded = false;
     this.bldgCache = new Map();    // "rx,rz" -> { state, opaqueVbo, opaqueVerts, glassVbo, glassVerts, ts, abort }
-    this.maxBldgRegions = 24;
+    this.maxBldgRegions = 48;
     this._bldgInflight = new Set();
     this.z0TileSet = new Set();
     this.tileExt = 'jxl';
@@ -678,10 +678,17 @@ export class RailMap3D {
     if (this._bldgInflight.size >= 4) return null;
 
     if (this.bldgCache.size >= this.maxBldgRegions) {
+      const crx = Math.floor(this.targetX / 512);
+      const crz = Math.floor(this.targetZ / 512);
       const entries = Array.from(this.bldgCache.entries()).sort((a, b) => {
         const aLoad = a[1].state === 'loading' ? 1 : 0;
         const bLoad = b[1].state === 'loading' ? 1 : 0;
-        return aLoad - bLoad || a[1].ts - b[1].ts;
+        if (aLoad !== bLoad) return aLoad - bLoad;
+        const [arx, arz] = a[0].split(',').map(Number);
+        const [brx, brz] = b[0].split(',').map(Number);
+        const ad = Math.max(Math.abs(arx - crx), Math.abs(arz - crz));
+        const bd = Math.max(Math.abs(brx - crx), Math.abs(brz - crz));
+        return bd - ad || a[1].ts - b[1].ts; // evict farthest region first!
       });
       const [oldKey, oldVal] = entries[0];
       oldVal.abort?.abort();
