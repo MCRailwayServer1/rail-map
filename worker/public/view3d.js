@@ -1105,6 +1105,51 @@ export class RailMap3D {
   _drawStationLabels(mvp) {
     const c = this.lblCtx;
     c.clearRect(0, 0, this.viewW, this.viewH);
+
+    // 3D grid coordinate labels at major 512-block intersections on sea level (Y=63)
+    if (this.showGrid) {
+      const snapX = Math.floor(this.targetX / 512) * 512;
+      const snapZ = Math.floor(this.targetZ / 512) * 512;
+      const span = 1536;
+      const gPlaced = [];
+      c.font = 'bold 10px ui-monospace, monospace';
+      for (let gx = snapX - span; gx <= snapX + span; gx += 512) {
+        for (let gz = snapZ - span; gz <= snapZ + span; gz += 512) {
+          const lx = gx - this.targetX;
+          const lz = gz - this.targetZ;
+          const ly = 0.0;
+          const w = mvp[3] * lx + mvp[7] * ly + mvp[11] * lz + mvp[15];
+          if (w <= 10.0) continue;
+          const ndcX = (mvp[0] * lx + mvp[4] * ly + mvp[8] * lz + mvp[12]) / w;
+          const ndcY = (mvp[1] * lx + mvp[5] * ly + mvp[9] * lz + mvp[13]) / w;
+          if (ndcX < -0.96 || ndcX > 0.96 || ndcY < -0.92 || ndcY > 0.88) continue;
+          const sx = (ndcX * 0.5 + 0.5) * this.viewW;
+          const sy = (-ndcY * 0.5 + 0.5) * this.viewH;
+          const lbl = `${gx}, ${gz}`;
+          const lw = Math.ceil(lbl.length * 6.2) + 8;
+          const lh = 14;
+          const bx = Math.round(sx - lw * 0.5);
+          const by = Math.round(sy - lh * 0.5);
+          let hit = false;
+          for (let j = 0; j < gPlaced.length; j += 4) {
+            if (!(bx + lw + 6 < gPlaced[j] || bx - 6 > gPlaced[j + 2] || by + lh + 4 < gPlaced[j + 1] || by - 4 > gPlaced[j + 3])) {
+              hit = true; break;
+            }
+          }
+          if (hit) continue;
+          gPlaced.push(bx, by, bx + lw, by + lh);
+          const isOrigin = gx === 0 && gz === 0;
+          c.fillStyle = isOrigin ? 'rgba(14, 72, 112, 0.86)' : 'rgba(13, 17, 23, 0.72)';
+          c.fillRect(bx, by, lw, lh);
+          c.strokeStyle = isOrigin ? 'rgba(56, 189, 248, 0.75)' : 'rgba(148, 163, 184, 0.30)';
+          c.lineWidth = 0.8;
+          c.strokeRect(bx + 0.5, by + 0.5, lw - 1, lh - 1);
+          c.fillStyle = isOrigin ? '#e0f2fe' : '#cbd5e1';
+          c.fillText(lbl, bx + 4, by + 10.5);
+        }
+      }
+    }
+
     this._hitStations = [];
     const maxDist = Math.max(1800, this.dist * 3.5);
     const projected = [];
