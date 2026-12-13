@@ -13,6 +13,7 @@ export interface Env extends AuthEnv {
 const TILE_RE = /^\/tiles\/(\d+)\/(-?\d+)\/(-?\d+)\.(jxl|webp|auto)$/;
 const HM_RE = /^\/hm\/(-?\d+)\/(-?\d+)\.bin$/;
 const BLDG_RE = /^\/bldg\/(-?\d+)\/(-?\d+)\.bin$/;
+const GROUND_RE = /^\/ground\/(-?\d+)\/(-?\d+)\.webp$/;
 
 function contentTypeFor(key: string): string {
   if (key.endsWith('.jxl')) return 'image/jxl';
@@ -147,6 +148,12 @@ export default {
     if (bm) {
       const [, rx, rz] = bm;
       return serveFromR2(request, env, `bldg/${rx}/${rz}.bin`, tileCache);
+    }
+
+    const gm = url.pathname.match(GROUND_RE);
+    if (gm) {
+      const [, rx, rz] = gm;
+      return serveFromR2(request, env, `ground/${rx}/${rz}.webp`, tileCache);
     }
 
     const tm = url.pathname.match(TILE_RE);

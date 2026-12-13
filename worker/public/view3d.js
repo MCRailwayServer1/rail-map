@@ -118,7 +118,7 @@ uniform vec3 uOrigin;
 uniform float uYExag;
 varying vec2 vUv;
 void main() {
-  vec3 p = vec3(aPos.x - uOrigin.x, (aPos.y - 63.0) * uYExag, aPos.z - uOrigin.z);
+  vec3 p = vec3(aPos.x - uOrigin.x, (aPos.y - uOrigin.y - 63.0) * uYExag, aPos.z - uOrigin.z);
   gl_Position = uMvp * vec4(p, 1.0);
   vUv = aUv;
 }`;
@@ -454,15 +454,29 @@ export class RailMap3D {
     }
 
     const abort = new AbortController();
-    entry = { state: 'loading', vbo: null, tex: null, hm: null, ts: now, retryAt: 0, abort };
+    const useGroundTex = this.showBuildings && this.bldgSet.has(key);
+    entry = { state: 'loading', vbo: null, tex: null, hm: null, useGroundTex, ts: now, retryAt: 0, abort };
     this.terrainCache.set(key, entry);
     this._inflightSet.add(entry);
 
+    const tileUrl = useGroundTex
+      ? `/ground/${rx}/${rz}.webp?v=${this.bldgVer}`
+      : `/tiles/0/${rx}/${rz}.${this.tileExt}?v=${this.tileVer}`;
+    const fetchTex = () =>
+      fetch(tileUrl, { signal: abort.signal })
+        .then((r) => {
+          if (r.ok) return r.blob();
+          if (useGroundTex) {
+            return fetch(`/tiles/0/${rx}/${rz}.${this.tileExt}?v=${this.tileVer}`, { signal: abort.signal })
+              .then((r2) => (r2.ok ? r2.blob() : null));
+          }
+          return null;
+        })
+        .then((b) => (b ? createImageBitmap(b) : null));
+
     Promise.all([
       fetch(`/hm/${rx}/${rz}.bin?v=${this.tileVer}`, { signal: abort.signal }).then((r) => (r.ok ? r.arrayBuffer() : null)),
-      fetch(`/tiles/0/${rx}/${rz}.${this.tileExt}?v=${this.tileVer}`, { signal: abort.signal })
-        .then((r) => (r.ok ? r.blob() : null))
-        .then((b) => (b ? createImageBitmap(b) : null)),
+      fetchTex(),
     ])
       .then(([hmBuf, bmp]) => {
         // Guard against race: if evicted or 3D closed mid-flight, release ImageBitmap & do NOT allocate GPU objects!
@@ -557,6 +571,18 @@ export class RailMap3D {
           this.bldgSet.add(`${idx.regions[i]},${idx.regions[i + 1]}`);
         }
         this.bldgVer = String(Date.parse(idx.generatedAt || '') || this.tileVer);
+        // Evict any terrain tiles that loaded before bldgSet arrived so they swap to clean natural-ground textures
+        if (this.showBuildings) {
+          for (const [k, v] of Array.from(this.terrainCache.entries())) {
+            if (this.bldgSet.has(k) && !v.useGroundTex) {
+              v.abort?.abort();
+              this._inflightSet.delete(v);
+              if (v.vbo) this.gl.deleteBuffer(v.vbo);
+              if (v.tex) this.gl.deleteTexture(v.tex);
+              this.terrainCache.delete(k);
+            }
+          }
+        }
         if (this.active && this.showBuildings) this.scheduleRender();
       })
       .catch(() => {});
@@ -797,6 +823,7 @@ export class RailMap3D {
 
   setLayers(ly) {
     if (!ly) return;
+    const prevBuildings = this.showBuildings;
     this.showTerrain = ly.terrain !== false;
     this.showBuildings = ly.buildings !== false;
     this.showMtr = ly.mtr !== false;
@@ -805,6 +832,18 @@ export class RailMap3D {
     this.showLabels = ly.labels !== false;
     this.showTrainCars = ly.trainCars !== false;
     this.showGrid = !!ly.grid;
+    // Swap between clean natural-ground texture (buildings ON) and full 2D texture (buildings OFF)
+    if (prevBuildings !== this.showBuildings && this.bldgSet.size > 0) {
+      for (const [k, v] of Array.from(this.terrainCache.entries())) {
+        if (this.bldgSet.has(k) && Boolean(v.useGroundTex) !== this.showBuildings) {
+          v.abort?.abort();
+          this._inflightSet.delete(v);
+          if (v.vbo) this.gl.deleteBuffer(v.vbo);
+          if (v.tex) this.gl.deleteTexture(v.tex);
+          this.terrainCache.delete(k);
+        }
+      }
+    }
     this.scheduleRender();
   }
 
@@ -988,7 +1027,10 @@ export class RailMap3D {
     const ez = Math.cos(this.yaw) * cp * this.dist;
     const tyLocal = (this.targetY - 63.0) * this.yExag;
 
-    const proj = mat4Perspective(Math.PI / 3.8, this.viewW / Math.max(1, this.viewH), 4.0, Math.max(12000, this.dist * 12));
+    // Dynamic near/far planes scale with camera distance -> 30x better depth precision when zoomed out (eliminates far building Z-fighting!)
+    const near = Math.max(4.0, this.dist * 0.045);
+    const far = Math.max(7000, this.dist * 7.5);
+    const proj = mat4Perspective(Math.PI / 3.8, this.viewW / Math.max(1, this.viewH), near, far);
     const view = mat4LookAt(ex, ey + tyLocal, ez, 0, tyLocal, 0);
     const mvp = mat4Mul(proj, view);
 
@@ -1079,10 +1121,13 @@ export class RailMap3D {
     const drawTerrainRegions = () => {
       gl.useProgram(this.terrainProg);
       gl.uniformMatrix4fv(this.terrainLoc.uMvp, false, mvp);
-      gl.uniform3f(this.terrainLoc.uOrigin, this.targetX, 0, this.targetZ);
+      // Slight polygon offset + -0.15 block sink prevents ground-floor building slabs from Z-fighting with terrain
+      gl.uniform3f(this.terrainLoc.uOrigin, this.targetX, 0.15, this.targetZ);
       gl.uniform1f(this.terrainLoc.uYExag, this.yExag);
       gl.uniform1f(this.terrainLoc.uAlpha, effectiveAlpha);
       gl.uniform1i(this.terrainLoc.uTex, 0);
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(1.5, 2.0);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.terrainIdxBuf);
 
       const crx = Math.floor(this.targetX / 512);
@@ -1102,6 +1147,7 @@ export class RailMap3D {
           gl.drawElements(gl.TRIANGLES, this.terrainIdxCount, gl.UNSIGNED_SHORT, 0);
         }
       }
+      gl.disable(gl.POLYGON_OFFSET_FILL);
     };
 
     const drawBuildings = (glassPass) => {

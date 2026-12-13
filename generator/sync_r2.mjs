@@ -48,6 +48,8 @@ export function collectManifestFiles(outDir, manifest) {
       for (let i = 0; i < regs.length; i += 2) {
         const bp = `bldg/${regs[i]}/${regs[i + 1]}.bin`;
         if (fs.existsSync(path.join(outDir, bp))) rels.add(bp);
+        const gp = `ground/${regs[i]}/${regs[i + 1]}.webp`;
+        if (fs.existsSync(path.join(outDir, gp))) rels.add(gp);
       }
     } catch {
       // Ignore malformed optional index

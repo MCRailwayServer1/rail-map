@@ -99,3 +99,20 @@ const bldgArgs = [
 if (box) bldgArgs.push(`--box=${box}`);
 if (workers > 0) bldgArgs.push('--workers', String(workers));
 run('python3', bldgArgs);
+
+const gndPyArgs = [
+  path.join(__dirname, 'build_ground_tex.py'),
+  '--world', worldPath,
+  '--cache', cacheDir,
+  '--output', outputDir,
+];
+if (workers > 0) gndPyArgs.push('--workers', String(workers));
+run('python3', gndPyArgs);
+
+const gndWebpArgs = [
+  path.join(__dirname, 'encode_ground_webp.mjs'),
+  '--cache', cacheDir,
+  '--output', outputDir,
+];
+if (workers > 0) gndWebpArgs.push('--workers', String(workers));
+run('node', gndWebpArgs);
