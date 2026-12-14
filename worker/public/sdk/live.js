@@ -1,0 +1,485 @@
+/**
+ * rail-map Live & Overlay Client SDK (`/sdk/live.js`)
+ *
+ * Zero-dependency ES module served on the same origin and auth boundary as `/sites/<company>/`.
+ * Company static sites can import this directly:
+ *   import { startLivePolling, summarizeLines, getStationDepartures, buildMapUrl } from '/sdk/live.js';
+ */
+
+export const SDK_VERSION = '1.0.0';
+const LIVE_STALE_MS = 95_000;
+
+let cachedOverlay = null;
+let inflightOverlay = null;
+
+/** Format a platform name into Japanese track label (e.g. "3" -> "3番線", "引上げ線" -> "引上げ線"). */
+export function fmtPlatform(pf) {
+  const s = String(pf || '').trim();
+  if (!s) return '';
+  if (/(番線|線|ホーム|本)$/.test(s)) return s;
+  return `${s}番線`;
+}
+
+/** Format epoch ms as HH:MM or HH:MM:SS. */
+export function fmtClock(epochMs, withSec = false) {
+  if (!Number.isFinite(epochMs)) return '';
+  const d = new Date(epochMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (!withSec) return `${hh}:${mm}`;
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+/** Format delay seconds in Japanese (e.g. 90 -> "約1分30秒"). */
+export function fmtDelay(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `約${s}秒`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return rem >= 15 ? `約${m}分${rem}秒` : `約${m}分`;
+}
+
+/** Format countdown to departure in Japanese. */
+export function fmtCountdown(arrSec, depSec = arrSec) {
+  if (arrSec <= 2) return '停車中';
+  if (depSec < 60) return `あと${Math.max(1, Math.round(depSec))}秒`;
+  const m = Math.floor(depSec / 60);
+  const s = Math.round(depSec % 60);
+  return s > 0 ? `あと${m}分${s}秒` : `あと${m}分`;
+}
+
+/** Clean pipe-delimited MTR route names ("東三角線|上り快速|M210" -> "東三角線 上り快速 M210"). */
+export function cleanRouteName(rawName) {
+  return String(rawName || '')
+    .split('|')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(' ');
+}
+
+/** Infer a concise Japanese service label from a route name. */
+export function inferServiceLabel(rawName) {
+  const s = String(rawName || '');
+  if (s.includes('新幹線')) return '新幹線';
+  if (s.includes('特快')) return '特快';
+  if (s.includes('特急')) return '特急';
+  if (s.includes('区快') || s.includes('区間快速')) return '区間快速';
+  if (s.includes('快速')) return '快速';
+  if (s.includes('急行')) return '急行';
+  if (s.includes('内回り')) return '内回り';
+  if (s.includes('外回り')) return '外回り';
+  if (s.includes('普通') || s.includes('各停')) return '普通';
+  return '列車';
+}
+
+/**
+ * Fetch `/data/overlay.json` (stations, routes, platform numbers, throughLinks).
+ * Cached in-memory per page load unless `{ force: true }` is passed.
+ */
+export async function fetchOverlay(opts = {}) {
+  const { force = false, url = '/data/overlay.json' } = opts;
+  if (cachedOverlay && !force) return cachedOverlay;
+  if (!inflightOverlay || force) {
+    inflightOverlay = fetch(url, { cache: force ? 'no-cache' : 'default' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.routes) && Array.isArray(data.stations)) {
+          cachedOverlay = data;
+          return data;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        inflightOverlay = null;
+      });
+  }
+  return inflightOverlay;
+}
+
+/**
+ * Fetch `/api/live` snapshot with automatic freshness & offline classification.
+ * Returns `{ status: 'ok' | 'offline' | 'unavailable', data, dtSinceFetch, fetchedAt }`.
+ */
+export async function fetchLive(opts = {}) {
+  const { url = '/api/live', staleMs = LIVE_STALE_MS } = opts;
+  const nowMs = Date.now();
+  try {
+    const res = await fetch(url, { cache: 'no-store' });
+    if (res.status === 404 || res.status === 401) {
+      return { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: nowMs };
+    }
+    if (!res.ok) {
+      return { status: 'offline', data: null, dtSinceFetch: 0, fetchedAt: nowMs };
+    }
+    const data = await res.json();
+    const rawAge = Number.isFinite(data?.fetchedAt) ? Math.max(0, nowMs - Number(data.fetchedAt)) : 0;
+    if (!data?.ok || rawAge > staleMs) {
+      return { status: 'offline', data, dtSinceFetch: 0, fetchedAt: nowMs };
+    }
+    return { status: 'ok', data, dtSinceFetch: rawAge, fetchedAt: nowMs };
+  } catch {
+    return { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: nowMs };
+  }
+}
+
+function makeRouteMatcher(filter) {
+  if (!filter) return () => true;
+  if (typeof filter === 'function') return filter;
+  if (filter instanceof RegExp) return (rt) => filter.test(rt.name || '');
+  if (typeof filter === 'string') return (rt) => String(rt.name || '').includes(filter);
+  if (Array.isArray(filter)) {
+    const set = new Set(filter);
+    return (rt) => set.has(rt.id) || filter.some((f) => typeof f === 'string' && String(rt.name || '').includes(f));
+  }
+  return () => true;
+}
+
+/**
+ * Summarize per-route active train counts, upcoming departures, and max delay
+ * for routes matching `filter` (string substring, RegExp, routeId array, or predicate).
+ */
+export function summarizeRoutes(overlay, liveRes, filter = null, opts = {}) {
+  const { upcomingHorizonMs = 900_000 } = opts;
+  if (!overlay?.routes) return [];
+  const match = makeRouteMatcher(filter);
+  const isLive = liveRes?.status === 'ok' && Boolean(liveRes?.data?.ok);
+  const routesLive = isLive ? (liveRes.data.routes || {}) : {};
+  const dtSinceFetch = isLive ? Number(liveRes.dtSinceFetch || 0) : 0;
+
+  const out = [];
+  for (const rt of overlay.routes) {
+    if (!match(rt)) continue;
+    const rLive = routesLive[rt.id];
+    let activeCount = 0;
+    let upcomingCount = 0;
+    let maxDevSec = 0;
+    let nextDepSec = null;
+
+    if (rLive && Array.isArray(rLive.durations) && rLive.durations.length > 0) {
+      const durs = rLive.durations;
+      const dwells = rLive.dwells || [];
+      const dwell0 = Number(dwells[0] || 0);
+      let totalDur = 0;
+      for (let i = 0; i < durs.length; i++) {
+        totalDur += Number(durs[i] || 0) + Number(dwells[i + 1] || 0);
+      }
+
+      for (const grp of (rLive.departures || [])) {
+        const dev = Number(grp.dev || 0);
+        const devSec = Math.round(dev / 1000);
+        for (const rel of (grp.rels || [])) {
+          const depInMs = Number(rel) + dev - dtSinceFetch;
+          const elapsed = -depInMs;
+          if (elapsed >= -dwell0 && elapsed <= totalDur) {
+            activeCount++;
+            if (devSec > maxDevSec) maxDevSec = devSec;
+          } else if (depInMs > dwell0 && depInMs <= upcomingHorizonMs) {
+            upcomingCount++;
+            const sec = Math.round(depInMs / 1000);
+            if (nextDepSec === null || sec < nextDepSec) nextDepSec = sec;
+            if (devSec > maxDevSec) maxDevSec = devSec;
+          }
+        }
+      }
+    }
+
+    out.push({
+      id: rt.id,
+      name: rt.name,
+      displayName: cleanRouteName(rt.name),
+      serviceLabel: inferServiceLabel(rt.name),
+      color: rt.color || '#38bdf8',
+      stopCount: (rt.stops || []).length,
+      activeCount,
+      upcomingCount,
+      maxDevSec,
+      nextDepSec,
+    });
+  }
+  return out;
+}
+
+/**
+ * Aggregate operation status across multiple company lines.
+ *
+ * @param {object|null} overlay - `/data/overlay.json`
+ * @param {object} liveRes - result from `fetchLive()`
+ * @param {Array<{id: string, name: string, match: string|RegExp|Function|string[]}>} lineDefs
+ * @param {object} [opts] - `{ delayThresholdSec?: 60, majorDelayThresholdSec?: 180, companyLabel?: '全線' }`
+ */
+export function summarizeLines(overlay, liveRes, lineDefs, opts = {}) {
+  const {
+    delayThresholdSec = 60,
+    majorDelayThresholdSec = 180,
+    companyLabel = '全線',
+  } = opts;
+  const fetchedAt = liveRes?.fetchedAt || Date.now();
+
+  if (!overlay || liveRes?.status === 'unavailable') {
+    const lines = {};
+    for (const def of lineDefs) {
+      lines[def.id] = {
+        id: def.id,
+        name: def.name,
+        level: 'unavailable',
+        badgeText: '平常運転',
+        detailText: '標準ダイヤを表示しています。',
+        activeCount: 0,
+        upcomingCount: 0,
+        maxDevSec: 0,
+        routes: [],
+      };
+    }
+    return {
+      state: 'unavailable',
+      fetchedAt,
+      overallLevel: 'unavailable',
+      overallBadge: '平常運転',
+      overallHeading: `現在、${companyLabel}で平常どおり運転しています。`,
+      overallSub: 'リアルタイム接続外の環境です。',
+      totalActiveTrains: 0,
+      lines,
+    };
+  }
+
+  if (liveRes.status !== 'ok' || !liveRes.data?.ok) {
+    const lines = {};
+    for (const def of lineDefs) {
+      lines[def.id] = {
+        id: def.id,
+        name: def.name,
+        level: 'offline',
+        badgeText: '運転休止中',
+        detailText: '現在マイクラサーバ停止中のため列車は運行していません。',
+        activeCount: 0,
+        upcomingCount: 0,
+        maxDevSec: 0,
+        routes: [],
+      };
+    }
+    return {
+      state: 'offline',
+      fetchedAt,
+      overallLevel: 'offline',
+      overallBadge: '運転休止中',
+      overallHeading: `現在、サーバ停止中のため${companyLabel}で運転を休止しています。`,
+      overallSub: 'マイクラサーバが再起動するとリアルタイム運行情報が自動で再開します。',
+      totalActiveTrains: 0,
+      lines,
+    };
+  }
+
+  const lines = {};
+  let totalActiveTrains = 0;
+
+  for (const def of lineDefs) {
+    const routes = summarizeRoutes(overlay, liveRes, def.match);
+    const activeCount = routes.reduce((s, r) => s + r.activeCount, 0);
+    const upcomingCount = routes.reduce((s, r) => s + r.upcomingCount, 0);
+    const maxDevSec = routes.reduce((m, r) => Math.max(m, r.maxDevSec), 0);
+    const activeRoutes = routes.filter((r) => r.activeCount > 0 || r.upcomingCount > 0).length;
+    totalActiveTrains += activeCount;
+
+    let level = 'normal';
+    let badgeText = '平常運転';
+    let detailText = `現在 ${activeCount}本が運行中（${activeRoutes}/${routes.length}系統稼働・おおむね定刻）`;
+
+    if (activeCount === 0 && upcomingCount === 0) {
+      level = 'suspend';
+      badgeText = '運行なし';
+      detailText = '現在走行中および15分以内の発車予定列車はありません。';
+    } else if (maxDevSec >= majorDelayThresholdSec) {
+      level = 'major';
+      badgeText = '大幅な遅れ';
+      detailText = `最大 ${fmtDelay(maxDevSec)}の遅れが発生しています（現在 ${activeCount}本運行中）。`;
+    } else if (maxDevSec >= delayThresholdSec) {
+      level = 'delay';
+      badgeText = '一部遅れ';
+      detailText = `一部列車に最大 ${fmtDelay(maxDevSec)}の遅れがあります（現在 ${activeCount}本運行中）。`;
+    }
+
+    lines[def.id] = {
+      id: def.id,
+      name: def.name,
+      level,
+      badgeText,
+      detailText,
+      activeCount,
+      upcomingCount,
+      maxDevSec,
+      routes: routes.sort((a, b) => b.activeCount - a.activeCount || a.displayName.localeCompare(b.displayName)),
+    };
+  }
+
+  const majorLines = lineDefs.filter((d) => lines[d.id].level === 'major' || lines[d.id].level === 'suspend');
+  const delayLines = lineDefs.filter((d) => lines[d.id].level === 'delay');
+
+  let overallLevel = 'normal';
+  let overallBadge = '平常運転';
+  let overallHeading = `現在、${companyLabel}で平常どおり運転しています（運行中 ${totalActiveTrains}本）。`;
+  let overallSub = '大幅な遅れや運転見合わせは発生していません（rail-map LIVE と自動同期中）。';
+
+  if (majorLines.length > 0) {
+    const names = majorLines.map((d) => d.name).join('・');
+    const allSuspended = totalActiveTrains === 0;
+    overallLevel = allSuspended ? 'suspend' : 'major';
+    overallBadge = allSuspended ? '運行なし' : '大幅な遅れ';
+    overallHeading = `${names}で遅れ・運行変更が発生しています（運行中 ${totalActiveTrains}本）。`;
+    overallSub = '最新の列車位置・発車時刻はライブ路線図および路線別状況をご確認ください。';
+  } else if (delayLines.length > 0) {
+    const names = delayLines.map((d) => d.name).join('・');
+    overallLevel = 'delay';
+    overallBadge = '一部遅れ';
+    overallHeading = `${names}の一部列車に遅れが発生しています（運行中 ${totalActiveTrains}本）。`;
+    overallSub = 'その他の路線は平常どおり運転しています（rail-map LIVE と自動同期中）。';
+  }
+
+  return {
+    state: 'live',
+    fetchedAt,
+    overallLevel,
+    overallBadge,
+    overallHeading,
+    overallSub,
+    totalActiveTrains,
+    lines,
+  };
+}
+
+/**
+ * Compute upcoming real-time departures at one or more station names (aliases supported!).
+ *
+ * @param {object|null} overlay
+ * @param {object} liveRes
+ * @param {string|string[]} stationNames - e.g. "富田" or ["ミレニアム・ヴェリタス空港", "フリージア国際空港"]
+ * @param {object} [opts] - `{ filter?: routeFilter, limit?: 8, horizonMs?: 1_800_000 }`
+ */
+export function getStationDepartures(overlay, liveRes, stationNames, opts = {}) {
+  const { filter = null, limit = 8, horizonMs = 1_800_000 } = opts;
+  if (!overlay?.routes || liveRes?.status !== 'ok' || !liveRes?.data?.routes) return [];
+
+  const targetNames = new Set(Array.isArray(stationNames) ? stationNames : [stationNames]);
+  const match = makeRouteMatcher(filter);
+  const nowMs = Date.now();
+  const dtSinceFetch = Number(liveRes.dtSinceFetch || 0);
+  const routesLive = liveRes.data.routes;
+  const hits = [];
+
+  for (const rt of overlay.routes) {
+    if (!match(rt)) continue;
+    const rLive = routesLive[rt.id];
+    if (!rLive || !Array.isArray(rLive.durations) || rLive.durations.length === 0) continue;
+
+    const stops = rt.stops || [];
+    const durs = rLive.durations;
+    const dwells = rLive.dwells || [];
+
+    for (let si = 0; si < stops.length - 1; si++) {
+      const sName = String(stops[si].name || '').split('|')[0];
+      if (!targetNames.has(sName)) continue;
+
+      let offsetArr = 0;
+      for (let k = 0; k < si && k < durs.length; k++) {
+        offsetArr += Number(durs[k] || 0) + (k > 0 ? Number(dwells[k] || 0) : 0);
+      }
+      const dw = Number(dwells[si] || 0);
+      const dest = String(stops[stops.length - 1]?.name || '').split('|')[0];
+      const pf = stops[si].pf || '';
+
+      for (const grp of (rLive.departures || [])) {
+        const dev = Number(grp.dev || 0);
+        for (const rel of (grp.rels || [])) {
+          const arrInMs = Number(rel) + dev + offsetArr - dtSinceFetch;
+          const depInMs = arrInMs + (si === 0 ? 0 : dw);
+          if (depInMs >= -2000 && depInMs <= horizonMs) {
+            const arrSec = Math.round(arrInMs / 1000);
+            const depSec = Math.round(depInMs / 1000);
+            hits.push({
+              routeId: rt.id,
+              routeName: cleanRouteName(rt.name),
+              serviceLabel: inferServiceLabel(rt.name),
+              color: rt.color || '#38bdf8',
+              stationName: sName,
+              dest,
+              pf,
+              pfLabel: fmtPlatform(pf),
+              arrSec,
+              depSec,
+              devSec: Math.round(dev / 1000),
+              depEpochMs: nowMs + depInMs,
+              countdown: fmtCountdown(arrSec, depSec),
+            });
+          }
+        }
+      }
+    }
+  }
+
+  hits.sort((a, b) => a.depSec - b.depSec);
+  return hits.slice(0, limit);
+}
+
+/** Return same-train through-service / service-type change links (種別変更) from overlay.json. */
+export function getThroughLinks(overlay, routeId = null) {
+  const links = overlay?.throughLinks || [];
+  if (!routeId) return links;
+  return links.filter((l) => l.fromId === routeId || l.toId === routeId);
+}
+
+/**
+ * Build a rail-map deep link URL pointing to a world coordinate (2D or 3D).
+ * Matches rail-map's `applyHash()` format (`#x=...&z=...&s=...` or `#v=3d&x=...&z=...&y=...&d=...`).
+ */
+export function buildMapUrl(opts = {}) {
+  const { x = 0, z = 0, y, scale = 0.8, mode = '2d', dist, yaw, pitch, pin = false } = opts;
+  const p = new URLSearchParams();
+  if (mode === '3d') {
+    p.set('v', '3d');
+    p.set('x', String(Math.round(x)));
+    p.set('z', String(Math.round(z)));
+    if (Number.isFinite(y)) p.set('y', String(Math.round(y)));
+    if (Number.isFinite(dist)) p.set('d', String(Math.round(dist)));
+    if (Number.isFinite(yaw)) p.set('yaw', String(yaw));
+    if (Number.isFinite(pitch)) p.set('pitch', String(pitch));
+  } else {
+    p.set('x', String(Math.round(x)));
+    p.set('z', String(Math.round(z)));
+    p.set('s', String(scale));
+  }
+  if (pin) p.set('pins', `${Math.round(x)},${Math.round(z)}`);
+  return `/#${p.toString()}`;
+}
+
+/**
+ * Start visibility-aware polling of overlay + live snapshots.
+ * Returns a `stop()` cleanup function.
+ */
+export function startLivePolling(onUpdate, opts = {}) {
+  const { intervalMs = 15_000, immediate = true } = opts;
+  let stopped = false;
+
+  async function tick() {
+    if (stopped || (typeof document !== 'undefined' && document.hidden)) return;
+    const [overlay, live] = await Promise.all([fetchOverlay(), fetchLive()]);
+    if (!stopped) onUpdate({ overlay, live });
+  }
+
+  const timer = setInterval(tick, intervalMs);
+  const onVis = () => {
+    if (!document.hidden) tick();
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVis);
+  }
+  if (immediate) tick();
+
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVis);
+    }
+  };
+}

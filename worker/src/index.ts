@@ -410,6 +410,15 @@ export default {
       return serveFromR2(request, env, `tiles/${z}/${tx}/${ty}.${reqExt}`, tileCache);
     }
 
+    if (url.pathname === '/sdk' || url.pathname.startsWith('/sdk/')) {
+      const assetRes = await env.ASSETS.fetch(request);
+      if (!assetRes.ok) return assetRes;
+      const hdrs = new Headers(assetRes.headers);
+      hdrs.set('Cache-Control', 'private, no-cache');
+      hdrs.set('X-Content-Type-Options', 'nosniff');
+      return new Response(assetRes.body, { status: assetRes.status, headers: hdrs });
+    }
+
     return env.ASSETS.fetch(request);
   },
 };

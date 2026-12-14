@@ -16,6 +16,15 @@ import {
 } from '../worker/src/auth.ts';
 import workerHandler from '../worker/src/index.ts';
 import { validateDistDir } from '../generator/sync_r2.mjs';
+import {
+  buildMapUrl,
+  cleanRouteName,
+  fmtPlatform,
+  getStationDepartures,
+  getThroughLinks,
+  inferServiceLabel,
+  summarizeLines,
+} from '../worker/public/sdk/live.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -24,6 +33,7 @@ test('all JS modules pass real Node syntax checks', () => {
   const jsFiles = [
     'worker/public/app.js',
     'worker/public/view3d.js',
+    'worker/public/sdk/live.js',
     'generator/build_tiles.mjs',
     'generator/jxl_worker.mjs',
     'generator/live_mtr.mjs',
@@ -187,6 +197,118 @@ test('Worker /sites/<company>/: requires auth, serves R2 static sites safely, bl
   assert.equal(trav.status, 400);
   const dotfile = await workerHandler.fetch(new Request('https://map.example.com/sites/shinkyu/.env', { headers: authHdr }), env);
   assert.equal(dotfile.status, 400);
+
+  // 7. /sdk/live.js requires auth and returns private, no-cache + nosniff
+  const sdkUnauth = await workerHandler.fetch(new Request('https://map.example.com/sdk/live.js'), env);
+  assert.equal(sdkUnauth.status, 302);
+  const sdkOk = await workerHandler.fetch(new Request('https://map.example.com/sdk/live.js', { headers: authHdr }), env);
+  assert.equal(sdkOk.status, 200);
+  assert.equal(sdkOk.headers.get('Cache-Control'), 'private, no-cache');
+  assert.equal(sdkOk.headers.get('X-Content-Type-Options'), 'nosniff');
+});
+
+test('Client SDK (/sdk/live.js): summarizeLines, getStationDepartures, throughLinks, and buildMapUrl', () => {
+  const overlay = {
+    stations: [],
+    routes: [
+      {
+        id: 'r_main',
+        name: '東三角線|上り快速|M210',
+        color: '#ff6600',
+        stops: [
+          { name: '東三角', pf: '1' },
+          { name: '富田', pf: '3' },
+          { name: 'フリージア国際空港', pf: '2' },
+        ],
+      },
+      {
+        id: 'r_sub',
+        name: '支線|各停',
+        color: '#00aaff',
+        stops: [
+          { name: '富田', pf: '引上げ線' },
+          { name: '北町', pf: '1' },
+        ],
+      },
+      {
+        id: 'r_idle',
+        name: '臨時線|普通',
+        color: '#888888',
+        stops: [
+          { name: 'A', pf: '1' },
+          { name: 'B', pf: '2' },
+        ],
+      },
+    ],
+    throughLinks: [{ fromId: 'r_main', toId: 'r_sub', station: '富田' }],
+  };
+
+  const lineDefs = [
+    { id: 'main', name: '本線', match: '東三角線' },
+    { id: 'sub', name: '支線', match: /支線/ },
+    { id: 'idle', name: '臨時線', match: ['r_idle'] },
+  ];
+
+  // 1. Unavailable & offline states
+  const unavail = summarizeLines(null, { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: 1000 }, lineDefs);
+  assert.equal(unavail.state, 'unavailable');
+  assert.equal(unavail.lines.main.level, 'unavailable');
+
+  const offline = summarizeLines(overlay, { status: 'offline', data: null, dtSinceFetch: 0, fetchedAt: 1000 }, lineDefs);
+  assert.equal(offline.state, 'offline');
+  assert.equal(offline.overallBadge, '運転休止中');
+  assert.equal(offline.lines.main.level, 'offline');
+
+  // 2. Live state: normal (0s dev), delay (90s dev), suspend (0 trains)
+  const liveOk = {
+    status: 'ok',
+    dtSinceFetch: 0,
+    fetchedAt: Date.now(),
+    data: {
+      ok: true,
+      routes: {
+        r_main: {
+          durations: [60_000, 60_000],
+          dwells: [10_000, 15_000, 10_000],
+          departures: [{ dev: 0, rels: [-30_000, 120_000] }],
+        },
+        r_sub: {
+          durations: [60_000],
+          dwells: [10_000, 10_000],
+          departures: [{ dev: 90_000, rels: [-110_000] }],
+        },
+      },
+    },
+  };
+  const sum = summarizeLines(overlay, liveOk, lineDefs, { companyLabel: 'テスト電鉄' });
+  assert.equal(sum.state, 'live');
+  assert.equal(sum.lines.main.level, 'normal');
+  assert.equal(sum.lines.main.activeCount, 1);
+  assert.equal(sum.lines.main.upcomingCount, 1);
+  assert.equal(sum.lines.sub.level, 'delay');
+  assert.equal(sum.lines.sub.maxDevSec, 90);
+  assert.equal(sum.lines.idle.level, 'suspend');
+  assert.equal(sum.totalActiveTrains, 2);
+
+  // 3. Station departures with aliases & platform formatting
+  const deps = getStationDepartures(overlay, liveOk, ['富田', 'フリージア国際空港'], { limit: 5 });
+  assert.ok(deps.length >= 2);
+  assert.equal(deps[0].stationName, '富田');
+  assert.equal(deps[0].pfLabel, '3番線');
+  assert.equal(deps[0].dest, 'フリージア国際空港');
+  assert.equal(deps[0].serviceLabel, '快速');
+  assert.equal(fmtPlatform('3'), '3番線');
+  assert.equal(fmtPlatform('引上げ線'), '引上げ線');
+  assert.equal(cleanRouteName('東三角線|上り快速|M210'), '東三角線 上り快速 M210');
+  assert.equal(inferServiceLabel('東三角線|区間快速'), '区間快速');
+  assert.equal(getThroughLinks(overlay, 'r_main').length, 1);
+
+  // 4. Deep links match app.js applyHash() format
+  assert.equal(buildMapUrl({ x: 100.4, z: -200.6, scale: 1.2, pin: true }), '/#x=100&z=-201&s=1.2&pins=100%2C-201');
+  assert.equal(
+    buildMapUrl({ mode: '3d', x: 50, z: 60, y: 72, dist: 180, yaw: 1.5, pitch: 0.6 }),
+    '/#v=3d&x=50&z=60&y=72&d=180&yaw=1.5&pitch=0.6'
+  );
 });
 
 test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region cleanup', async () => {

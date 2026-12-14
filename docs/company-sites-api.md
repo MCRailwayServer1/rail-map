@@ -1,0 +1,118 @@
+# 会社サイト向け API & `/sdk/live.js` リファレンス
+
+`/sites/<company>/` 配下に置かれた静的サイトは `rail-map` と **同一オリジン・同一認証** で動作するため、追加の CORS 設定やトークン発行なしで、以下のクライアント SDK と JSON API をそのまま利用できます。
+
+---
+
+## 1. 推奨：公式クライアント SDK (`/sdk/live.js`)
+
+`rail-map` Worker が `/sdk/live.js`（依存ゼロの ES Module、`Cache-Control: private, no-cache`）を配信しています。  
+各会社サイトから直接 import することで、`rail-map` 側のアップデートが全会社サイトへ自動反映されます。
+
+```html
+<script type="module">
+  import {
+    startLivePolling,
+    summarizeLines,
+    getStationDepartures,
+    buildMapUrl,
+    fmtClock,
+  } from '/sdk/live.js';
+
+  const lineDefs = [
+    { id: 'main', name: '本線', match: (r) => r.name.includes('〇〇本線') },
+    { id: 'branch', name: '支線', match: /〇〇支線/ },
+  ];
+
+  startLivePolling(({ overlay, live }) => {
+    const report = summarizeLines(overlay, live, lineDefs, { companyLabel: '〇〇電鉄全線' });
+    if (report.state === 'unavailable') return; // ローカル開発時など
+
+    console.log(report.overallBadge, report.overallHeading);
+    console.log(report.lines.main);
+
+    const deps = getStationDepartures(overlay, live, '中央駅', {
+      filter: '〇〇',
+      limit: 6,
+    });
+    console.log('次の発車:', deps);
+  }, { intervalMs: 15_000 });
+</script>
+```
+
+### エクスポート関数一覧 (`/sdk/live.js`)
+
+| 関数 | 役割 |
+| --- | --- |
+| `fetchOverlay({ force?, url? })` | `/data/overlay.json` を取得（同一ページ内はメモリキャッシュ） |
+| `fetchLive({ url?, staleMs? })` | `/api/live` を取得し `{ status: 'ok' \| 'offline' \| 'unavailable', data, dtSinceFetch, fetchedAt }` を返す |
+| `startLivePolling(cb, { intervalMs?, immediate? })` | `overlay` と `live` を定期取得。タブ非表示中は自動停止・復帰時に即更新。戻り値の関数で停止可能 |
+| `summarizeRoutes(overlay, live, filter, opts?)` | 条件一致する各 MTR 系統の `activeCount`（運行中本数）・`upcomingCount`（15分以内発車）・`maxDevSec`（最大遅延秒）・`nextDepSec` を集計 |
+| `summarizeLines(overlay, live, lineDefs, opts?)` | 複数路線グループのステータス（`normal` / `delay` / `major` / `suspend` / `offline`）と全体サマリーを生成 |
+| `getStationDepartures(overlay, live, stationNames, opts?)` | 指定駅（文字列または別名配列）の次発列車一覧を番線 (`pf`, `pfLabel`)・種別・行先・遅延・カウントダウン付きで返す |
+| `getThroughLinks(overlay, routeId?)` | MTR 4 デポから自動抽出した同一車両の種別変更・直通リンク (`throughLinks`) を返す |
+| `buildMapUrl({ x, z, y?, scale?, mode?, dist?, yaw?, pitch?, pin? })` | `rail-map` の 2D / 3D ビューへ直接飛ぶ URL (`/#...`) を生成 |
+| `fmtPlatform(pf)` / `fmtClock(ms, withSec?)` / `fmtDelay(sec)` / `fmtCountdown(arrSec, depSec?)` | 番線（`"3"` → `"3番線"`）・時刻・遅延・発車カウントダウン整形ヘルパー |
+
+### `summarizeLines` のステータス判定基準
+- `offline`: マイクラサーバ停止中（`/api/live` が `ok: false` または 95 秒以上更新なし）
+- `suspend`: 稼働中だが、その路線の運行中 0 本かつ 15 分以内の発車予定 0 本
+- `major`: 最大遅延が `majorDelayThresholdSec`（既定 `180` 秒 = 3分）以上
+- `delay`: 最大遅延が `delayThresholdSec`（既定 `60` 秒 = 1分）以上
+- `normal`: 上記以外の平常運転
+
+---
+
+## 2. 生エンドポイント仕様（直接利用する場合）
+
+### `GET /api/live`
+現在運行中および今後 60 分先までの MTR 4 発車ダイヤとオンラインプレイヤーを返します（`Cache-Control: private, no-store`）。
+
+```json
+{
+  "ok": true,
+  "source": "mtr4",
+  "serverTime": 1797200000000,
+  "fetchedAt": 1797200001200,
+  "activeTrainHint": 42,
+  "timings": {
+    "<routeIdHex>": { "d": [120000, 95000], "w": [20000, 17000, 30000] }
+  },
+  "routes": {
+    "<routeIdHex>": {
+      "durations": [120000, 95000],
+      "dwells": [20000, 17000, 30000],
+      "departures": [
+        { "dev": 12000, "rels": [-180000, 120000, 420000] }
+      ]
+    }
+  },
+  "players": [
+    { "name": "Steve", "x": 120, "z": -340, "stationId": "...", "routeId": "..." }
+  ]
+}
+```
+
+- `rel`（ms）は `serverTime` 基準の「始発駅発車までの相対時間」（負ならすでに発車済み）、`dev`（ms）は現在の遅延時間です。
+- 取得経過補正 `dtSinceFetch = max(0, Date.now() - fetchedAt)` を用いると、始発駅発車からの経過時間は `elapsed = dtSinceFetch - (rel + dev)` になります。
+- サーバ停止時は `{ "ok": false, "routes": {}, "players": [] }` が返ります。
+
+### `GET /data/overlay.json`
+ワールドの駅・路線・番線・種別変更・物理推定所要時間を含む静的データです（`Cache-Control: private, max-age=60`）。
+
+- `stations[]`: `{ id, hexId, name, cx, cy, cz, x1, x2, z1, z2, color }`
+- `routes[]`: `{ id, name, number, color, mode, cars, carLen, accel, decel, totalDist, estDurs, dwells, stops[] }`
+  - `stops[i]`: `{ sid, name, x, z, pf?, trackDist, straightDist, cumDist, pi }`
+    - `pf`: MTR プラットフォーム番線名（例: `"1"`, `"B2"`）
+- `throughLinks[]`: `{ fromId, toId, stationId, dwellMs }` — 同一車両が同一ホームで種別変更して直通する系統ペア
+
+### 地図ディープリンク (`/#...`)
+- **2D**: `/#x=1200&z=-450&s=0.8&pins=1200,-450`
+- **3D**: `/#v=3d&x=1200&z=-450&y=72&d=260&yaw=0.4&pitch=0.6`
+
+---
+
+## 3. 会社サイト配信ルール (`/sites/<company>/`)
+- R2 の `sites/<company>/` 配下が `https://<host>/sites/<company>/` として認証付きで配信されます。
+- 全レスポンスに `Cache-Control: private`・`X-Robots-Tag: noindex, nofollow`・`X-Content-Type-Options: nosniff` が付与されます。
+- `/sites/` にアクセスすると、R2 の `sites/index.html`（あれば優先）または `sites/index.json` を使った会社一覧ポータルが表示されます。
