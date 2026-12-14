@@ -91,10 +91,11 @@
           <div class="m-label">終点駅 (B)
             <div class="st-picker" id="picker-to"></div>
           </div>
-          <label class="m-label">計測モード / 制約
+          <label class="m-label">検索モード / 並び順
             <select id="m-mode">
-              <option value="fastest">最速（所要時間最短・種別変更対応）</option>
-              <option value="auto">最短距離（乗換可・路線ベース）</option>
+              <option value="fastest">最速順（乗換案内・複数候補）</option>
+              <option value="fewest">乗換が少ない順（楽・複数候補）</option>
+              <option value="auto">最短距離順（複数候補）</option>
               <option value="direct">直通のみ（同一路線・種別変更含む）</option>
               <option value="route">路線を指定（厳密）</option>
               <option value="rail">線路グラフ最短（路線無視・概算）</option>

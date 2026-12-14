@@ -2860,7 +2860,15 @@ function findDirectRoutes(stationIds) {
 // Route-aware multi-waypoint Dijkstra over MTR routes.
 // Supports optimize = 'dist' (shortest distance) | 'time' (fastest travel time)
 // and treats depot-chained same-train service-type changes (種別変更) as 0-transfer continuous rides!
-function findRouteTransferPath(stationIds, optimize = 'dist') {
+function findRouteTransferPath(stationIds, optsOrOptimize = 'dist') {
+  const opts = typeof optsOrOptimize === 'string' ? { optimize: optsOrOptimize } : (optsOrOptimize || {});
+  const {
+    optimize = 'dist',
+    transferPenaltyMs = 60_000,
+    transferPenaltyDist = 120,
+    routePenaltyMap = null,
+    bannedRoutes = null,
+  } = opts;
   const rts = overlay?.routes || [];
   if (rts.length === 0 || stationIds.length < 2) return null;
   const m = stationIds.length - 1;
@@ -2871,6 +2879,7 @@ function findRouteTransferPath(stationIds, optimize = 'dist') {
   const routeTimings = new Array(rts.length);
   for (let rIdx = 0; rIdx < rts.length; rIdx++) {
     routeTimings[rIdx] = getRouteTiming(rts[rIdx]);
+    if (bannedRoutes && bannedRoutes.has(rIdx)) continue;
     const stops = rts[rIdx].stops || [];
     for (let sIdx = 0; sIdx < stops.length; sIdx++) {
       const sid = stops[sIdx].sid;
@@ -2880,8 +2889,6 @@ function findRouteTransferPath(stationIds, optimize = 'dist') {
     }
   }
 
-  const TRANSFER_DIST_PENALTY = 120;      // meters: prefer direct/through over short unnecessary transfers
-  const TRANSFER_TIME_PENALTY_MS = 60_000; // 60s average transfer wait penalty (+ walk time at 4.3 m/s)
   const WALK_SPEED_MPS = 4.3;
 
   const distCost = new Map();
@@ -2918,6 +2925,7 @@ function findRouteTransferPath(stationIds, optimize = 'dist') {
     const rt = rts[rIdx];
     const curStop = rt.stops[sIdx];
     const tm = routeTimings[rIdx];
+    const rMul = routePenaltyMap?.get(rIdx) || 1.0;
 
     // 1. Advance along the same route (0 transfers, exact trackDist + hop time + intermediate stop dwell)
     if (sIdx + 1 < rt.stops.length) {
@@ -2932,7 +2940,7 @@ function findRouteTransferPath(stationIds, optimize = 'dist') {
       const stepMs = hopMs + dwellMs;
       const nextWp = (wpIdx < m && nextStop.sid === stationIds[wpIdx + 1]) ? wpIdx + 1 : wpIdx;
       const nk = stateKey(nextWp, rIdx, sIdx + 1, 1);
-      const nCost = cost + (isTime ? stepMs : (hopD + stepMs * 1e-5));
+      const nCost = cost + (isTime ? stepMs * rMul : (hopD * rMul + stepMs * 1e-5));
       if (nCost < (distCost.get(nk) ?? Infinity)) {
         distCost.set(nk, nCost);
         prev.set(nk, { prevKey: k, type: 'ride', rIdx, fromStop: sIdx, toStop: sIdx + 1, hopD, hopMs, dwellMs });
@@ -2944,6 +2952,7 @@ function findRouteTransferPath(stationIds, optimize = 'dist') {
     const throughTargetSet = new Set();
     if (onBoard === 1 && sIdx === rt.stops.length - 1) {
       for (const lk of (throughOutByRouteIdx.get(rIdx) || [])) {
+        if (bannedRoutes && bannedRoutes.has(lk.toRIdx)) continue;
         throughTargetSet.add(lk.toRIdx);
         const dwellMs = getThroughDwellMs(rt, lk);
         const nk = stateKey(wpIdx, lk.toRIdx, 0, 0);
@@ -2976,7 +2985,7 @@ function findRouteTransferPath(stationIds, optimize = 'dist') {
         const walk = Math.hypot(targetStop.x - curStop.x, targetStop.z - curStop.z);
         const walkTimeMs = Math.round((walk / WALK_SPEED_MPS) * 1000);
         const nk = stateKey(wpIdx, occ.rIdx, occ.sIdx, 0);
-        const nCost = cost + (isTime ? (walkTimeMs + TRANSFER_TIME_PENALTY_MS) : (walk + TRANSFER_DIST_PENALTY));
+        const nCost = cost + (isTime ? (walkTimeMs + transferPenaltyMs) : (walk + transferPenaltyDist));
         if (nCost < (distCost.get(nk) ?? Infinity)) {
           distCost.set(nk, nCost);
           prev.set(nk, {
@@ -3054,14 +3063,22 @@ function findRouteTransferPath(stationIds, optimize = 'dist') {
       });
     }
   }
+  // Reject nonsensical zigzag that boards the exact same route twice
+  const seenR = new Set();
   for (const leg of legs) {
+    if (seenR.has(leg.routeIdx)) return null;
+    seenR.add(leg.routeIdx);
     leg.pts = sliceRoutePts(leg.route, leg.startIdx, leg.endIdx);
     leg.stops = leg.route.stops.slice(leg.startIdx, leg.endIdx + 1);
   }
   const routeSig = legs.map((l) => `${l.routeIdx}:${l.startIdx}-${l.endIdx}`).join('|');
+  const stopSeqSig = legs.map((l) => l.stops.map((s) => s.sid).join(',')).join('|');
+  const walkTotalMs = Math.round((totalWalkDist / WALK_SPEED_MPS) * 1000);
+  const estTotalMs = totalRideTimeMs + walkTotalMs + transfers * 60_000;
   return {
     totalRailDist,
     totalRideTimeMs,
+    estTotalMs,
     timingSource: allLive ? 'live' : 'est',
     transfers,
     throughCount,
@@ -3069,7 +3086,120 @@ function findRouteTransferPath(stationIds, optimize = 'dist') {
     legs,
     connectors,
     routeSig,
+    stopSeqSig,
   };
+}
+
+// Transit-app style multi-route candidate planner:
+// Generates diverse, non-dominated alternatives (fastest, fewest transfers / through-service, shortest, alt lines).
+function findMultiRouteCandidates(stationIds, sortMode = 'fastest', maxCands = 5) {
+  const byKey = new Map();
+  function add(res) {
+    if (!res || !res.legs || res.legs.length === 0) return;
+    const key = `${res.transfers}|${res.throughCount}|${res.stopSeqSig}`;
+    const ex = byKey.get(key);
+    if (!ex || res.estTotalMs < ex.estTotalMs || (res.estTotalMs === ex.estTotalMs && res.totalRailDist < ex.totalRailDist)) {
+      byKey.set(key, res);
+    }
+  }
+
+  // 1. Core portfolio across optimization trade-offs
+  add(findRouteTransferPath(stationIds, { optimize: 'time', transferPenaltyMs: 60_000 }));
+  add(findRouteTransferPath(stationIds, { optimize: 'time', transferPenaltyMs: 240_000 }));
+  add(findRouteTransferPath(stationIds, { optimize: 'time', transferPenaltyMs: 900_000 }));
+  add(findRouteTransferPath(stationIds, { optimize: 'dist', transferPenaltyDist: 120 }));
+  add(findRouteTransferPath(stationIds, { optimize: 'dist', transferPenaltyDist: 1200 }));
+
+  // 2. Diversify by excluding each leg of top core candidates (reveals Rapid, Semi-Rapid+Local, Airport Exp, Shinkansen alts)
+  const seeds = [...byKey.values()];
+  for (const seed of seeds) {
+    for (const lg of seed.legs) {
+      const ban = new Set([lg.routeIdx]);
+      add(findRouteTransferPath(stationIds, { optimize: 'time', transferPenaltyMs: 60_000, bannedRoutes: ban }));
+      add(findRouteTransferPath(stationIds, { optimize: 'time', transferPenaltyMs: 900_000, bannedRoutes: ban }));
+    }
+  }
+
+  // 3. Soft penalty rounds for additional distinct corridors
+  const pen = new Map();
+  for (let round = 0; round < 3; round++) {
+    for (const c of byKey.values()) {
+      for (const lg of c.legs) pen.set(lg.routeIdx, (pen.get(lg.routeIdx) || 1.0) * 1.45);
+    }
+    add(findRouteTransferPath(stationIds, { optimize: 'time', transferPenaltyMs: 60_000, routePenaltyMap: pen }));
+  }
+
+  let list = [...byKey.values()];
+  if (list.length === 0) return [];
+
+  const minEst = Math.min(...list.map((c) => c.estTotalMs));
+  const minDist = Math.min(...list.map((c) => c.totalRailDist));
+  const minTr = Math.min(...list.map((c) => c.transfers));
+
+  // Prune strictly dominated or extreme detour routes
+  list = list.filter((c) => {
+    if (c.transfers > minTr && c.estTotalMs > minEst * 1.85 && c.totalRailDist > minDist + 100) return false;
+    for (const o of list) {
+      if (o === c) continue;
+      if (o.transfers < c.transfers && o.estTotalMs <= c.estTotalMs && o.totalRailDist <= c.totalRailDist + 120) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  // Always preserve key champions (fastest, fewest transfers, meaningfully shorter) inside top maxCands
+  const cmpFast = (a, b) => a.estTotalMs - b.estTotalMs || a.transfers - b.transfers || a.totalRailDist - b.totalRailDist;
+  const cmpEasy = (a, b) => a.transfers - b.transfers || a.estTotalMs - b.estTotalMs || a.totalRailDist - b.totalRailDist;
+  const cmpShort = (a, b) => a.totalRailDist - b.totalRailDist || a.estTotalMs - b.estTotalMs || a.transfers - b.transfers;
+
+  const byFast = [...list].sort(cmpFast);
+  const byEasy = [...list].sort(cmpEasy);
+  const byShort = [...list].sort(cmpShort);
+
+  const picked = [];
+  const pickedSet = new Set();
+  const pickOne = (cand) => {
+    if (cand && !pickedSet.has(cand)) {
+      pickedSet.add(cand);
+      picked.push(cand);
+    }
+  };
+  pickOne(byFast[0]);
+  pickOne(byEasy[0]);
+  if (byShort[0] && byShort[0].totalRailDist + 120 < byFast[0].totalRailDist) pickOne(byShort[0]);
+
+  const primaryList = sortMode === 'fewest' ? byEasy : (sortMode === 'auto' ? byShort : byFast);
+  for (const c of primaryList) {
+    if (picked.length >= maxCands) break;
+    pickOne(c);
+  }
+
+  const finalCmp = sortMode === 'fewest' ? cmpEasy : (sortMode === 'auto' ? cmpShort : cmpFast);
+  picked.sort(finalCmp);
+
+  // Assign transit-app badges: 早 (fastest), 楽 (fewest transfers), 短 (shortest when dist varies meaningfully), 種別変更 (through)
+  const pMinEst = Math.min(...picked.map((c) => c.estTotalMs));
+  const pMinTr = Math.min(...picked.map((c) => c.transfers));
+  const pMinDist = Math.min(...picked.map((c) => c.totalRailDist));
+  const pMaxDist = Math.max(...picked.map((c) => c.totalRailDist));
+  const hasDistSpread = (pMaxDist - pMinDist) >= 100;
+  const easiestBestEst = Math.min(...picked.filter((c) => c.transfers === pMinTr).map((c) => c.estTotalMs));
+
+  for (const c of picked) {
+    c.badges = [];
+    if (c.estTotalMs <= pMinEst + 5000) c.badges.push({ cls: 'm-pill-fast', label: '早' });
+    if (c.transfers === pMinTr && (pMinTr === 0 || c.estTotalMs <= easiestBestEst + 15000)) {
+      c.badges.push({ cls: 'm-pill-easy', label: '楽' });
+    }
+    if (hasDistSpread && c.totalRailDist <= pMinDist + 40) {
+      c.badges.push({ cls: 'm-pill-short', label: '短' });
+    }
+    if (c.transfers === 0 && c.throughCount > 0) {
+      c.badges.push({ cls: 'm-pill-through', label: '種別変更' });
+    }
+  }
+  return picked;
 }
 
 function renderMultiLegCardsAndHighlight(legs, connectors, viaObjs) {
@@ -3199,7 +3329,8 @@ function fitViewportToHighlight(a, b, highlight) {
   updateHash();
 }
 
-function recalcMeasure() {
+function recalcMeasure(opts = {}) {
+  const shouldFit = opts.fit !== false;
   const mode = selMode ? selMode.value : 'fastest';
   if (selRouteWrap) selRouteWrap.classList.toggle('hidden', mode !== 'route');
 
@@ -3358,19 +3489,20 @@ function recalcMeasure() {
         }
       }
     }
-  } else if (a.kind === 'mtr' && (mode === 'fastest' || mode === 'auto')) {
-    // Route-aware search: fastest (time-optimal) or auto (distance-optimal), honoring same-train through-service (種別変更)!
-    const isFastest = mode === 'fastest';
+  } else if (a.kind === 'mtr' && (mode === 'fastest' || mode === 'fewest' || mode === 'auto')) {
+    // Transit-app style multi-route candidate search (fastest / fewest transfers / shortest distance)
     const seqIds = seqObjs.map((s) => s.id);
-    const rp = findRouteTransferPath(seqIds, isFastest ? 'time' : 'dist');
-    const altRp = findRouteTransferPath(seqIds, isFastest ? 'dist' : 'time');
-    if (rp && rp.legs.length > 0) {
+    const cands = findMultiRouteCandidates(seqIds, mode, 5);
+    if (cands.length > 0) {
+      if (measureDirectIdx >= cands.length) measureDirectIdx = 0;
+      const rp = cands[measureDirectIdx];
       const rendered = renderMultiLegCardsAndHighlight(rp.legs, rp.connectors, viaObjs);
       highlight = rendered.highlight;
       const totalTimeMs = rendered.totalTimeMs ?? rp.totalRideTimeMs;
       const isDirect = rp.transfers === 0;
       const hasThrough = rp.throughCount > 0;
       const estSuffix = rendered.timingSource === 'est' ? '・推定' : '';
+      const isDistMode = mode === 'auto';
 
       const badgeHtml = isDirect
         ? (hasThrough
@@ -3380,32 +3512,61 @@ function recalcMeasure() {
 
       const warnHtml = isDirect
         ? ''
-        : `<div class="m-warn">路線乗換を ${rp.transfers} 回含みます（乗車線路の合計距離を表示。ホーム間移動 計${Math.round(rp.totalWalkDist)} m${isFastest ? '・乗換待ち目安各60秒を探索に加味' : ' は距離に含まれません'}）。</div>`;
+        : `<div class="m-warn">路線乗換を ${rp.transfers} 回含みます（ホーム間移動 計${Math.round(rp.totalWalkDist)} m・目安時間には乗換待ち各60秒を加味）。</div>`;
 
-      const mainBigHtml = isFastest
-        ? `<div class="m-big" style="color:#38bdf8">${totalTimeMs ? `約 ${fmtDur(totalTimeMs)}` : fmtDist(rp.totalRailDist)}</div>
-           <div class="sp-sub" style="margin:2px 0 4px;color:#cbd5e1;font-weight:700">乗車距離: ${fmtDist(rp.totalRailDist)}（${isDirect ? (hasThrough ? '途中停車・種別変更停車含む' : '途中停車含む') : '乗換待ち除く乗車時間計'}${estSuffix}）</div>`
-        : `<div class="m-big">${fmtDist(rp.totalRailDist)}</div>
-           ${totalTimeMs > 0 ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">${isDirect ? `所要時間: 約 ${fmtDur(totalTimeMs)}（${hasThrough ? '途中停車・種別変更停車含む' : '途中停車含む'}${estSuffix}）` : `乗車時間計: 約 ${fmtDur(totalTimeMs)}（乗換待ち除く${estSuffix}）`}</div>` : ''}`;
+      const mainBigHtml = isDistMode
+        ? `<div class="m-big">${fmtDist(rp.totalRailDist)}</div>
+           ${totalTimeMs > 0 ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">${isDirect ? `所要時間: 約 ${fmtDur(totalTimeMs)}（${hasThrough ? '途中停車・種別変更停車含む' : '途中停車含む'}${estSuffix}）` : `乗車時間計: 約 ${fmtDur(totalTimeMs)} / 乗換込目安: 約 ${fmtDur(rp.estTotalMs)}${estSuffix ? '（推定）' : ''}`}</div>` : ''}`
+        : `<div class="m-big" style="color:#38bdf8">${isDirect ? `約 ${fmtDur(totalTimeMs)}` : `目安 約 ${fmtDur(rp.estTotalMs)}`}</div>
+           <div class="sp-sub" style="margin:2px 0 4px;color:#cbd5e1;font-weight:700">${isDirect
+             ? `乗車距離: ${fmtDist(rp.totalRailDist)}（${hasThrough ? '途中停車・種別変更停車含む' : '途中停車含む'}${estSuffix}）`
+             : `乗車計 ${fmtDur(totalTimeMs)} · 乗車距離 ${fmtDist(rp.totalRailDist)}（乗換${rp.transfers}回${estSuffix}）`}</div>`;
 
-      let altTipHtml = '';
-      if (altRp && altRp.routeSig !== rp.routeSig) {
-        const altMode = isFastest ? 'auto' : 'fastest';
-        const altLabel = isFastest
-          ? `📏 最短距離ルートあり: ${fmtDistShort(altRp.totalRailDist)}${altRp.totalRideTimeMs ? ` / 約 ${fmtDur(altRp.totalRideTimeMs)}` : ''}`
-          : `⚡ より速い最速ルートあり: 約 ${fmtDur(altRp.totalRideTimeMs)} / ${fmtDistShort(altRp.totalRailDist)}`;
-        altTipHtml = `<button class="m-alt-tip" data-switch-mode="${altMode}">
-          <span>${escHtml(altLabel)}</span><span>切替 →</span>
-        </button>`;
+      // Multi-route candidate selector cards (Yahoo/Jorudan style)
+      let candsHtml = '';
+      if (cands.length > 1) {
+        const cards = cands.map((c, idx) => {
+          const pills = (c.badges || []).map((b) => `<span class="m-pill ${b.cls}">${b.label}</span>`).join('');
+          const timeLabel = c.transfers === 0
+            ? `約 ${fmtDur(c.totalRideTimeMs)}`
+            : `約 ${fmtDur(c.estTotalMs)}`;
+          const trLabel = c.transfers === 0
+            ? (c.throughCount > 0 ? '乗換0回（種別変更）' : '乗換0回（直通）')
+            : `乗換 ${c.transfers}回${c.throughCount > 0 ? ` · 種別変更${c.throughCount}` : ''}`;
+          const pathParts = c.legs.map((lg, li) => {
+            const t = routeTitleAndSub(lg.route).title;
+            const segHtml = `<span><i class="m-rcand-dot" style="background:${lg.route.color}"></i>${escHtml(t)}</span>`;
+            if (li === 0) return segHtml;
+            const conn = c.connectors[li - 1];
+            const jn = conn?.station ? conn.station.shortName : '';
+            const sep = conn?.kind === 'through'
+              ? `<span class="m-rcand-through-arrow">⇄${escHtml(jn)}⇄</span>`
+              : `<span class="m-rcand-arrow">→ ${escHtml(jn)} →</span>`;
+            return sep + segHtml;
+          }).join('');
+          return `<button class="m-rcand ${idx === measureDirectIdx ? 'active' : ''}" data-cand="${idx}">
+            <div class="m-rcand-top">
+              <div class="m-rcand-left"><span class="m-rcand-num">ルート${idx + 1}</span>${pills}</div>
+              <span class="m-rcand-time">${timeLabel}</span>
+            </div>
+            <div class="m-rcand-meta">
+              <span>${trLabel}</span>
+              <span>${fmtDistShort(c.totalRailDist)}</span>
+            </div>
+            <div class="m-rcand-path">${pathParts}</div>
+          </button>`;
+        }).join('');
+        candsHtml = `<div class="sp-sec-h" style="margin-bottom:4px">ルート候補（${cands.length}件・クリックで切替）</div>
+          <div class="m-route-cands">${cards}</div>`;
       }
 
       railHtml = `<div class="m-box">
-        <div class="m-head-row">
-          <span class="sp-sec-h">${isFastest ? '最速ルート (MTR・種別変更対応)' : '最短距離ルート (MTR・種別変更対応)'}</span>
+        ${candsHtml}
+        <div class="m-head-row" style="${cands.length > 1 ? 'margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.08)' : ''}">
+          <span class="sp-sec-h">${cands.length > 1 ? `ルート${measureDirectIdx + 1} 詳細` : '経路詳細 (MTR)'}</span>
           ${badgeHtml}
         </div>
         ${mainBigHtml}
-        ${altTipHtml}
         ${warnHtml}
         ${rendered.legsHtml}
       </div>`;
@@ -3543,24 +3704,24 @@ function recalcMeasure() {
   mResult.querySelectorAll('[data-cand]').forEach((el) => {
     el.onclick = () => {
       measureDirectIdx = Number(el.dataset.cand);
-      recalcMeasure();
+      recalcMeasure({ fit: false });
     };
   });
   mResult.querySelectorAll('[data-switch-mode]').forEach((el) => {
     el.onclick = () => {
       if (selMode) selMode.value = el.dataset.switchMode;
       measureDirectIdx = 0;
-      recalcMeasure();
+      recalcMeasure({ fit: false });
     };
   });
   const btnSwFastest = document.getElementById('btn-switch-fastest');
-  if (btnSwFastest) btnSwFastest.onclick = () => { if (selMode) selMode.value = 'fastest'; recalcMeasure(); };
+  if (btnSwFastest) btnSwFastest.onclick = () => { if (selMode) selMode.value = 'fastest'; measureDirectIdx = 0; recalcMeasure(); };
   const btnSwAuto = document.getElementById('btn-switch-auto');
-  if (btnSwAuto) btnSwAuto.onclick = () => { if (selMode) selMode.value = 'auto'; recalcMeasure(); };
+  if (btnSwAuto) btnSwAuto.onclick = () => { if (selMode) selMode.value = 'auto'; measureDirectIdx = 0; recalcMeasure(); };
   const btnInSwap = document.getElementById('btn-inline-swap');
   if (btnInSwap) btnInSwap.onclick = swapMeasureEndpoints;
 
-  fitViewportToHighlight(a, b, highlight);
+  if (shouldFit) fitViewportToHighlight(a, b, highlight);
   scheduleRender();
 }
 
