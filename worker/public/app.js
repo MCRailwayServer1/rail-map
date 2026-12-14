@@ -295,6 +295,19 @@ function fmtCountdown(waitMs) {
   return `あと${fmtDur(waitMs)}発`;
 }
 
+function fmtPlatform(pf) {
+  const s = String(pf || '').trim();
+  if (!s) return '';
+  if (/(番線|線|ホーム|本)$/.test(s)) return s;
+  return `${s}番線`;
+}
+
+function pfBadgeHtml(pf, suffix = '', extraCls = '') {
+  const label = fmtPlatform(pf);
+  if (!label) return '';
+  return `<span class="pf-badge${extraCls ? ' ' + extraCls : ''}">${escHtml(label + suffix)}</span>`;
+}
+
 function hasLiveDepartures(nowPerf = performance.now()) {
   return isLiveFresh(nowPerf) && Boolean(liveSnapshot?.routes) && Object.keys(liveSnapshot.routes).length > 0;
 }
@@ -1001,6 +1014,7 @@ function getStationLiveArrivals(stationId, limit = 6) {
               rIdx: overlay.routes.indexOf(rt),
               title: rt._title || rt.name,
               dest,
+              pf: stops[si].pf || '',
               arrSec: Math.round(arrInMs / 1000),
               depSec: Math.round(depInMs / 1000),
               devSec: Math.round(dev / 1000),
@@ -2150,7 +2164,7 @@ function renderTrainTab() {
         tlHtml += `<div class="jr-stop-block">
           <div class="jr-stop-item ${isPassed ? 'passed' : ''} ${isHere ? 'current' : ''}" data-tx="${sp.x}" data-tz="${sp.z}">
             <div class="jr-node-col"><span class="jr-node" style="--rt-col:${tr.color}"></span></div>
-            <span class="jr-stop-name">${escHtml(stName)}</span>
+            <span class="jr-stop-name">${escHtml(stName)}${pfBadgeHtml(sp.pf)}</span>
             ${etaHtml}
           </div>`;
 
@@ -2359,7 +2373,7 @@ function renderStationInfo(st) {
           const dev = a.devSec > 1 ? ` (+${a.devSec}s)` : '';
           return `<div class="route-pill" style="border-left-color:${a.route.color}" data-ridx="${a.rIdx}">
             <div class="route-main">
-              <div class="route-name">${routeModeBadgeHtml(a.route)}${escHtml(a.title)}</div>
+              <div class="route-name">${routeModeBadgeHtml(a.route)}${escHtml(a.title)}${pfBadgeHtml(a.pf)}</div>
               <div class="route-sub">→ ${escHtml(a.dest)} 方面${escHtml(dev)}</div>
             </div>
             <span class="dist-val">${eta}</span>
@@ -2509,7 +2523,7 @@ function showRouteDetail(rIdx) {
       : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''} / 計${fmtDistShort(sp.cumDist)}`;
     html += `<div class="stop-row" data-x="${sp.x}" data-z="${sp.z}" data-sid="${sp.sid ?? ''}">
       <span class="stop-dot" style="background:${rt.color}"></span>
-      <span>${escHtml(sp.name.split('|')[0])}</span>
+      <span>${escHtml(sp.name.split('|')[0])}${pfBadgeHtml(sp.pf)}</span>
       <span class="stop-hop">${hop}</span>
     </div>`;
   });
@@ -3898,32 +3912,46 @@ function renderMultiLegCardsAndHighlight(legs, connectors, viaObjs) {
 
     const prevConn = i > 0 ? connectors[i - 1] : null;
     const firstTag = prevConn?.kind === 'through' ? '種別変更発' : (i === 0 ? '乗車' : '乗換発');
+    const depPf = leg.stops[0]?.pf || '';
+    const arrPf = leg.stops[leg.stops.length - 1]?.pf || '';
     const stopRows = leg.stops.map((sp, si) => {
+      const isFirst = si === 0;
+      const isLast = si === leg.stops.length - 1;
       const hopMs = (si > 0 && legTm?.d) ? Number(legTm.d[leg.startIdx + si - 1] || 0) : 0;
       const clkEpoch = lgLive?.stopClocksMs?.[si];
       const clkHtml = Number.isFinite(clkEpoch)
-        ? `<span class="stop-clock">${fmtClock(clkEpoch)}${si === 0 ? '発' : (si === leg.stops.length - 1 ? '着' : '')}</span>`
+        ? `<span class="stop-clock">${fmtClock(clkEpoch)}${isFirst ? '発' : (isLast ? '着' : '')}</span>`
         : '';
-      const devNote = (si === 0 && lgLive && lgLive.devSec > 1) ? ` (+${lgLive.devSec}秒)` : '';
-      const hop = si === 0
+      const pfHtml = isFirst
+        ? pfBadgeHtml(sp.pf, '発', 'pf-dep')
+        : (isLast ? pfBadgeHtml(sp.pf, '着', 'pf-arr') : pfBadgeHtml(sp.pf));
+      const devNote = (isFirst && lgLive && lgLive.devSec > 1) ? ` (+${lgLive.devSec}秒)` : '';
+      const hop = isFirst
         ? `${firstTag}${devNote}`
         : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''}`;
       return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
         <span class="stop-dot" style="background:${leg.route.color}"></span>
-        <span>${clkHtml}${escHtml(sp.name.split('|')[0])}</span>
+        <span>${clkHtml}${escHtml(sp.name.split('|')[0])}${pfHtml}</span>
         <span class="stop-hop">${hop}</span>
       </div>`;
     }).join('');
     const headRight = lgLive
       ? `${fmtClock(lgLive.depEpoch)}→${fmtClock(lgLive.arrEpoch)} · ${fmtDistShort(leg.dist)}`
       : `${fmtDistShort(leg.dist)}${legTimeMs ? ` · ${fmtDur(legTimeMs)}` : ''}`;
+    const legPfBar = (depPf || arrPf)
+      ? `<div class="m-leg-pf">${depPf ? `<span>発: <b>${escHtml(fmtPlatform(depPf))}</b></span>` : ''}${depPf && arrPf ? '<span>→</span>' : ''}${arrPf ? `<span>着: <b>${escHtml(fmtPlatform(arrPf))}</b></span>` : ''}</div>`
+      : '';
     legsHtml += `<div class="m-leg-card" style="border-left-color:${leg.route.color}">
       <div class="m-leg-head"><span>${routeModeBadgeHtml(leg.route)}${escHtml(lt)}</span><span class="dist-val">${headRight}</span></div>
+      ${legPfBar}
       ${stopRows}
     </div>`;
 
     if (i < connectors.length) {
       const conn = connectors[i];
+      const nextLeg = legs[i + 1];
+      const fromPf = arrPf;
+      const toPf = nextLeg?.stops?.[0]?.pf || '';
       if (conn.kind === 'through') {
         const jName = conn.station ? conn.station.shortName : '直通駅';
         const dw = conn.live ? conn.live.dwellMs : (conn.dwellMs || 0);
@@ -3934,11 +3962,12 @@ function renderMultiLegCardsAndHighlight(legs, connectors, viaObjs) {
           kind: 'through',
           tag: '種別変更',
         });
+        const pfNote = fromPf ? `（${fmtPlatform(fromPf)}・同一ホーム）` : '';
         const thRight = conn.live
           ? `${fmtClock(conn.live.arrEpoch)}着→${fmtClock(conn.live.depEpoch)}発（停車 ${fmtDur(dw)}）`
           : `停車 ${fmtDur(dw)}`;
         legsHtml += `<div class="m-through-sep" data-jump-xy="${conn.pt[0]},${conn.pt[1]}">
-          <span>⇄ 種別変更（直通・乗換不要）: ${escHtml(jName)}</span>
+          <span>⇄ 種別変更: ${escHtml(jName)}${escHtml(pfNote)}</span>
           <span>${thRight}</span>
         </div>`;
       } else {
@@ -3952,11 +3981,14 @@ function renderMultiLegCardsAndHighlight(legs, connectors, viaObjs) {
           kind: 'transfer',
           tag: '乗換',
         });
+        const pfMove = (fromPf || toPf)
+          ? ` (${fromPf ? `${fmtPlatform(fromPf)}着` : '?'}→${toPf ? `${fmtPlatform(toPf)}発` : '?'})`
+          : '';
         const trRight = conn.live
           ? `徒歩 ${Math.round(conn.walk)}m · 待ち ${fmtDur(conn.live.waitMs) || '0秒'}`
           : `ホーム間 ${Math.round(conn.walk)} m`;
         legsHtml += `<div class="m-transfer-sep" data-jump-xy="${conn.fromPt[0]},${conn.fromPt[1]}">
-          <span>⇅ 乗換: ${escHtml(trName)}</span>
+          <span>⇅ 乗換: ${escHtml(trName)}${escHtml(pfMove)}</span>
           <span>${trRight}</span>
         </div>`;
       }
@@ -4164,13 +4196,18 @@ function recalcMeasure(opts = {}) {
           const mTimeMs = getRouteSpanTimeMs(rt, m.startIdx, m.endIdx);
           const mTm = getRouteTiming(rt);
           const stopRows = m.stops.map((sp, i) => {
+            const isFirst = i === 0;
+            const isLast = i === m.stops.length - 1;
             const hopMs = (i > 0 && mTm?.d) ? Number(mTm.d[m.startIdx + i - 1] || 0) : 0;
-            const hop = i === 0
+            const pfHtml = isFirst
+              ? pfBadgeHtml(sp.pf, '発', 'pf-dep')
+              : (isLast ? pfBadgeHtml(sp.pf, '着', 'pf-arr') : pfBadgeHtml(sp.pf));
+            const hop = isFirst
               ? '起点'
               : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''} / 計${fmtDistShort((sp.cumDist || 0) - (m.stops[0].cumDist || 0))}`;
             return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
               <span class="stop-dot" style="background:${rt.color}"></span>
-              <span>${escHtml(sp.name.split('|')[0])}</span>
+              <span>${escHtml(sp.name.split('|')[0])}${pfHtml}</span>
               <span class="stop-hop">${hop}</span>
             </div>`;
           }).join('');
@@ -4287,6 +4324,12 @@ function recalcMeasure(opts = {}) {
               : `<span class="m-rcand-arrow">→ ${escHtml(jn)}${conn?.live ? `(待${fmtDur(conn.live.waitMs) || '0秒'})` : ''} →</span>`;
             return sep + segHtml;
           }).join('');
+          const firstPf = c.legs[0]?.stops?.[0]?.pf || '';
+          const lastLg = c.legs[c.legs.length - 1];
+          const lastPf = lastLg?.stops?.[lastLg.stops.length - 1]?.pf || '';
+          const pfPairTxt = (firstPf || lastPf)
+            ? ` · ${firstPf ? `${fmtPlatform(firstPf)}発` : ''}→${lastPf ? `${fmtPlatform(lastPf)}着` : ''}`
+            : '';
           return `<button class="m-rcand ${idx === measureDirectIdx ? 'active' : ''}" data-cand="${idx}">
             <div class="m-rcand-top">
               <div class="m-rcand-left"><span class="m-rcand-num">ルート${idx + 1}</span>${pills}</div>
@@ -4294,7 +4337,7 @@ function recalcMeasure(opts = {}) {
             </div>
             <div class="m-rcand-meta">
               <span>${trLabel}</span>
-              <span>${fmtDistShort(c.totalRailDist)}</span>
+              <span>${fmtDistShort(c.totalRailDist)}${escHtml(pfPairTxt)}</span>
             </div>
             <div class="m-rcand-path">${pathParts}</div>
           </button>`;

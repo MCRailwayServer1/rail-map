@@ -1,8 +1,10 @@
-import { AuthEnv, handleAuthRoute, requireAuth } from './auth';
+import { type AuthEnv, handleAuthRoute, requireAuth } from './auth.ts';
 
 export interface Env extends AuthEnv {
   ASSETS: Fetcher;
   MAP_BUCKET: R2Bucket;
+  SITES_BUCKET?: R2Bucket;       // Optional dedicated R2 bucket for /sites/<company>/ (defaults to MAP_BUCKET)
+  SITES_R2_PREFIX?: string;      // Optional R2 prefix for static company sites (default "sites")
   R2_PREFIX?: string;
   TILE_CACHE_SECONDS?: string;
   LIVE_UPSTREAM_URL?: string;    // Optional Cloudflare Tunnel URL serving /api/live
@@ -14,12 +16,241 @@ const TILE_RE = /^\/tiles\/(\d+)\/(-?\d+)\/(-?\d+)\.(jxl|webp|auto)$/;
 const HM_RE = /^\/hm\/(-?\d+)\/(-?\d+)\.bin$/;
 const BLDG_RE = /^\/bldg\/(-?\d+)\/(-?\d+)\.bin$/;
 const GROUND_RE = /^\/ground\/(-?\d+)\/(-?\d+)\.webp$/;
+const SITE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 
 function contentTypeFor(key: string): string {
-  if (key.endsWith('.jxl')) return 'image/jxl';
-  if (key.endsWith('.webp')) return 'image/webp';
-  if (key.endsWith('.json')) return 'application/json; charset=utf-8';
+  const lower = key.toLowerCase();
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html; charset=utf-8';
+  if (lower.endsWith('.css')) return 'text/css; charset=utf-8';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'application/javascript; charset=utf-8';
+  if (lower.endsWith('.json') || lower.endsWith('.map')) return 'application/json; charset=utf-8';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.jxl')) return 'image/jxl';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.ico')) return 'image/x-icon';
+  if (lower.endsWith('.avif')) return 'image/avif';
+  if (lower.endsWith('.woff2')) return 'font/woff2';
+  if (lower.endsWith('.woff')) return 'font/woff';
+  if (lower.endsWith('.ttf')) return 'font/ttf';
+  if (lower.endsWith('.otf')) return 'font/otf';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.txt') || lower.endsWith('.md')) return 'text/plain; charset=utf-8';
+  if (lower.endsWith('.xml')) return 'application/xml; charset=utf-8';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.ogg')) return 'audio/ogg';
+  if (lower.endsWith('.wasm')) return 'application/wasm';
   return 'application/octet-stream';
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] || c));
+}
+
+function siteCacheControl(key: string): string {
+  const lower = key.toLowerCase();
+  if (lower.endsWith('.html') || lower.endsWith('.htm') || lower.endsWith('.json')) {
+    return 'private, no-cache';
+  }
+  return 'private, max-age=300';
+}
+
+function sanitizeSiteRelPath(rawPath: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\0') || decoded.includes('\\')) return null;
+  const parts = decoded.split('/');
+  const clean: string[] = [];
+  for (const seg of parts) {
+    if (!seg) continue;
+    if (seg === '.' || seg === '..' || seg.startsWith('.')) return null;
+    clean.push(seg);
+  }
+  return clean.join('/');
+}
+
+async function serveSiteObject(
+  request: Request,
+  bucket: R2Bucket,
+  key: string,
+  status = 200
+): Promise<Response | null> {
+  const obj = await bucket.get(key);
+  if (!obj) return null;
+
+  const baseHeaders: Record<string, string> = {
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'same-origin',
+    'X-Robots-Tag': 'noindex, nofollow',
+    'Cache-Control': siteCacheControl(key),
+  };
+
+  if (status === 200) {
+    const etag = obj.httpEtag;
+    const inm = request.headers.get('If-None-Match');
+    if (inm && inm === etag) {
+      return new Response(null, { status: 304, headers: { ETag: etag, ...baseHeaders } });
+    }
+    const headers = new Headers({
+      'Content-Type': obj.httpMetadata?.contentType || contentTypeFor(key),
+      ETag: etag,
+      ...baseHeaders,
+    });
+    return new Response(request.method === 'HEAD' ? null : obj.body, { status: 200, headers });
+  }
+
+  const headers = new Headers({
+    'Content-Type': obj.httpMetadata?.contentType || contentTypeFor(key),
+    ...baseHeaders,
+    'Cache-Control': 'private, no-store',
+  });
+  return new Response(request.method === 'HEAD' ? null : obj.body, { status, headers });
+}
+
+async function handleCompanySites(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+  }
+
+  const bucket = env.SITES_BUCKET || env.MAP_BUCKET;
+  const mapPrefix = (env.R2_PREFIX || '').replace(/^\/+|\/+$/g, '');
+  const siteRoot = (env.SITES_R2_PREFIX || 'sites').replace(/^\/+|\/+$/g, '');
+  const basePrefix = !env.SITES_BUCKET && mapPrefix ? `${mapPrefix}/${siteRoot}` : siteRoot;
+
+  if (url.pathname === '/sites') {
+    return Response.redirect(`${url.origin}/sites/${url.search}`, 301);
+  }
+
+  // Portal index: /sites/ (prefer custom sites/index.html in R2, otherwise render auto directory index)
+  if (url.pathname === '/sites/') {
+    const customIndex = await serveSiteObject(request, bucket, `${basePrefix}/index.html`);
+    if (customIndex) return customIndex;
+
+    const listed = await bucket.list({ prefix: `${basePrefix}/`, delimiter: '/' });
+    const companies = (listed.delimitedPrefixes || [])
+      .map((p) => p.slice(`${basePrefix}/`.length).replace(/\/+$/, ''))
+      .filter((slug) => SITE_SLUG_RE.test(slug))
+      .sort();
+
+    // Optional metadata file sites/index.json: { "shinkyu": { "title": "進急電鉄", "desc": "..." } }
+    let meta: Record<string, { title?: string; desc?: string }> = {};
+    const metaObj = await bucket.get(`${basePrefix}/index.json`);
+    if (metaObj) {
+      try {
+        meta = JSON.parse(await metaObj.text());
+      } catch {
+        // Ignore malformed optional metadata
+      }
+    }
+
+    const cards = companies.length
+      ? companies
+          .map((slug) => {
+            const info = meta[slug] || {};
+            const title = escapeHtml(info.title || slug);
+            const desc = info.desc ? `<div class="desc">${escapeHtml(info.desc)}</div>` : '';
+            return `<a class="card" href="/sites/${encodeURIComponent(slug)}/"><div class="title">${title}</div><div class="slug">/sites/${escapeHtml(slug)}/</div>${desc}</a>`;
+          })
+          .join('')
+      : '<div class="empty">まだサイトが公開されていません。</div>';
+
+    const html = `<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>会社サイト一覧</title>
+<style>
+  body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,sans-serif;padding:28px 18px}
+  main{max-width:760px;margin:0 auto}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
+  h1{margin:0;font-size:20px}
+  a.back{color:#7dd3fc;text-decoration:none;font-size:13px;padding:6px 10px;border:1px solid rgba(125,211,252,.35);border-radius:6px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
+  .card{display:block;padding:14px 16px;border-radius:10px;background:#161b22;border:1px solid #30363d;text-decoration:none;color:inherit}
+  .card:hover{border-color:#38bdf8;background:#1c232e}
+  .title{font-weight:700;font-size:15px;color:#f8fafc}
+  .slug{font-size:12px;color:#7dd3fc;margin-top:2px;font-family:monospace}
+  .desc{font-size:12px;color:#94a3b8;margin-top:6px;line-height:1.45}
+  .empty{color:#94a3b8;padding:24px;border:1px dashed #30363d;border-radius:10px;text-align:center}
+</style></head><body><main>
+<header><h1>会社サイト一覧</h1><a class="back" href="/">← 鉄道路線図へ戻る</a></header>
+<div class="grid">${cards}</div>
+</main></body></html>`;
+
+    return new Response(request.method === 'HEAD' ? null : html, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'private, no-cache',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'same-origin',
+        'X-Robots-Tag': 'noindex, nofollow',
+      },
+    });
+  }
+
+  // Parse /sites/<company>[/<rest>]
+  const restAfterSites = url.pathname.slice('/sites/'.length);
+  const slashIdx = restAfterSites.indexOf('/');
+  if (slashIdx < 0) {
+    if (!SITE_SLUG_RE.test(restAfterSites)) {
+      return new Response('Bad Request', { status: 400 });
+    }
+    return Response.redirect(`${url.origin}/sites/${restAfterSites}/${url.search}`, 301);
+  }
+
+  const company = restAfterSites.slice(0, slashIdx);
+  if (!SITE_SLUG_RE.test(company)) {
+    return new Response('Bad Request', { status: 400 });
+  }
+
+  const rawSub = restAfterSites.slice(slashIdx + 1);
+  const trailingSlash = rawSub === '' || rawSub.endsWith('/');
+  const cleanSub = sanitizeSiteRelPath(rawSub);
+  if (cleanSub === null) {
+    return new Response('Bad Request', { status: 400 });
+  }
+
+  const siteBase = `${basePrefix}/${company}`;
+  const candidateKeys: string[] = [];
+  if (trailingSlash) {
+    candidateKeys.push(cleanSub ? `${siteBase}/${cleanSub}/index.html` : `${siteBase}/index.html`);
+  } else {
+    candidateKeys.push(`${siteBase}/${cleanSub}`);
+    const lastSeg = cleanSub.split('/').pop() || '';
+    if (!lastSeg.includes('.')) {
+      candidateKeys.push(`${siteBase}/${cleanSub}/index.html`);
+    }
+  }
+
+  for (let i = 0; i < candidateKeys.length; i++) {
+    const res = await serveSiteObject(request, bucket, candidateKeys[i]);
+    if (res) {
+      // Redirect clean directory URL without trailing slash -> trailing slash so relative links work
+      if (!trailingSlash && i === 1) {
+        return Response.redirect(`${url.origin}${url.pathname}/${url.search}`, 301);
+      }
+      return res;
+    }
+  }
+
+  const custom404 = await serveSiteObject(request, bucket, `${siteBase}/404.html`, 404);
+  if (custom404) return custom404;
+
+  return new Response('Not Found', {
+    status: 404,
+    headers: {
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Robots-Tag': 'noindex, nofollow',
+    },
+  });
 }
 
 async function serveFromR2(
@@ -73,6 +304,10 @@ export default {
 
     const denied = await requireAuth(request, env);
     if (denied) return denied;
+
+    if (url.pathname === '/sites' || url.pathname.startsWith('/sites/')) {
+      return handleCompanySites(request, env, url);
+    }
 
     const tileCache = Number(env.TILE_CACHE_SECONDS || 3600);
 

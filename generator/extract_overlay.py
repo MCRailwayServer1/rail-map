@@ -969,7 +969,8 @@ def main():
                     push_pts([[round(rear0[0] + 0.5, 1), round(rear0[2] + 0.5, 1), round(rear0[1], 1)]])
             push_pts([mid0])
             sid0 = pf0["stationId"]
-            stops.append({
+            pf0_name = str(pf0.get("name") or "").strip()
+            stop0 = {
                 "sid": sid0,
                 "name": stations[sid0]["name"] if sid0 is not None else f"({pf0['mx']},{pf0['mz']})",
                 "x": pf0["mx"],
@@ -978,7 +979,10 @@ def main():
                 "straightDist": 0.0,
                 "cumDist": 0.0,
                 "pi": max(0, len(route_pts) - 1),
-            })
+            }
+            if pf0_name:
+                stop0["pf"] = pf0_name
+            stops.append(stop0)
 
             t_mode = classify_mtr_mode(d.get("transportMode"))
             cars_n, car_len, acc_v, dec_v = route_consist.get(
@@ -1035,7 +1039,8 @@ def main():
                 push_pts(simplify_polyline_3d(hop_raw))
                 pi_cur = max(0, len(route_pts) - 1)
                 cum_track += track_d
-                stops.append({
+                pf_name = str(pf.get("name") or "").strip()
+                stop_obj = {
                     "sid": sid,
                     "name": st_name,
                     "x": pf["mx"],
@@ -1044,7 +1049,10 @@ def main():
                     "straightDist": round(straight_d, 1),
                     "cumDist": round(cum_track, 1),
                     "pi": pi_cur,
-                })
+                }
+                if pf_name:
+                    stop_obj["pf"] = pf_name
+                stops.append(stop_obj)
 
                 # On final terminus, extend route_pts to far end of final platform (keeping stops[-1].pi at midpoint!)
                 if idx == len(pf_list) - 1 and len(node_path) >= 2:

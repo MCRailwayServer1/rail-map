@@ -14,6 +14,7 @@ import {
   signSession,
   verifySession,
 } from '../worker/src/auth.ts';
+import workerHandler from '../worker/src/index.ts';
 import { validateDistDir } from '../generator/sync_r2.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -31,6 +32,7 @@ test('all JS modules pass real Node syntax checks', () => {
     'generator/push_live_r2.mjs',
     'generator/run_pipeline.mjs',
     'generator/sync_r2.mjs',
+    'generator/sync_site_r2.mjs',
   ];
   for (const rel of jsFiles) {
     const res = spawnSync(process.execPath, ['--check', path.join(ROOT, rel)], { encoding: 'utf8' });
@@ -105,6 +107,86 @@ test('Worker auth: guild guard, 401 API rejection, and password rate limiting', 
   const setCookie = okRes.headers.get('Set-Cookie') || '';
   assert.match(setCookie, /HttpOnly/);
   assert.match(setCookie, /Secure/);
+});
+
+test('Worker /sites/<company>/: requires auth, serves R2 static sites safely, blocks traversal', async () => {
+  const secret = 'test-secret-key-at-least-32-bytes-long-0123456789';
+  const objects = new Map([
+    ['sites/shinkyu/index.html', { body: '<h1>Shinkyu Private</h1>', contentType: 'text/html; charset=utf-8', etag: '"e1"' }],
+    ['sites/shinkyu/about/index.html', { body: '<p>About</p>', contentType: 'text/html; charset=utf-8', etag: '"e2"' }],
+    ['sites/shinkyu/style.css', { body: 'body{color:#fff}', contentType: 'text/css; charset=utf-8', etag: '"e3"' }],
+    ['sites/index.json', { body: JSON.stringify({ shinkyu: { title: '進急電鉄', desc: '社内ポータル' } }), contentType: 'application/json', etag: '"e4"' }],
+  ]);
+
+  const mockBucket = {
+    async get(key) {
+      const it = objects.get(key);
+      if (!it) return null;
+      return {
+        body: it.body,
+        httpEtag: it.etag,
+        httpMetadata: { contentType: it.contentType },
+        async text() { return it.body; },
+      };
+    },
+    async list({ prefix, delimiter }) {
+      const prefixes = new Set();
+      for (const k of objects.keys()) {
+        if (!k.startsWith(prefix)) continue;
+        const rest = k.slice(prefix.length);
+        const idx = delimiter ? rest.indexOf(delimiter) : -1;
+        if (idx >= 0) prefixes.add(prefix + rest.slice(0, idx + 1));
+      }
+      return { delimitedPrefixes: [...prefixes], objects: [] };
+    },
+  };
+
+  const env = {
+    AUTH_MODE: 'password',
+    SESSION_SECRET: secret,
+    MAP_PASSWORD: 'pw',
+    MAP_BUCKET: mockBucket,
+    ASSETS: { fetch: async () => new Response('asset-fallback', { status: 200 }) },
+  };
+
+  // 1. Unauthenticated access to /sites/shinkyu/ must redirect to login
+  const unauth = await workerHandler.fetch(new Request('https://map.example.com/sites/shinkyu/'), env);
+  assert.equal(unauth.status, 302);
+  assert.match(unauth.headers.get('Location') || '', /\/auth\/login/);
+
+  // Sign valid session cookie
+  const tok = await signSession({ sub: 'u1', name: 'Member', exp: Math.floor(Date.now() / 1000) + 600 }, secret);
+  const authHdr = { Cookie: `rail_map_session=${tok}` };
+
+  // 2. /sites/ renders auto portal listing with sites/index.json metadata
+  const portal = await workerHandler.fetch(new Request('https://map.example.com/sites/', { headers: authHdr }), env);
+  assert.equal(portal.status, 200);
+  const portalHtml = await portal.text();
+  assert.match(portalHtml, /進急電鉄/);
+  assert.equal(portal.headers.get('X-Robots-Tag'), 'noindex, nofollow');
+
+  // 3. /sites/shinkyu (no trailing slash) redirects 301 to /sites/shinkyu/
+  const redir = await workerHandler.fetch(new Request('https://map.example.com/sites/shinkyu', { headers: authHdr }), env);
+  assert.equal(redir.status, 301);
+  assert.equal(redir.headers.get('Location'), 'https://map.example.com/sites/shinkyu/');
+
+  // 4. /sites/shinkyu/ serves private HTML with no-cache & nosniff
+  const home = await workerHandler.fetch(new Request('https://map.example.com/sites/shinkyu/', { headers: authHdr }), env);
+  assert.equal(home.status, 200);
+  assert.equal(await home.text(), '<h1>Shinkyu Private</h1>');
+  assert.equal(home.headers.get('Cache-Control'), 'private, no-cache');
+  assert.equal(home.headers.get('X-Content-Type-Options'), 'nosniff');
+
+  // 5. /sites/shinkyu/about (clean dir path) redirects to /sites/shinkyu/about/
+  const subRedir = await workerHandler.fetch(new Request('https://map.example.com/sites/shinkyu/about', { headers: authHdr }), env);
+  assert.equal(subRedir.status, 301);
+  assert.equal(subRedir.headers.get('Location'), 'https://map.example.com/sites/shinkyu/about/');
+
+  // 6. Path traversal & hidden dotfiles blocked with 400
+  const trav = await workerHandler.fetch(new Request('https://map.example.com/sites/shinkyu/%2e%2e/manifest.json', { headers: authHdr }), env);
+  assert.equal(trav.status, 400);
+  const dotfile = await workerHandler.fetch(new Request('https://map.example.com/sites/shinkyu/.env', { headers: authHdr }), env);
+  assert.equal(dotfile.status, 400);
 });
 
 test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region cleanup', async () => {

@@ -754,6 +754,40 @@ html, body {
   margin-right: 4px;
   font-size: 11px;
 }
+.pf-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.5;
+  background: rgba(148,163,184,0.16);
+  border: 1px solid rgba(148,163,184,0.34);
+  color: #e2e8f0;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.pf-badge.pf-dep {
+  background: rgba(34,197,94,0.16);
+  border-color: rgba(74,222,128,0.42);
+  color: #86efac;
+}
+.pf-badge.pf-arr {
+  background: rgba(244,63,94,0.16);
+  border-color: rgba(251,113,133,0.42);
+  color: #fda4af;
+}
+.m-leg-pf {
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin: 2px 0 4px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
 .route-list { margin-top: 8px; }
 
 /* JR East App-inspired Live Train Info & Running Position Timeline */
