@@ -75,9 +75,10 @@ export async function buildLiveMtrSnapshot() {
     const meta = routesMeta.get(rDep.id);
     if (!meta || meta.durations.length === 0) continue;
 
-    // Keep trains currently running (-totalDur - dwell0 - 60s buffer) plus upcoming 15 min (+900s)
+    // Keep trains currently running (-totalDur - dwell0 - 60s buffer) plus upcoming 60 min (+3600s)
+    // so long-distance real-time transfer routing (e.g. 20-40 min trips) can match real connecting trains!
     const minRel = -(meta.totalDur + (meta.dwells[0] || 0) + 60_000);
-    const maxRel = 900_000;
+    const maxRel = 3_600_000;
     const groups = [];
 
     for (const g of rDep.departures || []) {

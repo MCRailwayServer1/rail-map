@@ -50,6 +50,10 @@ const pickerFromEl = document.getElementById('picker-from');
 const pickerToEl = document.getElementById('picker-to');
 const mViasEl = document.getElementById('m-vias');
 const selMode = document.getElementById('m-mode');
+const mLiveBar = document.getElementById('m-live-bar');
+const btnSchedLive = document.getElementById('btn-sched-live');
+const btnSchedStd = document.getElementById('btn-sched-std');
+const btnSchedRefresh = document.getElementById('btn-sched-refresh');
 const selRouteWrap = document.getElementById('m-route-wrap');
 const selRoute = document.getElementById('m-route');
 const mResult = document.getElementById('m-result');
@@ -129,7 +133,8 @@ let highlightedRoute = null;
 let measureFromKey = '';
 let measureToKey = '';
 let measureVias = [];            // ['m:12', ...] intermediate waypoint station keys
-let measureDirectIdx = 0;        // selected direct candidate index when multiple direct routes match
+let measureDirectIdx = 0;        // selected direct/multi-route candidate index
+let measureUseLive = true;       // prefer real-time MTR4 departure schedules when LIVE is online
 let measureHighlight = null;     // { segments: [{ pts, color, dashed }], markers: [{ x, z, kind, tag }] }
 let mapPickTarget = null;        // null or { kind: 'from'|'to'|'via', idx?: number, label: string, reopenPanel: boolean }
 
@@ -272,6 +277,43 @@ function fmtDur(ms) {
   const s = totalSec % 60;
   if (h > 0) return `${h}時間${String(m).padStart(2, '0')}分`;
   return s > 0 ? `${m}分${String(s).padStart(2, '0')}秒` : `${m}分`;
+}
+
+function fmtClock(epochMs, withSec = false) {
+  if (!Number.isFinite(epochMs)) return '';
+  const dt = new Date(epochMs);
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  if (!withSec) return `${hh}:${mm}`;
+  const ss = String(dt.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function fmtCountdown(waitMs) {
+  if (!Number.isFinite(waitMs)) return '';
+  if (waitMs <= 15_000) return 'まもなく発';
+  return `あと${fmtDur(waitMs)}発`;
+}
+
+function hasLiveDepartures(nowPerf = performance.now()) {
+  return isLiveFresh(nowPerf) && Boolean(liveSnapshot?.routes) && Object.keys(liveSnapshot.routes).length > 0;
+}
+
+function syncMeasureLiveToggleUi() {
+  const liveAvail = hasLiveDepartures();
+  const usingLive = liveAvail && measureUseLive;
+  if (btnSchedLive) {
+    btnSchedLive.disabled = !liveAvail;
+    btnSchedLive.textContent = liveAvail ? '● 今すぐ (LIVE)' : '○ LIVE 停止中';
+    btnSchedLive.classList.toggle('active', usingLive);
+    btnSchedLive.classList.toggle('is-live', usingLive);
+  }
+  if (btnSchedStd) {
+    btnSchedStd.classList.toggle('active', !usingLive);
+  }
+  if (btnSchedRefresh) {
+    btnSchedRefresh.classList.toggle('hidden', !usingLive);
+  }
 }
 
 function getRouteTiming(rt) {
@@ -726,7 +768,77 @@ function precomputeLiveSchedule(snapshot) {
     rLive._dwell0 = dwell0;
     rLive._stopArrOff = stopArrOff;
     rLive._stopDepOff = stopDepOff;
+
+    // Sorted departure list [{ t0: rel + dev, dev }] for O(log N) real-time transit routing
+    const depList = [];
+    for (const grp of (rLive.departures || [])) {
+      const dev = Number(grp.dev || 0);
+      for (const rel of (grp.rels || [])) {
+        depList.push({ t0: Number(rel) + dev, dev });
+      }
+    }
+    depList.sort((a, b) => a.t0 - b.t0);
+    const dedup = [];
+    for (const d of depList) {
+      if (dedup.length === 0 || Math.abs(d.t0 - dedup[dedup.length - 1].t0) > 1000) {
+        dedup.push(d);
+      }
+    }
+    rLive._depList = dedup;
   }
+}
+
+// Binary search for up to maxCount real departures at stop sIdx with depMs >= minRelMs (relative to "now")
+function findNextLiveDeps(rLive, sIdx, minRelMs, dtSinceFetch, maxCount = 1) {
+  const deps = rLive?._depList;
+  if (!deps || deps.length === 0 || !rLive._stopDepOff) return [];
+  const off = rLive._stopDepOff[sIdx];
+  if (!Number.isFinite(off)) return [];
+  const minT0 = minRelMs + dtSinceFetch - off;
+  let lo = 0, hi = deps.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (deps[mid].t0 < minT0) lo = mid + 1;
+    else hi = mid;
+  }
+  const out = [];
+  for (let i = lo; i < deps.length && out.length < maxCount; i++) {
+    const d = deps[i];
+    out.push({
+      depMs: d.t0 + off - dtSinceFetch,
+      t0: d.t0,
+      dev: d.dev,
+    });
+  }
+  return out;
+}
+
+// Match the exact same-vehicle continuation departure on toLive (sIdx = 0) after service-type change (種別変更)
+function matchThroughLiveDep(toLive, expectedDepMs, dtSinceFetch, tolMs = 25_000) {
+  const deps = toLive?._depList;
+  if (!deps || deps.length === 0) return null;
+  const targetT0 = expectedDepMs + dtSinceFetch;
+  let lo = 0, hi = deps.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (deps[mid].t0 < targetT0) lo = mid + 1;
+    else hi = mid;
+  }
+  let best = null;
+  let bestDiff = tolMs + 1;
+  for (let i = Math.max(0, lo - 1); i <= Math.min(deps.length - 1, lo); i++) {
+    const diff = Math.abs(deps[i].t0 - targetT0);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = deps[i];
+    }
+  }
+  if (!best || bestDiff > tolMs) return null;
+  return {
+    depMs: best.t0 - dtSinceFetch,
+    t0: best.t0,
+    dev: best.dev,
+  };
 }
 
 function computeLiveTrains(nowPerf = performance.now()) {
@@ -947,6 +1059,10 @@ async function pollLiveMtr() {
     if (!hadTimings && data.timings) {
       renderRouteList();
     }
+    syncMeasureLiveToggleUi();
+    if (!hadTimings && fresh && measureFromKey && measureToKey && !sidePanel.classList.contains('hidden') && !tabMeasure.classList.contains('hidden')) {
+      recalcMeasure({ fit: false });
+    }
     if (selectedStation && !sidePanel.classList.contains('hidden') && !tabInfo.classList.contains('hidden')) {
       renderStationInfo(selectedStation);
     }
@@ -963,6 +1079,7 @@ function checkLiveFreshness() {
     liveMarkedStale = true;
     liveTrainsCache = [];
     livePlayersCache = [];
+    syncMeasureLiveToggleUi();
     if (liveBadge) {
       liveBadge.textContent = '○ LIVE 停止中';
       liveBadge.classList.remove('hidden');
@@ -3202,6 +3319,556 @@ function findMultiRouteCandidates(stationIds, sortMode = 'fastest', maxCands = 5
   return picked;
 }
 
+// Evaluate an existing static/direct candidate against real-time MTR4 departure schedules!
+// Properly matches same-vehicle service-type change (種別変更) blocks so A-line vs B-line variants never mismatch.
+function evaluateCandidateRealtime(cand, nowEpochMs, dtSinceFetch, minStartRelMs = 0) {
+  if (!cand?.legs?.length || !liveSnapshot?.routes) return null;
+  const WALK_SPEED_MPS = 4.3;
+  const TRANSFER_MIN_BUFFER_MS = 10_000;
+  const legs = cand.legs;
+  const conns = cand.connectors || cand.throughList || [];
+
+  // Group legs into continuous same-train blocks separated by 'transfer'
+  const blocks = [];
+  let curBlock = { legIdxs: [0], throughConns: [] };
+  for (let i = 0; i < conns.length; i++) {
+    if (conns[i].kind === 'through') {
+      curBlock.legIdxs.push(i + 1);
+      curBlock.throughConns.push(conns[i]);
+    } else {
+      blocks.push({ ...curBlock, exitTransfer: conns[i] });
+      curBlock = { legIdxs: [i + 1], throughConns: [] };
+    }
+  }
+  blocks.push({ ...curBlock, exitTransfer: null });
+
+  const liveLegs = new Array(legs.length);
+  const liveConns = new Array(conns.length);
+  let tReady = minStartRelMs;
+  let totalWaitMs = 0;
+  let totalRideMs = 0;
+  let totalThroughDwellMs = 0;
+  let firstDepMs = null;
+  let lastArrMs = null;
+
+  for (let bi = 0; bi < blocks.length; bi++) {
+    const blk = blocks[bi];
+    const firstLegIdx = blk.legIdxs[0];
+    const firstLeg = legs[firstLegIdx];
+    const firstRLive = liveSnapshot.routes[firstLeg.route.id];
+    if (!firstRLive?._depList?.length || !firstRLive._stopArrOff) return null;
+
+    // Scan up to 8 upcoming departures on the first leg of this block until all chained through-links match same train
+    const maxTry = blk.legIdxs.length > 1 ? 8 : 1;
+    const depCands = findNextLiveDeps(firstRLive, firstLeg.startIdx, tReady, dtSinceFetch, maxTry);
+    if (depCands.length === 0) return null;
+
+    let matchedBlock = null;
+    for (const d0 of depCands) {
+      const blkLegRes = [];
+      const blkThRes = [];
+      let curDep = d0;
+      let ok = true;
+
+      for (let k = 0; k < blk.legIdxs.length; k++) {
+        const li = blk.legIdxs[k];
+        const lg = legs[li];
+        const rLive = liveSnapshot.routes[lg.route.id];
+        if (!rLive?._stopArrOff || !rLive._stopDepOff) { ok = false; break; }
+        const depOff = rLive._stopDepOff[lg.startIdx];
+        const arrOff = rLive._stopArrOff[lg.endIdx];
+        if (!Number.isFinite(depOff) || !Number.isFinite(arrOff)) { ok = false; break; }
+        const depMs = curDep.depMs;
+        const arrMs = depMs + (arrOff - depOff);
+        const stopClocksMs = [];
+        for (let s = lg.startIdx; s <= lg.endIdx; s++) {
+          const off = (s === lg.startIdx) ? rLive._stopDepOff[s] : rLive._stopArrOff[s];
+          stopClocksMs.push(nowEpochMs + depMs + (off - depOff));
+        }
+        blkLegRes.push({
+          li,
+          depMs,
+          arrMs,
+          depEpoch: nowEpochMs + depMs,
+          arrEpoch: nowEpochMs + arrMs,
+          devSec: Math.round((curDep.dev || 0) / 1000),
+          stopClocksMs,
+          t0: curDep.t0,
+        });
+
+        if (k < blk.throughConns.length) {
+          const thConn = blk.throughConns[k];
+          const nextLg = legs[blk.legIdxs[k + 1]];
+          const nextRLive = liveSnapshot.routes[nextLg.route.id];
+          if (!nextRLive?._depList?.length) { ok = false; break; }
+          const endIdx = lg.route.stops.length - 1;
+          const expectedNextDepMs = depMs + (rLive._stopDepOff[endIdx] - depOff);
+          const nextDep = matchThroughLiveDep(nextRLive, expectedNextDepMs, dtSinceFetch, 25_000);
+          if (!nextDep) { ok = false; break; }
+          blkThRes.push({
+            connIdx: li,
+            arrMs,
+            depMs: nextDep.depMs,
+            dwellMs: Math.max(0, nextDep.depMs - arrMs),
+            arrEpoch: nowEpochMs + arrMs,
+            depEpoch: nowEpochMs + nextDep.depMs,
+          });
+          curDep = nextDep;
+        }
+      }
+
+      if (ok) {
+        matchedBlock = { blkLegRes, blkThRes };
+        break;
+      }
+    }
+
+    if (!matchedBlock) return null;
+
+    if (bi === 0) {
+      firstDepMs = matchedBlock.blkLegRes[0].depMs;
+    } else {
+      const prevBlk = blocks[bi - 1];
+      const tr = prevBlk.exitTransfer;
+      const trIdx = prevBlk.legIdxs[prevBlk.legIdxs.length - 1];
+      const prevArr = liveLegs[trIdx].live.arrMs;
+      const walkMs = Math.round(((tr.walk || 0) / WALK_SPEED_MPS) * 1000);
+      const nextDep = matchedBlock.blkLegRes[0].depMs;
+      const waitMs = Math.max(0, nextDep - prevArr - walkMs);
+      totalWaitMs += waitMs;
+      liveConns[trIdx] = {
+        ...tr,
+        live: {
+          arrMs: prevArr,
+          depMs: nextDep,
+          walkMs,
+          waitMs,
+          arrEpoch: nowEpochMs + prevArr,
+          depEpoch: nowEpochMs + nextDep,
+        },
+      };
+    }
+
+    for (const lr of matchedBlock.blkLegRes) {
+      totalRideMs += Math.max(0, lr.arrMs - lr.depMs);
+      liveLegs[lr.li] = { ...legs[lr.li], live: lr };
+      lastArrMs = lr.arrMs;
+    }
+    for (const th of matchedBlock.blkThRes) {
+      totalThroughDwellMs += th.dwellMs;
+      liveConns[th.connIdx] = { ...conns[th.connIdx], dwellMs: th.dwellMs, live: th };
+    }
+
+    if (blk.exitTransfer) {
+      const walkMs = Math.round(((blk.exitTransfer.walk || 0) / WALK_SPEED_MPS) * 1000);
+      tReady = lastArrMs + walkMs + TRANSFER_MIN_BUFFER_MS;
+    }
+  }
+
+  const initialWaitMs = Math.max(0, firstDepMs || 0);
+  const doorToDoorMs = Math.max(0, (lastArrMs || 0) - (firstDepMs || 0));
+  const totalFromNowMs = Math.max(0, lastArrMs || 0);
+  const depSig = liveLegs.map((l) => `${l.routeIdx}:${Math.round((l.live.depMs || 0) / 15000)}`).join('|');
+
+  return {
+    ...cand,
+    legs: liveLegs,
+    connectors: liveConns,
+    throughList: liveConns,
+    totalRideTimeMs: totalRideMs + totalThroughDwellMs,
+    estTotalMs: totalFromNowMs,
+    timingSource: 'live',
+    live: {
+      nowEpochMs,
+      firstDepMs,
+      lastArrMs,
+      firstDepEpoch: nowEpochMs + firstDepMs,
+      lastArrEpoch: nowEpochMs + lastArrMs,
+      initialWaitMs,
+      transferWaitMs: totalWaitMs,
+      doorToDoorMs,
+      totalFromNowMs,
+      depSig,
+    },
+  };
+}
+
+// Time-dependent real-time Dijkstra over actual MTR4 departures!
+// Finds earliest-arriving routes right now, including real A/B-line through-service matching (種別変更).
+function findRealtimeTransferPath(stationIds, opts = {}) {
+  const rts = overlay?.routes || [];
+  if (rts.length === 0 || stationIds.length < 2 || !liveSnapshot?.routes) return null;
+  const {
+    nowEpochMs = Date.now(),
+    dtSinceFetch = 0,
+    transferSoftPenaltyMs = 0,
+    bannedRoutes = null,
+    minStartRelMs = 0,
+  } = opts;
+
+  const WALK_SPEED_MPS = 4.3;
+  const TRANSFER_MIN_BUFFER_MS = 10_000;
+  const m = stationIds.length - 1;
+
+  // Map stationId -> list of { rIdx, sIdx } for routes with active live schedules
+  const stOcc = new Map();
+  for (let rIdx = 0; rIdx < rts.length; rIdx++) {
+    if (bannedRoutes && bannedRoutes.has(rIdx)) continue;
+    const rt = rts[rIdx];
+    const rLive = liveSnapshot.routes[rt.id];
+    if (!rLive?._depList?.length || !rLive._stopArrOff) continue;
+    const stops = rt.stops || [];
+    for (let sIdx = 0; sIdx < stops.length - 1; sIdx++) {
+      const sid = stops[sIdx].sid;
+      if (sid === null || sid === undefined) continue;
+      if (!stOcc.has(sid)) stOcc.set(sid, []);
+      stOcc.get(sid).push({ rIdx, sIdx });
+    }
+  }
+
+  // Station-level time-dependent Dijkstra: state = (wpIdx, stationId)
+  const bestCost = new Map();
+  const prev = new Map();
+  const visited = new Set();
+  const stateKey = (wp, sid) => `${wp}:${sid}`;
+  // pq item: [cost, curTimeMs, transfers, throughCount, railDist, walkDist, wpIdx, sid, lastPt]
+  const pq = [];
+  const startSt = mtrStations[stationIds[0]];
+  const startK = stateKey(0, stationIds[0]);
+  bestCost.set(startK, minStartRelMs);
+  pq.push([minStartRelMs, minStartRelMs, 0, 0, 0, 0, 0, stationIds[0], startSt ? [startSt.cx, startSt.cz] : null]);
+
+  let goalItem = null;
+  while (pq.length > 0) {
+    let bi = 0;
+    for (let i = 1; i < pq.length; i++) {
+      if (pq[i][0] < pq[bi][0]) bi = i;
+    }
+    const item = pq.splice(bi, 1)[0];
+    const [cost, curTimeMs, transfers, throughCount, railDist, walkDist, wpIdx, sid, lastPt] = item;
+    const k = stateKey(wpIdx, sid);
+    if (visited.has(k)) continue;
+    visited.add(k);
+
+    if (wpIdx === m) {
+      goalItem = item;
+      break;
+    }
+
+    const isStart = (k === startK);
+    const occs = stOcc.get(sid) || [];
+    for (const occ of occs) {
+      const rt = rts[occ.rIdx];
+      const rLive = liveSnapshot.routes[rt.id];
+      const boardStop = rt.stops[occ.sIdx];
+      const walk = (!isStart && lastPt) ? Math.hypot(boardStop.x - lastPt[0], boardStop.z - lastPt[1]) : 0;
+      const walkMs = isStart ? 0 : Math.round((walk / WALK_SPEED_MPS) * 1000);
+      const tReady = isStart ? curTimeMs : (curTimeMs + walkMs + TRANSFER_MIN_BUFFER_MS);
+      const newTr = isStart ? 0 : (transfers + 1);
+
+      // 1. Single-route ride edge from occ.sIdx to any downstream stop s1
+      const nextDeps = findNextLiveDeps(rLive, occ.sIdx, tReady, dtSinceFetch, 1);
+      if (nextDeps.length === 0) continue;
+      const dep = nextDeps[0];
+      const depOff = rLive._stopDepOff[occ.sIdx];
+      let runWp = wpIdx;
+      for (let s1 = occ.sIdx + 1; s1 < rt.stops.length; s1++) {
+        const dst = rt.stops[s1];
+        if (runWp < m && dst.sid === stationIds[runWp + 1]) runWp++;
+        if (dst.sid === null || dst.sid === undefined) continue;
+        const arrOff = rLive._stopArrOff[s1];
+        if (!Number.isFinite(arrOff)) continue;
+        const arrMs = dep.depMs + (arrOff - depOff);
+        const legDist = Math.max(0, (dst.cumDist || 0) - (boardStop.cumDist || 0));
+        const nk = stateKey(runWp, dst.sid);
+        const nCost = arrMs + newTr * transferSoftPenaltyMs + (isStart ? 0 : 1);
+        if (nCost < (bestCost.get(nk) ?? Infinity)) {
+          bestCost.set(nk, nCost);
+          prev.set(nk, {
+            prevKey: k,
+            isStart,
+            walk,
+            walkMs,
+            fromPt: lastPt,
+            toPt: [boardStop.x, boardStop.z],
+            boardSid: sid,
+            legsSpec: [{ routeIdx: occ.rIdx, startIdx: occ.sIdx, endIdx: s1, dist: legDist }],
+            throughSpecs: [],
+          });
+          pq.push([nCost, arrMs, newTr, throughCount, railDist + legDist, walkDist + walk, runWp, dst.sid, [dst.x, dst.z]]);
+        }
+      }
+
+      // 2. Same-train through-service edge (種別変更): ride to terminus + match exact continuing vehicle on toRoute!
+      const thLinks = throughOutByRouteIdx.get(occ.rIdx) || [];
+      if (thLinks.length > 0) {
+        const lastIdx = rt.stops.length - 1;
+        const leg1Dist = Math.max(0, (rt.stops[lastIdx].cumDist || 0) - (boardStop.cumDist || 0));
+        const endDepOff = rLive._stopDepOff[lastIdx];
+        const candDeps = findNextLiveDeps(rLive, occ.sIdx, tReady, dtSinceFetch, 6);
+        // Track waypoint progress through leg1
+        let wpAfterLeg1 = wpIdx;
+        for (let s = occ.sIdx + 1; s <= lastIdx; s++) {
+          if (wpAfterLeg1 < m && rt.stops[s].sid === stationIds[wpAfterLeg1 + 1]) wpAfterLeg1++;
+        }
+        for (const lk of thLinks) {
+          if (bannedRoutes && bannedRoutes.has(lk.toRIdx)) continue;
+          const nextRt = rts[lk.toRIdx];
+          const nextLive = liveSnapshot.routes[nextRt.id];
+          if (!nextLive?._depList?.length || !nextLive._stopArrOff) continue;
+          let matched = null;
+          for (const cd of candDeps) {
+            const expectedNextDep = cd.depMs + (endDepOff - depOff);
+            const nd = matchThroughLiveDep(nextLive, expectedNextDep, dtSinceFetch, 25_000);
+            if (nd) { matched = { cd, nd }; break; }
+          }
+          if (!matched) continue;
+          let runWp2 = wpAfterLeg1;
+          for (let s2 = 1; s2 < nextRt.stops.length; s2++) {
+            const dst2 = nextRt.stops[s2];
+            if (runWp2 < m && dst2.sid === stationIds[runWp2 + 1]) runWp2++;
+            if (dst2.sid === null || dst2.sid === undefined) continue;
+            const arrOff2 = nextLive._stopArrOff[s2];
+            if (!Number.isFinite(arrOff2)) continue;
+            const arrMs2 = matched.nd.depMs + (arrOff2 - nextLive._stopDepOff[0]);
+            const leg2Dist = Math.max(0, (dst2.cumDist || 0) - (nextRt.stops[0].cumDist || 0));
+            const nk = stateKey(runWp2, dst2.sid);
+            const nCost = arrMs2 + newTr * transferSoftPenaltyMs + (isStart ? 0 : 1);
+            if (nCost < (bestCost.get(nk) ?? Infinity)) {
+              bestCost.set(nk, nCost);
+              const lastStop = rt.stops[lastIdx];
+              prev.set(nk, {
+                prevKey: k,
+                isStart,
+                walk,
+                walkMs,
+                fromPt: lastPt,
+                toPt: [boardStop.x, boardStop.z],
+                boardSid: sid,
+                legsSpec: [
+                  { routeIdx: occ.rIdx, startIdx: occ.sIdx, endIdx: lastIdx, dist: leg1Dist },
+                  { routeIdx: lk.toRIdx, startIdx: 0, endIdx: s2, dist: leg2Dist },
+                ],
+                throughSpecs: [{
+                  kind: 'through',
+                  sid: lk.stationId,
+                  station: mtrStations[lk.stationId],
+                  fromRoute: rt,
+                  toRoute: nextRt,
+                  pt: [lastStop.x, lastStop.z],
+                  dwellMs: Math.max(0, matched.nd.depMs - (matched.cd.depMs + (rLive._stopArrOff[lastIdx] - depOff))),
+                }],
+              });
+              pq.push([nCost, arrMs2, newTr, throughCount + 1, railDist + leg1Dist + leg2Dist, walkDist + walk, runWp2, dst2.sid, [dst2.x, dst2.z]]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!goalItem) return null;
+  const [, , transfers, throughCount, totalRailDist, totalWalkDist, gWp, gSid] = goalItem;
+
+  // Reconstruct blocks into standard candidate structure & attach exact live clocks
+  const hopBlocks = [];
+  let ck = stateKey(gWp, gSid);
+  while (prev.has(ck)) {
+    const p = prev.get(ck);
+    hopBlocks.push(p);
+    ck = p.prevKey;
+  }
+  hopBlocks.reverse();
+
+  const legs = [];
+  const connectors = [];
+  const seenRoute = new Set();
+  for (let bi = 0; bi < hopBlocks.length; bi++) {
+    const hb = hopBlocks[bi];
+    if (bi > 0) {
+      const prevLeg = legs[legs.length - 1];
+      const nextRt = rts[hb.legsSpec[0].routeIdx];
+      connectors.push({
+        kind: 'transfer',
+        sid: hb.boardSid,
+        station: mtrStations[hb.boardSid],
+        fromRoute: prevLeg.route,
+        toRoute: nextRt,
+        fromPt: hb.fromPt,
+        toPt: hb.toPt,
+        walk: hb.walk,
+        walkTimeMs: hb.walkMs,
+      });
+    }
+    for (let li = 0; li < hb.legsSpec.length; li++) {
+      const ls = hb.legsSpec[li];
+      if (seenRoute.has(ls.routeIdx)) return null;
+      seenRoute.add(ls.routeIdx);
+      const rt = rts[ls.routeIdx];
+      legs.push({
+        routeIdx: ls.routeIdx,
+        route: rt,
+        startIdx: ls.startIdx,
+        endIdx: ls.endIdx,
+        dist: ls.dist,
+        pts: sliceRoutePts(rt, ls.startIdx, ls.endIdx),
+        stops: rt.stops.slice(ls.startIdx, ls.endIdx + 1),
+      });
+      if (li < hb.throughSpecs.length) {
+        connectors.push(hb.throughSpecs[li]);
+      }
+    }
+  }
+
+  const baseCand = {
+    totalRailDist,
+    transfers,
+    throughCount,
+    totalWalkDist,
+    legs,
+    connectors,
+    routeSig: legs.map((l) => `${l.routeIdx}:${l.startIdx}-${l.endIdx}`).join('|'),
+    stopSeqSig: legs.map((l) => l.stops.map((s) => s.sid).join(',')).join('|'),
+  };
+  return evaluateCandidateRealtime(baseCand, nowEpochMs, dtSinceFetch, minStartRelMs);
+}
+
+// Combined real-time multi-route candidate planner:
+// Blends live time-dependent Dijkstra (finds immediate fastest arrivals right now)
+// with real-schedule evaluation of diverse static corridors (e.g. upcoming Express / Direct / Through trains).
+function findMultiRealtimeCandidates(stationIds, sortMode = 'fastest', maxCands = 5) {
+  if (!hasLiveDepartures()) return [];
+  const nowEpochMs = Date.now();
+  const dtSinceFetch = liveBaseOffsetMs + Math.max(0, performance.now() - liveFetchedPerf);
+
+  const byKey = new Map();
+  function add(rtCand) {
+    if (!rtCand?.live || !rtCand.legs?.length) return;
+    const key = `${rtCand.transfers}|${rtCand.throughCount}|${rtCand.stopSeqSig}|${Math.round(rtCand.live.firstDepMs / 20000)}`;
+    const ex = byKey.get(key);
+    if (!ex || rtCand.live.totalFromNowMs < ex.live.totalFromNowMs) {
+      byKey.set(key, rtCand);
+    }
+  }
+
+  // 1. Live Time-Dependent Dijkstra across trade-offs
+  const rtFast = findRealtimeTransferPath(stationIds, { nowEpochMs, dtSinceFetch, transferSoftPenaltyMs: 0 });
+  add(rtFast);
+  add(findRealtimeTransferPath(stationIds, { nowEpochMs, dtSinceFetch, transferSoftPenaltyMs: 120_000 }));
+  add(findRealtimeTransferPath(stationIds, { nowEpochMs, dtSinceFetch, transferSoftPenaltyMs: 1_800_000 }));
+
+  // Diversify by excluding each leg of top real-time winners
+  const rtSeeds = [...byKey.values()];
+  for (const seed of rtSeeds) {
+    for (const lg of seed.legs) {
+      const ban = new Set([lg.routeIdx]);
+      add(findRealtimeTransferPath(stationIds, { nowEpochMs, dtSinceFetch, transferSoftPenaltyMs: 0, bannedRoutes: ban }));
+      add(findRealtimeTransferPath(stationIds, { nowEpochMs, dtSinceFetch, transferSoftPenaltyMs: 1_800_000, bannedRoutes: ban }));
+    }
+  }
+
+  // 2. Also evaluate top static corridors + direct chains on real schedules so upcoming Express/Direct trains show up!
+  const staticCands = findMultiRouteCandidates(stationIds, sortMode, 8);
+  for (const sc of staticCands) {
+    add(evaluateCandidateRealtime(sc, nowEpochMs, dtSinceFetch, 0));
+  }
+  const directCands = findDirectRoutes(stationIds).slice(0, 4);
+  for (const dc of directCands) {
+    const wrapped = {
+      totalRailDist: dc.dist,
+      transfers: 0,
+      throughCount: dc.throughList.length,
+      totalWalkDist: 0,
+      legs: dc.legs,
+      connectors: dc.throughList,
+      routeSig: dc.legs.map((l) => `${l.routeIdx}:${l.startIdx}-${l.endIdx}`).join('|'),
+      stopSeqSig: dc.legs.map((l) => l.stops.map((s) => s.sid).join(',')).join('|'),
+    };
+    add(evaluateCandidateRealtime(wrapped, nowEpochMs, dtSinceFetch, 0));
+  }
+
+  // Collapse identical stop-sequence routes keeping earliest arrival
+  const byStopSeq = new Map();
+  for (const c of byKey.values()) {
+    const sk = `${c.transfers}|${c.throughCount}|${c.stopSeqSig}`;
+    const ex = byStopSeq.get(sk);
+    if (!ex || c.live.totalFromNowMs < ex.live.totalFromNowMs) {
+      byStopSeq.set(sk, c);
+    }
+  }
+
+  let list = [...byStopSeq.values()];
+  if (list.length === 0) return [];
+
+  const minArr = Math.min(...list.map((c) => c.live.totalFromNowMs));
+  const minDist = Math.min(...list.map((c) => c.totalRailDist));
+  const minTr = Math.min(...list.map((c) => c.transfers));
+
+  // Prune dominated real-time candidates (more transfers AND arrives later AND not shorter)
+  list = list.filter((c) => {
+    if (c.transfers > minTr && c.live.totalFromNowMs > minArr + 1_200_000 && c.totalRailDist > minDist + 120) return false;
+    for (const o of list) {
+      if (o === c) continue;
+      if (o.transfers < c.transfers && o.live.totalFromNowMs <= c.live.totalFromNowMs && o.live.doorToDoorMs <= c.live.doorToDoorMs + 30_000 && o.totalRailDist <= c.totalRailDist + 120) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  const cmpFast = (a, b) => a.live.totalFromNowMs - b.live.totalFromNowMs || a.transfers - b.transfers || a.live.doorToDoorMs - b.live.doorToDoorMs;
+  const cmpEasy = (a, b) => a.transfers - b.transfers || a.live.totalFromNowMs - b.live.totalFromNowMs || a.totalRailDist - b.totalRailDist;
+  const cmpShort = (a, b) => a.totalRailDist - b.totalRailDist || a.live.totalFromNowMs - b.live.totalFromNowMs || a.transfers - b.transfers;
+
+  const byFast = [...list].sort(cmpFast);
+  const byEasy = [...list].sort(cmpEasy);
+  const byShort = [...list].sort(cmpShort);
+
+  const picked = [];
+  const pickedSet = new Set();
+  const pickOne = (cand) => {
+    if (cand && !pickedSet.has(cand)) {
+      pickedSet.add(cand);
+      picked.push(cand);
+    }
+  };
+  pickOne(byFast[0]);
+  pickOne(byEasy[0]);
+  if (byShort[0] && byShort[0].totalRailDist + 120 < byFast[0].totalRailDist) pickOne(byShort[0]);
+
+  const primary = sortMode === 'fewest' ? byEasy : (sortMode === 'auto' ? byShort : byFast);
+  for (const c of primary) {
+    if (picked.length >= maxCands) break;
+    pickOne(c);
+  }
+
+  const finalCmp = sortMode === 'fewest' ? cmpEasy : (sortMode === 'auto' ? cmpShort : cmpFast);
+  picked.sort(finalCmp);
+
+  // Assign real-time transit badges: 早着, 楽, 短, 種別変更
+  const pMinArr = Math.min(...picked.map((c) => c.live.totalFromNowMs));
+  const pMinTr = Math.min(...picked.map((c) => c.transfers));
+  const pMinDist = Math.min(...picked.map((c) => c.totalRailDist));
+  const pMaxDist = Math.max(...picked.map((c) => c.totalRailDist));
+  const hasDistSpread = (pMaxDist - pMinDist) >= 100;
+  const easyBestArr = Math.min(...picked.filter((c) => c.transfers === pMinTr).map((c) => c.live.totalFromNowMs));
+
+  for (const c of picked) {
+    c.badges = [];
+    if (c.live.totalFromNowMs <= pMinArr + 5000) c.badges.push({ cls: 'm-pill-fast', label: '早着' });
+    if (c.transfers === pMinTr && (pMinTr === 0 || c.live.totalFromNowMs <= easyBestArr + 20_000)) {
+      c.badges.push({ cls: 'm-pill-easy', label: '楽' });
+    }
+    if (hasDistSpread && c.totalRailDist <= pMinDist + 40) {
+      c.badges.push({ cls: 'm-pill-short', label: '短' });
+    }
+    if (c.transfers === 0 && c.throughCount > 0) {
+      c.badges.push({ cls: 'm-pill-through', label: '種別変更' });
+    }
+  }
+  return picked;
+}
+
 function renderMultiLegCardsAndHighlight(legs, connectors, viaObjs) {
   const segs = [];
   const markers = [];
@@ -3221,9 +3888,10 @@ function renderMultiLegCardsAndHighlight(legs, connectors, viaObjs) {
   for (let i = 0; i < legs.length; i++) {
     const leg = legs[i];
     const lt = routeTitleAndSub(leg.route).title;
-    const legTimeMs = getRouteSpanTimeMs(leg.route, leg.startIdx, leg.endIdx);
+    const lgLive = leg.live || null;
+    const legTimeMs = lgLive ? Math.max(0, lgLive.arrMs - lgLive.depMs) : getRouteSpanTimeMs(leg.route, leg.startIdx, leg.endIdx);
     const legTm = getRouteTiming(leg.route);
-    if (!legTm || legTm.source !== 'live') allLive = false;
+    if (!lgLive && (!legTm || legTm.source !== 'live')) allLive = false;
     if (legTimeMs !== null) totalRideTimeMs += legTimeMs;
     else hasAllTimes = false;
     segs.push({ pts: leg.pts, color: leg.route.color || '#38bdf8', dashed: false });
@@ -3232,15 +3900,25 @@ function renderMultiLegCardsAndHighlight(legs, connectors, viaObjs) {
     const firstTag = prevConn?.kind === 'through' ? '種別変更発' : (i === 0 ? '乗車' : '乗換発');
     const stopRows = leg.stops.map((sp, si) => {
       const hopMs = (si > 0 && legTm?.d) ? Number(legTm.d[leg.startIdx + si - 1] || 0) : 0;
-      const hop = si === 0 ? firstTag : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''}`;
+      const clkEpoch = lgLive?.stopClocksMs?.[si];
+      const clkHtml = Number.isFinite(clkEpoch)
+        ? `<span class="stop-clock">${fmtClock(clkEpoch)}${si === 0 ? '発' : (si === leg.stops.length - 1 ? '着' : '')}</span>`
+        : '';
+      const devNote = (si === 0 && lgLive && lgLive.devSec > 1) ? ` (+${lgLive.devSec}秒)` : '';
+      const hop = si === 0
+        ? `${firstTag}${devNote}`
+        : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''}`;
       return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
         <span class="stop-dot" style="background:${leg.route.color}"></span>
-        <span>${escHtml(sp.name.split('|')[0])}</span>
+        <span>${clkHtml}${escHtml(sp.name.split('|')[0])}</span>
         <span class="stop-hop">${hop}</span>
       </div>`;
     }).join('');
+    const headRight = lgLive
+      ? `${fmtClock(lgLive.depEpoch)}→${fmtClock(lgLive.arrEpoch)} · ${fmtDistShort(leg.dist)}`
+      : `${fmtDistShort(leg.dist)}${legTimeMs ? ` · ${fmtDur(legTimeMs)}` : ''}`;
     legsHtml += `<div class="m-leg-card" style="border-left-color:${leg.route.color}">
-      <div class="m-leg-head"><span>${routeModeBadgeHtml(leg.route)}${escHtml(lt)}</span><span class="dist-val">${fmtDistShort(leg.dist)}${legTimeMs ? ` · ${fmtDur(legTimeMs)}` : ''}</span></div>
+      <div class="m-leg-head"><span>${routeModeBadgeHtml(leg.route)}${escHtml(lt)}</span><span class="dist-val">${headRight}</span></div>
       ${stopRows}
     </div>`;
 
@@ -3248,7 +3926,7 @@ function renderMultiLegCardsAndHighlight(legs, connectors, viaObjs) {
       const conn = connectors[i];
       if (conn.kind === 'through') {
         const jName = conn.station ? conn.station.shortName : '直通駅';
-        const dw = conn.dwellMs || 0;
+        const dw = conn.live ? conn.live.dwellMs : (conn.dwellMs || 0);
         totalThroughDwellMs += dw;
         markers.push({
           x: conn.pt[0],
@@ -3256,9 +3934,12 @@ function renderMultiLegCardsAndHighlight(legs, connectors, viaObjs) {
           kind: 'through',
           tag: '種別変更',
         });
+        const thRight = conn.live
+          ? `${fmtClock(conn.live.arrEpoch)}着→${fmtClock(conn.live.depEpoch)}発（停車 ${fmtDur(dw)}）`
+          : `停車 ${fmtDur(dw)}`;
         legsHtml += `<div class="m-through-sep" data-jump-xy="${conn.pt[0]},${conn.pt[1]}">
           <span>⇄ 種別変更（直通・乗換不要）: ${escHtml(jName)}</span>
-          <span>停車 ${fmtDur(dw)}</span>
+          <span>${thRight}</span>
         </div>`;
       } else {
         const trName = conn.station ? conn.station.shortName : '乗換駅';
@@ -3271,9 +3952,12 @@ function renderMultiLegCardsAndHighlight(legs, connectors, viaObjs) {
           kind: 'transfer',
           tag: '乗換',
         });
+        const trRight = conn.live
+          ? `徒歩 ${Math.round(conn.walk)}m · 待ち ${fmtDur(conn.live.waitMs) || '0秒'}`
+          : `ホーム間 ${Math.round(conn.walk)} m`;
         legsHtml += `<div class="m-transfer-sep" data-jump-xy="${conn.fromPt[0]},${conn.fromPt[1]}">
           <span>⇅ 乗換: ${escHtml(trName)}</span>
-          <span>ホーム間 ${Math.round(conn.walk)} m</span>
+          <span>${trRight}</span>
         </div>`;
       }
     }
@@ -3333,10 +4017,13 @@ function recalcMeasure(opts = {}) {
   const shouldFit = opts.fit !== false;
   const mode = selMode ? selMode.value : 'fastest';
   if (selRouteWrap) selRouteWrap.classList.toggle('hidden', mode !== 'route');
+  if (mLiveBar) mLiveBar.classList.toggle('hidden', mode === 'rail');
+  syncMeasureLiveToggleUi();
 
   const a = stationByKey.get(measureFromKey);
   const b = stationByKey.get(measureToKey);
   const viaObjs = measureVias.map((k) => stationByKey.get(k)).filter(Boolean);
+  const wantLive = hasLiveDepartures() && measureUseLive;
 
   if (!a || !b) {
     measureHighlight = null;
@@ -3373,7 +4060,30 @@ function recalcMeasure(opts = {}) {
   } else if (a.kind === 'mtr' && (mode === 'direct' || mode === 'route')) {
     const seqIds = seqObjs.map((s) => s.id);
     if (mode === 'direct') {
-      const cands = findDirectRoutes(seqIds);
+      let cands = findDirectRoutes(seqIds);
+      let directLiveUsed = false;
+      if (wantLive && cands.length > 0) {
+        const nowEpochMs = Date.now();
+        const dtSinceFetch = liveBaseOffsetMs + Math.max(0, performance.now() - liveFetchedPerf);
+        const liveDirects = [];
+        for (const dc of cands) {
+          const wrapped = {
+            ...dc,
+            totalRailDist: dc.dist,
+            transfers: 0,
+            throughCount: dc.throughList.length,
+            totalWalkDist: 0,
+            connectors: dc.throughList,
+          };
+          const ev = evaluateCandidateRealtime(wrapped, nowEpochMs, dtSinceFetch, 0);
+          if (ev) liveDirects.push({ ...dc, ...ev, dist: dc.dist, isThroughChange: dc.isThroughChange });
+        }
+        if (liveDirects.length > 0) {
+          liveDirects.sort((x, y) => x.live.totalFromNowMs - y.live.totalFromNowMs || x.dist - y.dist);
+          cands = liveDirects;
+          directLiveUsed = true;
+        }
+      }
       if (cands.length > 0) {
         if (measureDirectIdx >= cands.length) measureDirectIdx = 0;
         const pick = cands[measureDirectIdx];
@@ -3385,23 +4095,30 @@ function recalcMeasure(opts = {}) {
           ? '<span class="m-badge m-badge-through">⇄ 直通（種別変更あり・乗換不要）</span>'
           : '<span class="m-badge m-badge-exact">✓ 同一路線・厳密</span>';
         const candHtml = cands.length > 1
-          ? `<div class="sp-sec-h" style="margin-top:8px">該当する直通系統 (${cands.length}件・速い順 / クリックで切替)</div>
+          ? `<div class="sp-sec-h" style="margin-top:8px">該当する直通系統 (${cands.length}件・${directLiveUsed ? '早着順' : '速い順'} / クリックで切替)</div>
              <div class="m-cand-list">${cands.map((c, idx) => {
                const label = c.isThroughChange
                  ? `${c.legs.map((l) => routeTitleAndSub(l.route).title).join(' → ')}（${c.throughList.map((t) => t.station ? t.station.shortName : '').filter(Boolean).join('・')}で種別変更）`
                  : routeTitleAndSub(c.route).title;
+               const rightTxt = c.live
+                 ? `${fmtClock(c.live.firstDepEpoch)}→${fmtClock(c.live.lastArrEpoch)} · ${fmtDistShort(c.dist)}`
+                 : `${c.timeMs ? `${fmtDur(c.timeMs)} · ` : ''}${fmtDistShort(c.dist)}`;
                return `<button class="m-cand-btn ${idx === measureDirectIdx ? 'active' : ''}" style="border-left-color:${c.route.color}" data-cand="${idx}">
-                 <span>${escHtml(label)}</span><span class="dist-val">${c.timeMs ? `${fmtDur(c.timeMs)} · ` : ''}${fmtDistShort(c.dist)}</span>
+                 <span>${escHtml(label)}</span><span class="dist-val">${rightTxt}</span>
                </button>`;
              }).join('')}</div>`
           : '';
+        const headSummaryHtml = pick.live
+          ? `<div class="m-big" style="color:#34d399">${fmtClock(pick.live.firstDepEpoch)}発 → ${fmtClock(pick.live.lastArrEpoch)}着</div>
+             <div class="sp-sub" style="margin:2px 0 4px;color:#cbd5e1;font-weight:700"><span class="m-rcand-dep">${fmtCountdown(pick.live.initialWaitMs)}</span> · 所要 ${fmtDur(pick.live.doorToDoorMs)} · 乗車距離 ${fmtDist(pick.dist)}</div>`
+          : `<div class="m-big">${fmtDist(pick.dist)}</div>
+             ${pickTimeMs ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">所要時間: 約 ${fmtDur(pickTimeMs)}（${pick.isThroughChange ? '途中停車・種別変更停車含む' : '途中停車含む'}${estSuffix}）</div>` : ''}`;
         railHtml = `<div class="m-box">
           <div class="m-head-row">
-            <span class="sp-sec-h">${pick.isThroughChange ? '直通（種別変更一体運行）' : '直通ルート (MTR)'}</span>
+            <span class="sp-sec-h">${pick.isThroughChange ? '直通（種別変更一体運行）' : '直通ルート (MTR)'}${directLiveUsed ? ' · LIVE' : ''}</span>
             ${badgeHtml}
           </div>
-          <div class="m-big">${fmtDist(pick.dist)}</div>
-          ${pickTimeMs ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">所要時間: 約 ${fmtDur(pickTimeMs)}（${pick.isThroughChange ? '途中停車・種別変更停車含む' : '途中停車含む'}${estSuffix}）</div>` : ''}
+          ${headSummaryHtml}
           ${rendered.legsHtml}
           ${candHtml}
         </div>`;
@@ -3490,9 +4207,25 @@ function recalcMeasure(opts = {}) {
       }
     }
   } else if (a.kind === 'mtr' && (mode === 'fastest' || mode === 'fewest' || mode === 'auto')) {
-    // Transit-app style multi-route candidate search (fastest / fewest transfers / shortest distance)
+    // Transit-app style multi-route candidate search: real-time LIVE schedules when online, static fallback when offline!
     const seqIds = seqObjs.map((s) => s.id);
-    const cands = findMultiRouteCandidates(seqIds, mode, 5);
+    let cands = [];
+    let isRealtimeMode = false;
+    let liveFallbackNote = '';
+    if (wantLive) {
+      cands = findMultiRealtimeCandidates(seqIds, mode, 5);
+      if (cands.length > 0) {
+        isRealtimeMode = true;
+      } else {
+        cands = findMultiRouteCandidates(seqIds, mode, 5);
+        if (cands.length > 0) {
+          liveFallbackNote = '<div class="m-live-note">※ この区間に今後60分以内のライブ発車便がないため、標準所要時間で表示しています。</div>';
+        }
+      }
+    } else {
+      cands = findMultiRouteCandidates(seqIds, mode, 5);
+    }
+
     if (cands.length > 0) {
       if (measureDirectIdx >= cands.length) measureDirectIdx = 0;
       const rp = cands[measureDirectIdx];
@@ -3512,27 +4245,37 @@ function recalcMeasure(opts = {}) {
 
       const warnHtml = isDirect
         ? ''
-        : `<div class="m-warn">路線乗換を ${rp.transfers} 回含みます（ホーム間移動 計${Math.round(rp.totalWalkDist)} m・目安時間には乗換待ち各60秒を加味）。</div>`;
+        : (rp.live
+          ? `<div class="m-warn">実ダイヤ乗換 ${rp.transfers} 回（ホーム間徒歩 計${Math.round(rp.totalWalkDist)} m · 実乗換待ち 計${fmtDur(rp.live.transferWaitMs) || '0秒'}）。</div>`
+          : `<div class="m-warn">路線乗換を ${rp.transfers} 回含みます（ホーム間移動 計${Math.round(rp.totalWalkDist)} m・目安時間には乗換待ち各60秒を加味）。</div>`);
 
-      const mainBigHtml = isDistMode
-        ? `<div class="m-big">${fmtDist(rp.totalRailDist)}</div>
-           ${totalTimeMs > 0 ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">${isDirect ? `所要時間: 約 ${fmtDur(totalTimeMs)}（${hasThrough ? '途中停車・種別変更停車含む' : '途中停車含む'}${estSuffix}）` : `乗車時間計: 約 ${fmtDur(totalTimeMs)} / 乗換込目安: 約 ${fmtDur(rp.estTotalMs)}${estSuffix ? '（推定）' : ''}`}</div>` : ''}`
-        : `<div class="m-big" style="color:#38bdf8">${isDirect ? `約 ${fmtDur(totalTimeMs)}` : `目安 約 ${fmtDur(rp.estTotalMs)}`}</div>
-           <div class="sp-sub" style="margin:2px 0 4px;color:#cbd5e1;font-weight:700">${isDirect
-             ? `乗車距離: ${fmtDist(rp.totalRailDist)}（${hasThrough ? '途中停車・種別変更停車含む' : '途中停車含む'}${estSuffix}）`
-             : `乗車計 ${fmtDur(totalTimeMs)} · 乗車距離 ${fmtDist(rp.totalRailDist)}（乗換${rp.transfers}回${estSuffix}）`}</div>`;
+      let mainBigHtml = '';
+      if (rp.live) {
+        mainBigHtml = `<div class="m-big" style="color:#34d399">${fmtClock(rp.live.firstDepEpoch)}発 → ${fmtClock(rp.live.lastArrEpoch)}着</div>
+          <div class="sp-sub" style="margin:2px 0 4px;color:#cbd5e1;font-weight:700"><span class="m-rcand-dep">${fmtCountdown(rp.live.initialWaitMs)}</span> · 所要 ${fmtDur(rp.live.doorToDoorMs)}（乗車 ${fmtDur(totalTimeMs)}${rp.transfers > 0 ? ` / 待ち ${fmtDur(rp.live.transferWaitMs) || '0秒'}` : ''}）· ${fmtDist(rp.totalRailDist)}</div>`;
+      } else if (isDistMode) {
+        mainBigHtml = `<div class="m-big">${fmtDist(rp.totalRailDist)}</div>
+          ${totalTimeMs > 0 ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">${isDirect ? `所要時間: 約 ${fmtDur(totalTimeMs)}（${hasThrough ? '途中停車・種別変更停車含む' : '途中停車含む'}${estSuffix}）` : `乗車時間計: 約 ${fmtDur(totalTimeMs)} / 乗換込目安: 約 ${fmtDur(rp.estTotalMs)}${estSuffix ? '（推定）' : ''}`}</div>` : ''}`;
+      } else {
+        mainBigHtml = `<div class="m-big" style="color:#38bdf8">${isDirect ? `約 ${fmtDur(totalTimeMs)}` : `目安 約 ${fmtDur(rp.estTotalMs)}`}</div>
+          <div class="sp-sub" style="margin:2px 0 4px;color:#cbd5e1;font-weight:700">${isDirect
+            ? `乗車距離: ${fmtDist(rp.totalRailDist)}（${hasThrough ? '途中停車・種別変更停車含む' : '途中停車含む'}${estSuffix}）`
+            : `乗車計 ${fmtDur(totalTimeMs)} · 乗車距離 ${fmtDist(rp.totalRailDist)}（乗換${rp.transfers}回${estSuffix}）`}</div>`;
+      }
 
       // Multi-route candidate selector cards (Yahoo/Jorudan style)
       let candsHtml = '';
       if (cands.length > 1) {
         const cards = cands.map((c, idx) => {
           const pills = (c.badges || []).map((b) => `<span class="m-pill ${b.cls}">${b.label}</span>`).join('');
-          const timeLabel = c.transfers === 0
-            ? `約 ${fmtDur(c.totalRideTimeMs)}`
-            : `約 ${fmtDur(c.estTotalMs)}`;
-          const trLabel = c.transfers === 0
-            ? (c.throughCount > 0 ? '乗換0回（種別変更）' : '乗換0回（直通）')
-            : `乗換 ${c.transfers}回${c.throughCount > 0 ? ` · 種別変更${c.throughCount}` : ''}`;
+          const timeLabel = c.live
+            ? `${fmtClock(c.live.firstDepEpoch)}→${fmtClock(c.live.lastArrEpoch)}`
+            : (c.transfers === 0 ? `約 ${fmtDur(c.totalRideTimeMs)}` : `約 ${fmtDur(c.estTotalMs)}`);
+          const trLabel = c.live
+            ? `<span class="m-rcand-dep">${fmtCountdown(c.live.initialWaitMs)}</span> · 所要${fmtDur(c.live.doorToDoorMs)} · ${c.transfers === 0 ? (c.throughCount > 0 ? '種別変更直通' : '直通') : `乗換${c.transfers}回(待${fmtDur(c.live.transferWaitMs) || '0秒'})`}`
+            : (c.transfers === 0
+              ? (c.throughCount > 0 ? '乗換0回（種別変更）' : '乗換0回（直通）')
+              : `乗換 ${c.transfers}回${c.throughCount > 0 ? ` · 種別変更${c.throughCount}` : ''}`);
           const pathParts = c.legs.map((lg, li) => {
             const t = routeTitleAndSub(lg.route).title;
             const segHtml = `<span><i class="m-rcand-dot" style="background:${lg.route.color}"></i>${escHtml(t)}</span>`;
@@ -3541,7 +4284,7 @@ function recalcMeasure(opts = {}) {
             const jn = conn?.station ? conn.station.shortName : '';
             const sep = conn?.kind === 'through'
               ? `<span class="m-rcand-through-arrow">⇄${escHtml(jn)}⇄</span>`
-              : `<span class="m-rcand-arrow">→ ${escHtml(jn)} →</span>`;
+              : `<span class="m-rcand-arrow">→ ${escHtml(jn)}${conn?.live ? `(待${fmtDur(conn.live.waitMs) || '0秒'})` : ''} →</span>`;
             return sep + segHtml;
           }).join('');
           return `<button class="m-rcand ${idx === measureDirectIdx ? 'active' : ''}" data-cand="${idx}">
@@ -3556,14 +4299,15 @@ function recalcMeasure(opts = {}) {
             <div class="m-rcand-path">${pathParts}</div>
           </button>`;
         }).join('');
-        candsHtml = `<div class="sp-sec-h" style="margin-bottom:4px">ルート候補（${cands.length}件・クリックで切替）</div>
+        candsHtml = `<div class="sp-sec-h" style="margin-bottom:4px">ルート候補（${cands.length}件${isRealtimeMode ? ' · ● LIVE 実ダイヤ' : ''} / クリックで切替）</div>
           <div class="m-route-cands">${cards}</div>`;
       }
 
       railHtml = `<div class="m-box">
+        ${liveFallbackNote}
         ${candsHtml}
         <div class="m-head-row" style="${cands.length > 1 ? 'margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.08)' : ''}">
-          <span class="sp-sec-h">${cands.length > 1 ? `ルート${measureDirectIdx + 1} 詳細` : '経路詳細 (MTR)'}</span>
+          <span class="sp-sec-h">${cands.length > 1 ? `ルート${measureDirectIdx + 1} 詳細` : '経路詳細 (MTR)'}${isRealtimeMode ? ' · ● LIVE' : ''}</span>
           ${badgeHtml}
         </div>
         ${mainBigHtml}
@@ -4569,6 +5313,26 @@ document.querySelectorAll('.sp-tab').forEach((b) => {
   b.onclick = () => openPanel(b.dataset.tab);
 });
 if (selMode) selMode.onchange = () => { measureDirectIdx = 0; recalcMeasure(); };
+if (btnSchedLive) {
+  btnSchedLive.onclick = () => {
+    if (!hasLiveDepartures()) return;
+    measureUseLive = true;
+    measureDirectIdx = 0;
+    recalcMeasure({ fit: false });
+  };
+}
+if (btnSchedStd) {
+  btnSchedStd.onclick = () => {
+    measureUseLive = false;
+    measureDirectIdx = 0;
+    recalcMeasure({ fit: false });
+  };
+}
+if (btnSchedRefresh) {
+  btnSchedRefresh.onclick = () => {
+    recalcMeasure({ fit: false });
+  };
+}
 if (selRoute) selRoute.onchange = recalcMeasure;
 const btnCancelPick = document.getElementById('btn-cancel-pick');
 if (btnCancelPick) btnCancelPick.onclick = () => cancelMapPick(true);

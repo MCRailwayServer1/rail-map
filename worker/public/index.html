@@ -101,6 +101,13 @@
               <option value="rail">線路グラフ最短（路線無視・概算）</option>
             </select>
           </label>
+          <div class="m-live-bar" id="m-live-bar">
+            <div class="m-seg" role="group" aria-label="時刻ソース">
+              <button type="button" class="m-seg-btn active" id="btn-sched-live" title="稼働中の実ダイヤ（発車時刻・乗換待ち時間）で検索">● 今すぐ (LIVE)</button>
+              <button type="button" class="m-seg-btn" id="btn-sched-std" title="ダイヤ非依存の標準所要時間で検索">標準 (目安)</button>
+            </div>
+            <button type="button" class="icon-btn m-refresh-btn" id="btn-sched-refresh" title="現在時刻で再検索">↻</button>
+          </div>
           <label class="m-label hidden" id="m-route-wrap">対象路線 (MTR)
             <select id="m-route"></select>
           </label>
