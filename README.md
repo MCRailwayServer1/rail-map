@@ -33,7 +33,7 @@ Minecraft (Forge 1.20.1 / **MTR 4** / **Create** / **FTB Chunks**) ワールド�
 ## 1. セットアップとローカル生成
 
 ```bash
-git clone https://github.com/liquidcatmofu/rail-map.git
+git clone https://github.com/MCRailwayServer1/rail-map.git
 cd rail-map
 npm install
 cp config.example.json config.json

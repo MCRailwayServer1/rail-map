@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/liquidcatmofu/rail-map.git"
+    "url": "https://github.com/MCRailwayServer1/rail-map.git"
   },
   "type": "module",
   "description": "Offline incremental terrain + MTR4/Create/FTB Chunks web map generator and Cloudflare Workers viewer",
