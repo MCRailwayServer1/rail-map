@@ -103,6 +103,8 @@ const stationByKey = new Map();
 const mtrAdj = new Map();    // id -> [[neighborId, dist], ...]
 const createAdj = new Map(); // id -> [[neighborId, dist], ...]
 const routeById = new Map(); // routeIdHex -> route object (with precomputed _hopArcs)
+const throughOutByRouteIdx = new Map(); // fromRIdx -> [{ toRIdx, stationId, dwellMs }]
+const throughInByRouteIdx = new Map();  // toRIdx -> [{ fromRIdx, stationId, dwellMs }]
 
 // Live MTR trains & online players state
 let liveSnapshot = null;     // latest /api/live JSON
@@ -273,12 +275,31 @@ function fmtDur(ms) {
 }
 
 function getRouteTiming(rt) {
-  if (!rt || !rt.id || !liveSnapshot?.ok) return null;
-  const tm = liveSnapshot.timings?.[rt.id];
-  if (tm) return tm;
-  const lr = liveSnapshot.routes?.[rt.id];
-  if (lr) return { d: lr.durations, w: lr.dwells };
+  if (!rt) return null;
+  if (rt.id && liveSnapshot?.ok) {
+    const tm = liveSnapshot.timings?.[rt.id];
+    if (tm && Array.isArray(tm.d) && tm.d.length > 0) {
+      return { d: tm.d, w: (Array.isArray(tm.w) && tm.w.length > 0) ? tm.w : (rt.dwells || []), source: 'live' };
+    }
+    const lr = liveSnapshot.routes?.[rt.id];
+    if (lr && Array.isArray(lr.durations) && lr.durations.length > 0) {
+      return { d: lr.durations, w: (Array.isArray(lr.dwells) && lr.dwells.length > 0) ? lr.dwells : (rt.dwells || []), source: 'live' };
+    }
+  }
+  if (Array.isArray(rt.estDurs) && rt.estDurs.length > 0) {
+    return { d: rt.estDurs, w: rt.dwells || [], source: 'est' };
+  }
   return null;
+}
+
+function getThroughDwellMs(fromRt, link) {
+  const tm = getRouteTiming(fromRt);
+  if (tm?.source === 'live' && Array.isArray(tm.w) && tm.w.length > 0) {
+    const lastW = Number(tm.w[tm.w.length - 1] || 0);
+    if (lastW > 0 && lastW <= 600_000) return lastW;
+  }
+  const dw = Number(link?.dwellMs || 0);
+  return dw > 0 ? dw : 20_000;
 }
 
 // Exact MTR4 travel time (ms) from stop startIdx to stop endIdx (including intermediate stop dwells)
@@ -614,6 +635,29 @@ function buildSpatialIndexes() {
     rt._totalArc = cAcc;
     rt._title = routeTitleAndSub(rt).title;
     routeById.set(rt.id, rt);
+  }
+
+  // Build same-train through-service / service-type change (種別変更) lookup maps
+  throughOutByRouteIdx.clear();
+  throughInByRouteIdx.clear();
+  const routeIdxById = new Map();
+  (overlay.routes || []).forEach((rt, idx) => {
+    if (rt.id) routeIdxById.set(rt.id, idx);
+  });
+  for (const link of (overlay.throughLinks || [])) {
+    const fromRIdx = routeIdxById.get(link.fromId);
+    const toRIdx = routeIdxById.get(link.toId);
+    if (fromRIdx === undefined || toRIdx === undefined || fromRIdx === toRIdx) continue;
+    const entry = {
+      fromRIdx,
+      toRIdx,
+      stationId: link.stationId,
+      dwellMs: Number(link.dwellMs || 20000),
+    };
+    if (!throughOutByRouteIdx.has(fromRIdx)) throughOutByRouteIdx.set(fromRIdx, []);
+    throughOutByRouteIdx.get(fromRIdx).push(entry);
+    if (!throughInByRouteIdx.has(toRIdx)) throughInByRouteIdx.set(toRIdx, []);
+    throughInByRouteIdx.get(toRIdx).push(entry);
   }
 }
 
@@ -1557,8 +1601,9 @@ function frame() {
         const sx = w2sX(mk.x), sy = w2sZ(mk.z);
         const col = mk.kind === 'start' ? '#22c55e'
           : (mk.kind === 'end' ? '#f43f5e'
-            : (mk.kind === 'transfer' ? '#fbbf24' : '#38bdf8'));
-        const r = (mk.kind === 'start' || mk.kind === 'end' || mk.kind === 'transfer') ? 8.5 : 6.5;
+            : (mk.kind === 'transfer' ? '#fbbf24'
+              : (mk.kind === 'through' ? '#22d3ee' : '#38bdf8')));
+        const r = (mk.kind === 'start' || mk.kind === 'end' || mk.kind === 'transfer' || mk.kind === 'through') ? 8.5 : 6.5;
         ctx.beginPath();
         ctx.arc(sx, sy, r, 0, Math.PI * 2);
         ctx.fillStyle = 'rgba(13, 17, 23, 0.78)';
@@ -1567,7 +1612,7 @@ function frame() {
         ctx.strokeStyle = col;
         ctx.stroke();
         if (mk.tag) {
-          const pw = mk.tag.length >= 2 ? 32 : 20;
+          const pw = mk.tag.length >= 4 ? 54 : (mk.tag.length >= 2 ? 32 : 20);
           const ph = 15;
           const px = sx - pw * 0.5;
           const py = sy - r - ph - 3;
@@ -2292,6 +2337,39 @@ function showRouteDetail(rIdx) {
 
   const totalTimeMs = getRouteSpanTimeMs(rt, 0, rt.stops.length - 1);
   const rtTiming = getRouteTiming(rt);
+  const inThroughs = throughInByRouteIdx.get(rIdx) || [];
+  const outThroughs = throughOutByRouteIdx.get(rIdx) || [];
+  let inThroughHtml = '';
+  if (inThroughs.length > 0) {
+    const jName = rt.stops[0] ? rt.stops[0].name.split('|')[0] : '';
+    inThroughHtml = `<div class="route-through-box">
+      <div class="sp-sec-h" style="color:#67e8f9">⇄ ${escHtml(jName)}まで直通（前区間から種別変更）</div>
+      ${inThroughs.map((lk) => {
+        const fr = overlay.routes[lk.fromRIdx];
+        const ft = routeTitleAndSub(fr).title;
+        const dw = getThroughDwellMs(fr, lk);
+        return `<button class="route-through-btn" style="border-left-color:${fr.color}" data-through-ridx="${lk.fromRIdx}">
+          <span>${escHtml(ft)}</span><span style="color:#67e8f9;font-size:10.5px">停車 ${fmtDur(dw)}</span>
+        </button>`;
+      }).join('')}
+    </div>`;
+  }
+  let outThroughHtml = '';
+  if (outThroughs.length > 0) {
+    const jName = rt.stops[rt.stops.length - 1] ? rt.stops[rt.stops.length - 1].name.split('|')[0] : '';
+    outThroughHtml = `<div class="route-through-box">
+      <div class="sp-sec-h" style="color:#67e8f9">⇄ ${escHtml(jName)}から種別変更・直通（乗換不要）</div>
+      ${outThroughs.map((lk) => {
+        const tr = overlay.routes[lk.toRIdx];
+        const tt = routeTitleAndSub(tr).title;
+        const dw = getThroughDwellMs(rt, lk);
+        return `<button class="route-through-btn" style="border-left-color:${tr.color}" data-through-ridx="${lk.toRIdx}">
+          <span>${escHtml(tt)}</span><span style="color:#67e8f9;font-size:10.5px">停車 ${fmtDur(dw)}</span>
+        </button>`;
+      }).join('')}
+    </div>`;
+  }
+
   let html = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
       <button class="icon-btn" id="btn-back-routes">← 路線一覧</button>
@@ -2300,10 +2378,11 @@ function showRouteDetail(rIdx) {
     <div class="route-pill selected" style="border-left-color:${rt.color}">
       <div>
         <div style="font-weight:700">${routeModeBadgeHtml(rt)}${escHtml(rt.name)}</div>
-        <div style="font-size:11px;color:#9ca3af">${escHtml(rt.number || '')} / ${rt.stops.length}駅${rt.cars ? ` / ${rt.cars}両(${Math.round(rt.cars * (rt.carLen || 20))}m)` : ''}${totalTimeMs ? ` / 所要 ${fmtDur(totalTimeMs)}` : ''}</div>
+        <div style="font-size:11px;color:#9ca3af">${escHtml(rt.number || '')} / ${rt.stops.length}駅${rt.cars ? ` / ${rt.cars}両(${Math.round(rt.cars * (rt.carLen || 20))}m)` : ''}${totalTimeMs ? ` / 所要 ${fmtDur(totalTimeMs)}${rtTiming?.source === 'est' ? ' (推定)' : ''}` : ''}</div>
       </div>
       <span class="dist-val">${fmtDistShort(rt.totalDist)}</span>
     </div>
+    ${inThroughHtml}
     <div class="sp-sec-h" style="margin-top:10px">停車駅・駅間距離${rtTiming ? ' / 所要時間' : ''}</div>
   `;
   rt.stops.forEach((sp, i) => {
@@ -2317,10 +2396,14 @@ function showRouteDetail(rIdx) {
       <span class="stop-hop">${hop}</span>
     </div>`;
   });
+  html += outThroughHtml;
   routeList.innerHTML = html;
 
   document.getElementById('btn-back-routes').onclick = () => renderRouteList();
   document.getElementById('btn-clear-route').onclick = () => { highlightedRoute = null; scheduleRender(); };
+  routeList.querySelectorAll('[data-through-ridx]').forEach((el) => {
+    el.onclick = () => showRouteDetail(Number(el.dataset.throughRidx));
+  });
   routeList.querySelectorAll('.stop-row').forEach((el) => {
     el.onclick = () => {
       const sid = el.dataset.sid !== '' ? Number(el.dataset.sid) : null;
@@ -2645,24 +2728,149 @@ function matchRouteSubsequence(rt, routeIdx, stationIds) {
 
 function findDirectRoutes(stationIds) {
   const out = [];
+  const seenSig = new Set();
   const rts = overlay?.routes || [];
-  for (let i = 0; i < rts.length; i++) {
-    const m = matchRouteSubsequence(rts[i], i, stationIds);
-    if (m) out.push(m);
+  if (rts.length === 0 || stationIds.length < 2) return out;
+  const targetLen = stationIds.length;
+
+  function pushCand(legs, throughList) {
+    const sig = legs.map((l) => `${l.routeIdx}:${l.startIdx}-${l.endIdx}`).join('|');
+    if (seenSig.has(sig)) return;
+    seenSig.add(sig);
+    let dist = 0;
+    let timeMs = 0;
+    let hasAllTimes = true;
+    let allLive = true;
+    for (const lg of legs) {
+      dist += lg.dist;
+      const tm = getRouteTiming(lg.route);
+      if (!tm || tm.source !== 'live') allLive = false;
+      const lt = getRouteSpanTimeMs(lg.route, lg.startIdx, lg.endIdx);
+      if (lt !== null) timeMs += lt;
+      else hasAllTimes = false;
+    }
+    for (const th of throughList) {
+      timeMs += th.dwellMs || 0;
+    }
+    out.push({
+      legs,
+      throughList,
+      routeIdx: legs[0].routeIdx,
+      route: legs[0].route,
+      dist,
+      timeMs: hasAllTimes ? timeMs : null,
+      timingSource: allLive ? 'live' : 'est',
+      isThroughChange: legs.length > 1,
+    });
   }
-  out.sort((a, b) => a.dist - b.dist);
+
+  // DFS across single routes and same-train through-service chains (種別変更, up to 3 legs)
+  function dfs(rIdx, startIdx, wpIdx, legsAcc, throughAcc, usedRoutes) {
+    const rt = rts[rIdx];
+    const stops = rt.stops || [];
+    if (stops.length < 2 || startIdx >= stops.length - 1) return;
+
+    // Advance waypoints along current route from startIdx + 1 onward
+    let curStop = startIdx;
+    let curWp = wpIdx;
+    for (let j = startIdx + 1; j < stops.length; j++) {
+      if (stops[j].sid === stationIds[curWp + 1]) {
+        curWp++;
+        curStop = j;
+        if (curWp === targetLen - 1) {
+          const dist = Math.max(0, (stops[j].cumDist || 0) - (stops[startIdx].cumDist || 0));
+          const leg = {
+            routeIdx: rIdx,
+            route: rt,
+            startIdx,
+            endIdx: j,
+            dist,
+            pts: sliceRoutePts(rt, startIdx, j),
+            stops: stops.slice(startIdx, j + 1),
+          };
+          pushCand([...legsAcc, leg], throughAcc);
+          return;
+        }
+      }
+    }
+
+    // If not finished yet and this route continues via same-train through-service at its terminus, follow chain!
+    if (legsAcc.length < 2) {
+      const links = throughOutByRouteIdx.get(rIdx) || [];
+      if (links.length > 0) {
+        const lastIdx = stops.length - 1;
+        const dist = Math.max(0, (stops[lastIdx].cumDist || 0) - (stops[startIdx].cumDist || 0));
+        const leg = {
+          routeIdx: rIdx,
+          route: rt,
+          startIdx,
+          endIdx: lastIdx,
+          dist,
+          pts: sliceRoutePts(rt, startIdx, lastIdx),
+          stops: stops.slice(startIdx, lastIdx + 1),
+        };
+        const lastStop = stops[lastIdx];
+        for (const lk of links) {
+          if (usedRoutes.has(lk.toRIdx)) continue;
+          const nextRt = rts[lk.toRIdx];
+          if (!nextRt?.stops?.length) continue;
+          const dwellMs = getThroughDwellMs(rt, lk);
+          const nextUsed = new Set(usedRoutes);
+          nextUsed.add(lk.toRIdx);
+          dfs(
+            lk.toRIdx,
+            0,
+            curWp,
+            [...legsAcc, leg],
+            [...throughAcc, {
+              kind: 'through',
+              sid: lk.stationId,
+              station: mtrStations[lk.stationId],
+              fromRoute: rt,
+              toRoute: nextRt,
+              pt: [lastStop.x, lastStop.z],
+              dwellMs,
+            }],
+            nextUsed
+          );
+        }
+      }
+    }
+  }
+
+  for (let rIdx = 0; rIdx < rts.length; rIdx++) {
+    const stops = rts[rIdx].stops || [];
+    for (let i0 = 0; i0 < stops.length - 1; i0++) {
+      if (stops[i0].sid !== stationIds[0]) continue;
+      dfs(rIdx, i0, 0, [], [], new Set([rIdx]));
+    }
+  }
+
+  // Sort direct candidates: fastest first (fallback to shortest distance), slight tiebreak for single route
+  out.sort((a, b) => {
+    const ta = a.timeMs ?? Infinity;
+    const tb = b.timeMs ?? Infinity;
+    if (ta !== tb) return ta - tb;
+    if (Math.abs(a.dist - b.dist) > 1) return a.dist - b.dist;
+    return a.legs.length - b.legs.length;
+  });
   return out;
 }
 
-// Route-aware multi-waypoint Dijkstra over MTR routes (explicitly tracks transfers & platform walk gaps!)
-function findRouteTransferPath(stationIds) {
+// Route-aware multi-waypoint Dijkstra over MTR routes.
+// Supports optimize = 'dist' (shortest distance) | 'time' (fastest travel time)
+// and treats depot-chained same-train service-type changes (種別変更) as 0-transfer continuous rides!
+function findRouteTransferPath(stationIds, optimize = 'dist') {
   const rts = overlay?.routes || [];
   if (rts.length === 0 || stationIds.length < 2) return null;
   const m = stationIds.length - 1;
+  const isTime = optimize === 'time';
 
   // Map stationId -> list of { rIdx, sIdx }
   const stOcc = new Map();
+  const routeTimings = new Array(rts.length);
   for (let rIdx = 0; rIdx < rts.length; rIdx++) {
+    routeTimings[rIdx] = getRouteTiming(rts[rIdx]);
     const stops = rts[rIdx].stops || [];
     for (let sIdx = 0; sIdx < stops.length; sIdx++) {
       const sid = stops[sIdx].sid;
@@ -2672,18 +2880,22 @@ function findRouteTransferPath(stationIds) {
     }
   }
 
-  const TRANSFER_PENALTY = 120; // prefer direct routes over unnecessary short transfers
+  const TRANSFER_DIST_PENALTY = 120;      // meters: prefer direct/through over short unnecessary transfers
+  const TRANSFER_TIME_PENALTY_MS = 60_000; // 60s average transfer wait penalty (+ walk time at 4.3 m/s)
+  const WALK_SPEED_MPS = 4.3;
+
   const distCost = new Map();
   const prev = new Map();
   const visited = new Set();
-  // pq item: [cost, railDist, transfers, walkDist, wpIdx, rIdx, sIdx, justTransferred]
+  // pq item: [cost, railDist, timeMs, transfers, throughCount, walkDist, wpIdx, rIdx, sIdx, onBoard]
   const pq = [];
-  const stateKey = (wp, r, s) => `${wp}:${r}:${s}`;
+  const stateKey = (wp, r, s, ob) => `${wp}:${r}:${s}:${ob}`;
 
   for (const occ of (stOcc.get(stationIds[0]) || [])) {
-    const k = stateKey(0, occ.rIdx, occ.sIdx);
+    if (occ.sIdx >= (rts[occ.rIdx].stops?.length || 0) - 1) continue;
+    const k = stateKey(0, occ.rIdx, occ.sIdx, 0);
     distCost.set(k, 0);
-    pq.push([0, 0, 0, 0, 0, occ.rIdx, occ.sIdx, false]);
+    pq.push([0, 0, 0, 0, 0, 0, 0, occ.rIdx, occ.sIdx, 0]);
   }
 
   let goalItem = null;
@@ -2693,41 +2905,78 @@ function findRouteTransferPath(stationIds) {
       if (pq[i][0] < pq[bi][0]) bi = i;
     }
     const item = pq.splice(bi, 1)[0];
-    const [cost, railDist, transfers, walkDist, wpIdx, rIdx, sIdx, justTr] = item;
-    const k = stateKey(wpIdx, rIdx, sIdx);
+    const [cost, railDist, timeMs, transfers, throughCount, walkDist, wpIdx, rIdx, sIdx, onBoard] = item;
+    const k = stateKey(wpIdx, rIdx, sIdx, onBoard);
     if (visited.has(k)) continue;
     visited.add(k);
 
-    if (wpIdx === m) {
+    if (wpIdx === m && onBoard === 1) {
       goalItem = item;
       break;
     }
 
     const rt = rts[rIdx];
     const curStop = rt.stops[sIdx];
+    const tm = routeTimings[rIdx];
 
-    // 1. Advance along the same route (0 transfers, exact trackDist)
+    // 1. Advance along the same route (0 transfers, exact trackDist + hop time + intermediate stop dwell)
     if (sIdx + 1 < rt.stops.length) {
       const nextStop = rt.stops[sIdx + 1];
       const hopD = nextStop.trackDist || 0;
+      const hopMs = (tm && Array.isArray(tm.d) && tm.d[sIdx] > 0)
+        ? Number(tm.d[sIdx])
+        : Math.round((hopD / 18.0) * 1000);
+      const dwellMs = (onBoard === 1 && tm && Array.isArray(tm.w))
+        ? Number(tm.w[sIdx] || 0)
+        : 0;
+      const stepMs = hopMs + dwellMs;
       const nextWp = (wpIdx < m && nextStop.sid === stationIds[wpIdx + 1]) ? wpIdx + 1 : wpIdx;
-      const nk = stateKey(nextWp, rIdx, sIdx + 1);
-      const nCost = cost + hopD;
+      const nk = stateKey(nextWp, rIdx, sIdx + 1, 1);
+      const nCost = cost + (isTime ? stepMs : (hopD + stepMs * 1e-5));
       if (nCost < (distCost.get(nk) ?? Infinity)) {
         distCost.set(nk, nCost);
-        prev.set(nk, { prevKey: k, type: 'ride', rIdx, fromStop: sIdx, toStop: sIdx + 1, hopD });
-        pq.push([nCost, railDist + hopD, transfers, walkDist, nextWp, rIdx, sIdx + 1, false]);
+        prev.set(nk, { prevKey: k, type: 'ride', rIdx, fromStop: sIdx, toStop: sIdx + 1, hopD, hopMs, dwellMs });
+        pq.push([nCost, railDist + hopD, timeMs + stepMs, transfers, throughCount, walkDist, nextWp, rIdx, sIdx + 1, 1]);
       }
     }
 
-    // 2. Transfer to another route serving the same station
-    if (!justTr && curStop.sid !== null && curStop.sid !== undefined) {
+    // 2. Same-train through-service / service-type change (種別変更) at terminus platform -> 0 transfers, 0 walk!
+    const throughTargetSet = new Set();
+    if (onBoard === 1 && sIdx === rt.stops.length - 1) {
+      for (const lk of (throughOutByRouteIdx.get(rIdx) || [])) {
+        throughTargetSet.add(lk.toRIdx);
+        const dwellMs = getThroughDwellMs(rt, lk);
+        const nk = stateKey(wpIdx, lk.toRIdx, 0, 0);
+        // Tiny tiebreak in dist mode so single-route & faster service win on identical track lengths
+        const nCost = cost + (isTime ? dwellMs : (0.01 + dwellMs * 1e-5));
+        if (nCost < (distCost.get(nk) ?? Infinity)) {
+          distCost.set(nk, nCost);
+          prev.set(nk, {
+            prevKey: k,
+            type: 'through',
+            sid: lk.stationId,
+            fromRIdx: rIdx,
+            toRIdx: lk.toRIdx,
+            pt: [curStop.x, curStop.z],
+            dwellMs,
+          });
+          pq.push([nCost, railDist, timeMs + dwellMs, transfers, throughCount + 1, walkDist, wpIdx, lk.toRIdx, 0, 0]);
+        }
+      }
+    }
+
+    // 3. Transfer to another route serving the same station (only after arriving on a train)
+    if (onBoard === 1 && curStop.sid !== null && curStop.sid !== undefined) {
       for (const occ of (stOcc.get(curStop.sid) || [])) {
         if (occ.rIdx === rIdx) continue;
+        if (occ.sIdx >= (rts[occ.rIdx].stops?.length || 0) - 1) continue;
+        // Skip duplicate transfer when exact same platform continues as same-train through-service
+        if (occ.sIdx === 0 && throughTargetSet.has(occ.rIdx)) continue;
         const targetStop = rts[occ.rIdx].stops[occ.sIdx];
         const walk = Math.hypot(targetStop.x - curStop.x, targetStop.z - curStop.z);
-        const nk = stateKey(wpIdx, occ.rIdx, occ.sIdx);
-        const nCost = cost + walk + TRANSFER_PENALTY;
+        const walkTimeMs = Math.round((walk / WALK_SPEED_MPS) * 1000);
+        const nk = stateKey(wpIdx, occ.rIdx, occ.sIdx, 0);
+        const nCost = cost + (isTime ? (walkTimeMs + TRANSFER_TIME_PENALTY_MS) : (walk + TRANSFER_DIST_PENALTY));
         if (nCost < (distCost.get(nk) ?? Infinity)) {
           distCost.set(nk, nCost);
           prev.set(nk, {
@@ -2739,19 +2988,20 @@ function findRouteTransferPath(stationIds) {
             fromPt: [curStop.x, curStop.z],
             toPt: [targetStop.x, targetStop.z],
             walk,
+            walkTimeMs,
           });
-          pq.push([nCost, railDist, transfers + 1, walkDist + walk, wpIdx, occ.rIdx, occ.sIdx, true]);
+          pq.push([nCost, railDist, timeMs, transfers + 1, throughCount, walkDist + walk, wpIdx, occ.rIdx, occ.sIdx, 0]);
         }
       }
     }
   }
 
   if (!goalItem) return null;
-  const [, totalRailDist, transfers, totalWalkDist, gWp, gR, gS] = goalItem;
+  const [, totalRailDist, totalRideTimeMs, transfers, throughCount, totalWalkDist, gWp, gR, gS, gOb] = goalItem;
 
   // Reconstruct step sequence
   const steps = [];
-  let curK = stateKey(gWp, gR, gS);
+  let curK = stateKey(gWp, gR, gS, gOb);
   while (prev.has(curK)) {
     const p = prev.get(curK);
     steps.push(p);
@@ -2759,9 +3009,10 @@ function findRouteTransferPath(stationIds) {
   }
   steps.reverse();
 
-  // Group consecutive 'ride' steps into route legs
+  // Group consecutive 'ride' steps into route legs & collect ordered connectors ('through' | 'transfer')
   const legs = [];
-  const transferList = [];
+  const connectors = [];
+  let allLive = true;
   for (const st of steps) {
     if (st.type === 'ride') {
       const last = legs[legs.length - 1];
@@ -2769,6 +3020,8 @@ function findRouteTransferPath(stationIds) {
         last.endIdx = st.toStop;
         last.dist += st.hopD;
       } else {
+        const tm = routeTimings[st.rIdx];
+        if (!tm || tm.source !== 'live') allLive = false;
         legs.push({
           routeIdx: st.rIdx,
           route: rts[st.rIdx],
@@ -2777,8 +3030,19 @@ function findRouteTransferPath(stationIds) {
           dist: st.hopD,
         });
       }
+    } else if (st.type === 'through') {
+      connectors.push({
+        kind: 'through',
+        sid: st.sid,
+        station: mtrStations[st.sid],
+        fromRoute: rts[st.fromRIdx],
+        toRoute: rts[st.toRIdx],
+        pt: st.pt,
+        dwellMs: st.dwellMs,
+      });
     } else if (st.type === 'transfer') {
-      transferList.push({
+      connectors.push({
+        kind: 'transfer',
         sid: st.sid,
         station: mtrStations[st.sid],
         fromRoute: rts[st.fromRIdx],
@@ -2786,6 +3050,7 @@ function findRouteTransferPath(stationIds) {
         fromPt: st.fromPt,
         toPt: st.toPt,
         walk: st.walk,
+        walkTimeMs: st.walkTimeMs,
       });
     }
   }
@@ -2793,7 +3058,104 @@ function findRouteTransferPath(stationIds) {
     leg.pts = sliceRoutePts(leg.route, leg.startIdx, leg.endIdx);
     leg.stops = leg.route.stops.slice(leg.startIdx, leg.endIdx + 1);
   }
-  return { totalRailDist, transfers, totalWalkDist, legs, transferList };
+  const routeSig = legs.map((l) => `${l.routeIdx}:${l.startIdx}-${l.endIdx}`).join('|');
+  return {
+    totalRailDist,
+    totalRideTimeMs,
+    timingSource: allLive ? 'live' : 'est',
+    transfers,
+    throughCount,
+    totalWalkDist,
+    legs,
+    connectors,
+    routeSig,
+  };
+}
+
+function renderMultiLegCardsAndHighlight(legs, connectors, viaObjs) {
+  const segs = [];
+  const markers = [];
+  const firstStop = legs[0].stops[0];
+  const lastLeg = legs[legs.length - 1];
+  const lastStop = lastLeg.stops[lastLeg.stops.length - 1];
+  markers.push({ x: firstStop.x, z: firstStop.z, kind: 'start', tag: '発' });
+  for (const v of viaObjs) markers.push({ x: v.cx, z: v.cz, kind: 'via', tag: '経由' });
+  markers.push({ x: lastStop.x, z: lastStop.z, kind: 'end', tag: '着' });
+
+  let legsHtml = '';
+  let totalRideTimeMs = 0;
+  let totalThroughDwellMs = 0;
+  let hasAllTimes = true;
+  let allLive = true;
+
+  for (let i = 0; i < legs.length; i++) {
+    const leg = legs[i];
+    const lt = routeTitleAndSub(leg.route).title;
+    const legTimeMs = getRouteSpanTimeMs(leg.route, leg.startIdx, leg.endIdx);
+    const legTm = getRouteTiming(leg.route);
+    if (!legTm || legTm.source !== 'live') allLive = false;
+    if (legTimeMs !== null) totalRideTimeMs += legTimeMs;
+    else hasAllTimes = false;
+    segs.push({ pts: leg.pts, color: leg.route.color || '#38bdf8', dashed: false });
+
+    const prevConn = i > 0 ? connectors[i - 1] : null;
+    const firstTag = prevConn?.kind === 'through' ? '種別変更発' : (i === 0 ? '乗車' : '乗換発');
+    const stopRows = leg.stops.map((sp, si) => {
+      const hopMs = (si > 0 && legTm?.d) ? Number(legTm.d[leg.startIdx + si - 1] || 0) : 0;
+      const hop = si === 0 ? firstTag : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''}`;
+      return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
+        <span class="stop-dot" style="background:${leg.route.color}"></span>
+        <span>${escHtml(sp.name.split('|')[0])}</span>
+        <span class="stop-hop">${hop}</span>
+      </div>`;
+    }).join('');
+    legsHtml += `<div class="m-leg-card" style="border-left-color:${leg.route.color}">
+      <div class="m-leg-head"><span>${routeModeBadgeHtml(leg.route)}${escHtml(lt)}</span><span class="dist-val">${fmtDistShort(leg.dist)}${legTimeMs ? ` · ${fmtDur(legTimeMs)}` : ''}</span></div>
+      ${stopRows}
+    </div>`;
+
+    if (i < connectors.length) {
+      const conn = connectors[i];
+      if (conn.kind === 'through') {
+        const jName = conn.station ? conn.station.shortName : '直通駅';
+        const dw = conn.dwellMs || 0;
+        totalThroughDwellMs += dw;
+        markers.push({
+          x: conn.pt[0],
+          z: conn.pt[1],
+          kind: 'through',
+          tag: '種別変更',
+        });
+        legsHtml += `<div class="m-through-sep" data-jump-xy="${conn.pt[0]},${conn.pt[1]}">
+          <span>⇄ 種別変更（直通・乗換不要）: ${escHtml(jName)}</span>
+          <span>停車 ${fmtDur(dw)}</span>
+        </div>`;
+      } else {
+        const trName = conn.station ? conn.station.shortName : '乗換駅';
+        if (Math.hypot(conn.toPt[0] - conn.fromPt[0], conn.toPt[1] - conn.fromPt[1]) >= 1) {
+          segs.push({ pts: [conn.fromPt, conn.toPt], color: '#fbbf24', dashed: true });
+        }
+        markers.push({
+          x: (conn.fromPt[0] + conn.toPt[0]) * 0.5,
+          z: (conn.fromPt[1] + conn.toPt[1]) * 0.5,
+          kind: 'transfer',
+          tag: '乗換',
+        });
+        legsHtml += `<div class="m-transfer-sep" data-jump-xy="${conn.fromPt[0]},${conn.fromPt[1]}">
+          <span>⇅ 乗換: ${escHtml(trName)}</span>
+          <span>ホーム間 ${Math.round(conn.walk)} m</span>
+        </div>`;
+      }
+    }
+  }
+
+  return {
+    highlight: { segments: segs, markers },
+    legsHtml,
+    totalTimeMs: hasAllTimes ? (totalRideTimeMs + totalThroughDwellMs) : null,
+    totalThroughDwellMs,
+    timingSource: allLive ? 'live' : 'est',
+  };
 }
 
 function findWaypointedRailPath(adjMap, stList, stationIds) {
@@ -2838,7 +3200,7 @@ function fitViewportToHighlight(a, b, highlight) {
 }
 
 function recalcMeasure() {
-  const mode = selMode ? selMode.value : 'auto';
+  const mode = selMode ? selMode.value : 'fastest';
   if (selRouteWrap) selRouteWrap.classList.toggle('hidden', mode !== 'route');
 
   const a = stationByKey.get(measureFromKey);
@@ -2847,7 +3209,7 @@ function recalcMeasure() {
 
   if (!a || !b) {
     measureHighlight = null;
-    mResult.innerHTML = '<div class="sp-empty">起点駅と終点駅を選ぶと、制約条件（同一路線限定・路線指定・経由駅・乗換判定）に沿って距離を計測し、経路をマップ上にハイライトします。</div>';
+    mResult.innerHTML = '<div class="sp-empty">起点駅と終点駅を選ぶと、最速・最短距離・直通（種別変更対応）・路線指定に沿って所要時間と距離を計測し、経路をマップ上にハイライトします。</div>';
     scheduleRender();
     return;
   }
@@ -2884,49 +3246,32 @@ function recalcMeasure() {
       if (cands.length > 0) {
         if (measureDirectIdx >= cands.length) measureDirectIdx = 0;
         const pick = cands[measureDirectIdx];
-        const { title } = routeTitleAndSub(pick.route);
-        highlight = {
-          segments: [{ pts: pick.pts, color: pick.route.color || '#4ade80', dashed: false }],
-          markers: [
-            { x: pick.stops[0].x, z: pick.stops[0].z, kind: 'start', tag: '発' },
-            ...viaObjs.map((v) => ({ x: v.cx, z: v.cz, kind: 'via', tag: '経由' })),
-            { x: pick.stops[pick.stops.length - 1].x, z: pick.stops[pick.stops.length - 1].z, kind: 'end', tag: '着' },
-          ],
-        };
-        const pickTimeMs = getRouteSpanTimeMs(pick.route, pick.startIdx, pick.endIdx);
-        const pickTm = getRouteTiming(pick.route);
-        const stopRows = pick.stops.map((sp, i) => {
-          const hopMs = (i > 0 && pickTm?.d) ? Number(pickTm.d[pick.startIdx + i - 1] || 0) : 0;
-          const hop = i === 0
-            ? '起点'
-            : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''} / 計${fmtDistShort((sp.cumDist || 0) - (pick.stops[0].cumDist || 0))}`;
-          return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
-            <span class="stop-dot" style="background:${pick.route.color}"></span>
-            <span>${escHtml(sp.name.split('|')[0])}</span>
-            <span class="stop-hop">${hop}</span>
-          </div>`;
-        }).join('');
+        const rendered = renderMultiLegCardsAndHighlight(pick.legs, pick.throughList, viaObjs);
+        highlight = rendered.highlight;
+        const pickTimeMs = rendered.totalTimeMs ?? pick.timeMs;
+        const estSuffix = rendered.timingSource === 'est' ? '・推定' : '';
+        const badgeHtml = pick.isThroughChange
+          ? '<span class="m-badge m-badge-through">⇄ 直通（種別変更あり・乗換不要）</span>'
+          : '<span class="m-badge m-badge-exact">✓ 同一路線・厳密</span>';
         const candHtml = cands.length > 1
-          ? `<div class="sp-sec-h" style="margin-top:8px">該当する直通路線 (${cands.length}件・クリックで切替)</div>
+          ? `<div class="sp-sec-h" style="margin-top:8px">該当する直通系統 (${cands.length}件・速い順 / クリックで切替)</div>
              <div class="m-cand-list">${cands.map((c, idx) => {
-               const ct = routeTitleAndSub(c.route).title;
-               const ctMs = getRouteSpanTimeMs(c.route, c.startIdx, c.endIdx);
+               const label = c.isThroughChange
+                 ? `${c.legs.map((l) => routeTitleAndSub(l.route).title).join(' → ')}（${c.throughList.map((t) => t.station ? t.station.shortName : '').filter(Boolean).join('・')}で種別変更）`
+                 : routeTitleAndSub(c.route).title;
                return `<button class="m-cand-btn ${idx === measureDirectIdx ? 'active' : ''}" style="border-left-color:${c.route.color}" data-cand="${idx}">
-                 <span>${escHtml(ct)}</span><span class="dist-val">${fmtDistShort(c.dist)}${ctMs ? ` · ${fmtDur(ctMs)}` : ''}</span>
+                 <span>${escHtml(label)}</span><span class="dist-val">${c.timeMs ? `${fmtDur(c.timeMs)} · ` : ''}${fmtDistShort(c.dist)}</span>
                </button>`;
              }).join('')}</div>`
           : '';
         railHtml = `<div class="m-box">
           <div class="m-head-row">
-            <span class="sp-sec-h">同一路線 厳密距離 (MTR)</span>
-            <span class="m-badge m-badge-exact">✓ 同一路線・厳密</span>
+            <span class="sp-sec-h">${pick.isThroughChange ? '直通（種別変更一体運行）' : '同一路線 厳密距離 (MTR)'}</span>
+            ${badgeHtml}
           </div>
           <div class="m-big">${fmtDist(pick.dist)}</div>
-          ${pickTimeMs ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">所要時間: 約 ${fmtDur(pickTimeMs)}（途中停車含む）</div>` : ''}
-          <div class="m-leg-card" style="border-left-color:${pick.route.color}">
-            <div class="m-leg-head"><span>${escHtml(title)}</span><span>${pick.stops.length}駅</span></div>
-            ${stopRows}
-          </div>
+          ${pickTimeMs ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">所要時間: 約 ${fmtDur(pickTimeMs)}（${pick.isThroughChange ? '途中停車・種別変更停車含む' : '途中停車含む'}${estSuffix}）</div>` : ''}
+          ${rendered.legsHtml}
           ${candHtml}
         </div>`;
       } else {
@@ -2940,12 +3285,12 @@ function recalcMeasure() {
         };
         railHtml = `<div class="m-box">
           <div class="m-head-row">
-            <span class="sp-sec-h">同一路線限定</span>
+            <span class="sp-sec-h">直通のみ（種別変更含む）</span>
             <span class="m-badge m-badge-transfer">直通なし（要乗換）</span>
           </div>
-          <div class="sp-empty">指定した駅順を1本で直通する MTR 路線が見つかりません（逆方向のみ運行、または乗換が必要です）。</div>
+          <div class="sp-empty">指定した駅順を直通（種別変更含む）で結ぶ MTR 系統が見つかりません（逆方向のみ運行、または乗換が必要です）。</div>
           <div class="sp-btn-row" style="margin-top:8px">
-            <button class="icon-btn primary" id="btn-switch-auto">乗換ありで探索</button>
+            <button class="icon-btn primary" id="btn-switch-fastest">最速（乗換あり）で探索</button>
             <button class="icon-btn" id="btn-inline-swap">起終点を入替</button>
           </div>
         </div>`;
@@ -3013,82 +3358,56 @@ function recalcMeasure() {
         }
       }
     }
-  } else if (a.kind === 'mtr' && mode === 'auto') {
-    // Route-aware transfer search (exact if 0 transfers, explicitly flags transfers if >= 1!)
+  } else if (a.kind === 'mtr' && (mode === 'fastest' || mode === 'auto')) {
+    // Route-aware search: fastest (time-optimal) or auto (distance-optimal), honoring same-train through-service (種別変更)!
+    const isFastest = mode === 'fastest';
     const seqIds = seqObjs.map((s) => s.id);
-    const rp = findRouteTransferPath(seqIds);
+    const rp = findRouteTransferPath(seqIds, isFastest ? 'time' : 'dist');
+    const altRp = findRouteTransferPath(seqIds, isFastest ? 'dist' : 'time');
     if (rp && rp.legs.length > 0) {
-      const segs = [];
-      const markers = [];
-      const firstStop = rp.legs[0].stops[0];
-      const lastLeg = rp.legs[rp.legs.length - 1];
-      const lastStop = lastLeg.stops[lastLeg.stops.length - 1];
-      markers.push({ x: firstStop.x, z: firstStop.z, kind: 'start', tag: '発' });
-      for (const v of viaObjs) markers.push({ x: v.cx, z: v.cz, kind: 'via', tag: '経由' });
-      markers.push({ x: lastStop.x, z: lastStop.z, kind: 'end', tag: '着' });
+      const rendered = renderMultiLegCardsAndHighlight(rp.legs, rp.connectors, viaObjs);
+      highlight = rendered.highlight;
+      const totalTimeMs = rendered.totalTimeMs ?? rp.totalRideTimeMs;
+      const isDirect = rp.transfers === 0;
+      const hasThrough = rp.throughCount > 0;
+      const estSuffix = rendered.timingSource === 'est' ? '・推定' : '';
 
-      let legsHtml = '';
-      let totalRideTimeMs = 0;
-      let hasAllTimes = true;
-      for (let i = 0; i < rp.legs.length; i++) {
-        const leg = rp.legs[i];
-        const lt = routeTitleAndSub(leg.route).title;
-        const legTimeMs = getRouteSpanTimeMs(leg.route, leg.startIdx, leg.endIdx);
-        const legTm = getRouteTiming(leg.route);
-        if (legTimeMs !== null) totalRideTimeMs += legTimeMs;
-        else hasAllTimes = false;
-        segs.push({ pts: leg.pts, color: leg.route.color || '#38bdf8', dashed: false });
-        const stopRows = leg.stops.map((sp, si) => {
-          const hopMs = (si > 0 && legTm?.d) ? Number(legTm.d[leg.startIdx + si - 1] || 0) : 0;
-          const hop = si === 0 ? '乗車' : `+${fmtDistShort(sp.trackDist)}${hopMs > 0 ? ` · ${fmtDur(hopMs)}` : ''}`;
-          return `<div class="stop-row" data-jump-xy="${sp.x},${sp.z}">
-            <span class="stop-dot" style="background:${leg.route.color}"></span>
-            <span>${escHtml(sp.name.split('|')[0])}</span>
-            <span class="stop-hop">${hop}</span>
-          </div>`;
-        }).join('');
-        legsHtml += `<div class="m-leg-card" style="border-left-color:${leg.route.color}">
-          <div class="m-leg-head"><span>${routeModeBadgeHtml(leg.route)}${escHtml(lt)}</span><span class="dist-val">${fmtDistShort(leg.dist)}${legTimeMs ? ` · ${fmtDur(legTimeMs)}` : ''}</span></div>
-          ${stopRows}
-        </div>`;
-        if (i < rp.transferList.length) {
-          const tr = rp.transferList[i];
-          const trName = tr.station ? tr.station.shortName : '乗換駅';
-          if (Math.hypot(tr.toPt[0] - tr.fromPt[0], tr.toPt[1] - tr.fromPt[1]) >= 1) {
-            segs.push({ pts: [tr.fromPt, tr.toPt], color: '#fbbf24', dashed: true });
-          }
-          markers.push({
-            x: (tr.fromPt[0] + tr.toPt[0]) * 0.5,
-            z: (tr.fromPt[1] + tr.toPt[1]) * 0.5,
-            kind: 'transfer',
-            tag: '乗換',
-          });
-          legsHtml += `<div class="m-transfer-sep" data-jump-xy="${tr.fromPt[0]},${tr.fromPt[1]}">
-            <span>⇅ 乗換: ${escHtml(trName)}</span>
-            <span>ホーム間 ${Math.round(tr.walk)} m</span>
-          </div>`;
-        }
-      }
-      highlight = { segments: segs, markers };
-      const isExact = rp.transfers === 0;
-      const badgeHtml = isExact
-        ? '<span class="m-badge m-badge-exact">✓ 同一路線・厳密</span>'
-        : `<span class="m-badge m-badge-transfer">⚠ 乗換 ${rp.transfers}回・概算</span>`;
-      const warnHtml = isExact
+      const badgeHtml = isDirect
+        ? (hasThrough
+          ? '<span class="m-badge m-badge-through">⇄ 直通（種別変更あり・乗換不要）</span>'
+          : '<span class="m-badge m-badge-exact">✓ 同一路線・厳密</span>')
+        : `<span class="m-badge m-badge-transfer">⚠ 乗換 ${rp.transfers}回${hasThrough ? ` / 種別変更 ${rp.throughCount}回` : ''}</span>`;
+
+      const warnHtml = isDirect
         ? ''
-        : `<div class="m-warn">路線乗換を ${rp.transfers} 回含むため厳密値ではありません（乗車線路の合計距離を表示。ホーム間移動 計${Math.round(rp.totalWalkDist)} m は含まれません）。</div>`;
-      const timeLineHtml = (hasAllTimes && totalRideTimeMs > 0)
-        ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">${isExact ? `所要時間: 約 ${fmtDur(totalRideTimeMs)}（途中停車含む）` : `乗車時間計: 約 ${fmtDur(totalRideTimeMs)}（乗換待ち除く）`}</div>`
-        : '';
+        : `<div class="m-warn">路線乗換を ${rp.transfers} 回含みます（乗車線路の合計距離を表示。ホーム間移動 計${Math.round(rp.totalWalkDist)} m${isFastest ? '・乗換待ち目安各60秒を探索に加味' : ' は距離に含まれません'}）。</div>`;
+
+      const mainBigHtml = isFastest
+        ? `<div class="m-big" style="color:#38bdf8">${totalTimeMs ? `約 ${fmtDur(totalTimeMs)}` : fmtDist(rp.totalRailDist)}</div>
+           <div class="sp-sub" style="margin:2px 0 4px;color:#cbd5e1;font-weight:700">乗車距離: ${fmtDist(rp.totalRailDist)}（${isDirect ? (hasThrough ? '途中停車・種別変更停車含む' : '途中停車含む') : '乗換待ち除く乗車時間計'}${estSuffix}）</div>`
+        : `<div class="m-big">${fmtDist(rp.totalRailDist)}</div>
+           ${totalTimeMs > 0 ? `<div class="sp-sub" style="margin:2px 0 4px;color:#7dd3fc;font-weight:700">${isDirect ? `所要時間: 約 ${fmtDur(totalTimeMs)}（${hasThrough ? '途中停車・種別変更停車含む' : '途中停車含む'}${estSuffix}）` : `乗車時間計: 約 ${fmtDur(totalTimeMs)}（乗換待ち除く${estSuffix}）`}</div>` : ''}`;
+
+      let altTipHtml = '';
+      if (altRp && altRp.routeSig !== rp.routeSig) {
+        const altMode = isFastest ? 'auto' : 'fastest';
+        const altLabel = isFastest
+          ? `📏 最短距離ルートあり: ${fmtDistShort(altRp.totalRailDist)}${altRp.totalRideTimeMs ? ` / 約 ${fmtDur(altRp.totalRideTimeMs)}` : ''}`
+          : `⚡ より速い最速ルートあり: 約 ${fmtDur(altRp.totalRideTimeMs)} / ${fmtDistShort(altRp.totalRailDist)}`;
+        altTipHtml = `<button class="m-alt-tip" data-switch-mode="${altMode}">
+          <span>${escHtml(altLabel)}</span><span>切替 →</span>
+        </button>`;
+      }
+
       railHtml = `<div class="m-box">
         <div class="m-head-row">
-          <span class="sp-sec-h">路線ベース 乗車距離 (MTR)</span>
+          <span class="sp-sec-h">${isFastest ? '最速ルート (MTR・種別変更対応)' : '最短距離ルート (MTR・種別変更対応)'}</span>
           ${badgeHtml}
         </div>
-        <div class="m-big">${fmtDist(rp.totalRailDist)}</div>
-        ${timeLineHtml}
+        ${mainBigHtml}
+        ${altTipHtml}
         ${warnHtml}
-        ${legsHtml}
+        ${rendered.legsHtml}
       </div>`;
     } else {
       // Fallback to physical rail graph when stations are connected by rails without an MTR route
@@ -3227,6 +3546,15 @@ function recalcMeasure() {
       recalcMeasure();
     };
   });
+  mResult.querySelectorAll('[data-switch-mode]').forEach((el) => {
+    el.onclick = () => {
+      if (selMode) selMode.value = el.dataset.switchMode;
+      measureDirectIdx = 0;
+      recalcMeasure();
+    };
+  });
+  const btnSwFastest = document.getElementById('btn-switch-fastest');
+  if (btnSwFastest) btnSwFastest.onclick = () => { if (selMode) selMode.value = 'fastest'; recalcMeasure(); };
   const btnSwAuto = document.getElementById('btn-switch-auto');
   if (btnSwAuto) btnSwAuto.onclick = () => { if (selMode) selMode.value = 'auto'; recalcMeasure(); };
   const btnInSwap = document.getElementById('btn-inline-swap');

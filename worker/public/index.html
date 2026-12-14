@@ -93,8 +93,9 @@
           </div>
           <label class="m-label">計測モード / 制約
             <select id="m-mode">
-              <option value="auto">最短（乗換可・路線ベース）</option>
-              <option value="direct">同一路線のみ（直通・厳密）</option>
+              <option value="fastest">最速（所要時間最短・種別変更対応）</option>
+              <option value="auto">最短距離（乗換可・路線ベース）</option>
+              <option value="direct">直通のみ（同一路線・種別変更含む）</option>
               <option value="route">路線を指定（厳密）</option>
               <option value="rail">線路グラフ最短（路線無視・概算）</option>
             </select>

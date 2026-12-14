@@ -339,6 +339,50 @@ def tessellate_mtr_rail(x1, y1, z1, ang1, x2, y2, z2, ang2, shape):
     return pts, math.hypot(total_xz, y2 - y1)
 
 
+def simulate_hop_ms(segs, accel, decel):
+    """Analytic MTR4 kinematics over [(length_m, speed_limit_kmh), ...] from v=0 to v=0."""
+    a = max(0.25, float(accel or 1.0))
+    d = max(0.25, float(decel or 1.3))
+    n = len(segs)
+    if n == 0:
+        return 0
+    lengths = [max(0.0, float(s[0])) for s in segs]
+    vmaxs = [max(2.0, (float(s[1]) if s[1] and s[1] > 0 else 80.0) / 3.6) for s in segs]
+
+    v_exit_max = [0.0] * n
+    v_next_entry = 0.0
+    for i in range(n - 1, -1, -1):
+        v_exit_max[i] = min(vmaxs[i], v_next_entry)
+        v_next_entry = min(vmaxs[i], math.sqrt(v_exit_max[i] * v_exit_max[i] + 2.0 * d * lengths[i]))
+
+    v = 0.0
+    total_t = 0.0
+    for i in range(n):
+        L = lengths[i]
+        if L <= 1e-6:
+            continue
+        vm = vmaxs[i]
+        ve = min(vm, v_exit_max[i])
+        v = min(v, vm)
+        vp2 = (2.0 * a * d * L + d * v * v + a * ve * ve) / (a + d)
+        vp = math.sqrt(max(v * v, ve * ve, vp2))
+        if vp >= vm:
+            da = max(0.0, (vm * vm - v * v) / (2.0 * a))
+            dd = max(0.0, (vm * vm - ve * ve) / (2.0 * d))
+            dc = max(0.0, L - da - dd)
+            total_t += max(0.0, (vm - v) / a) + dc / vm + max(0.0, (vm - ve) / d)
+            v = ve
+        else:
+            v_reach = math.sqrt(v * v + 2.0 * a * L)
+            if v_reach <= ve:
+                total_t += (v_reach - v) / a
+                v = v_reach
+            else:
+                total_t += max(0.0, (vp - v) / a) + max(0.0, (vp - ve) / d)
+                v = ve
+    return int(round(total_t * 1000.0))
+
+
 def dijkstra_dist(adj, start_nodes, target_nodes_set):
     """Run multi-source Dijkstra; returns dict target_node -> min_dist (or None if unreachable)."""
     if not start_nodes:
@@ -639,7 +683,9 @@ def main():
                     pf_len = math.hypot(n2[0] - n1[0], n2[2] - n1[2])
                     sid = find_station_for_point(mx, mz)
                     platforms[d["id"]] = {
+                        "id": d["id"],
                         "mx": mx, "mz": mz, "n1": n1, "n2": n2, "len": pf_len,
+                        "dwellMs": int(d.get("dwellTime", 0) or 0),
                         "stationId": sid, "name": d.get("name", ""),
                     }
                 except Exception:
@@ -650,6 +696,8 @@ def main():
     mtr_adj = {}         # (x,y,z) -> [(v, arc_len), ...]
     mtr_edge_pts = {}    # (u, v) -> [[x, z], ...] exact 2D curved polyline
     mtr_edge_pts3d = {}  # (u, v) -> [[x, z, y], ...] exact 3D curved polyline for 3D live trains!
+    mtr_edge_len = {}    # (u, v) -> arc_len
+    mtr_edge_speed = {}  # (u, v) -> speed_limit_kmh
     depth_counts = {"surface": 0, "underground": 0, "elevated": 0}
     raw_mtr_count = 0
     def classify_mtr_mode(tm) -> int:
@@ -680,6 +728,13 @@ def main():
                     u, v = (x1, y1, z1), (x2, y2, z2)
                     mtr_adj.setdefault(u, []).append((v, arc_len))
                     mtr_adj.setdefault(v, []).append((u, arc_len))
+                    sl1 = int(d.get("speedLimit1", 0) or 0)
+                    sl2 = int(d.get("speedLimit2", 0) or 0)
+                    fallback_sl = max(sl1, sl2, 80)
+                    mtr_edge_len[(u, v)] = arc_len
+                    mtr_edge_len[(v, u)] = arc_len
+                    mtr_edge_speed[(u, v)] = sl1 if sl1 > 0 else fallback_sl
+                    mtr_edge_speed[(v, u)] = sl2 if sl2 > 0 else fallback_sl
                     pts2d = [[round(p[0], 1), round(p[2], 1)] for p in pts]
                     pts3d = [[round(p[0], 1), round(p[2], 1), round(p[1], 1)] for p in pts]
                     mtr_edge_pts[(u, v)] = pts2d
@@ -772,9 +827,11 @@ def main():
                     d = mp_decode(open(os.path.join(r, fn), "rb").read())
                     p1, p2 = d.get("position1", {}), d.get("position2", {})
                     depots_list.append({
+                        "name": d.get("name", ""),
                         "x1": min(p1.get("x", 0), p2.get("x", 0)), "x2": max(p1.get("x", 0), p2.get("x", 0)),
                         "z1": min(p1.get("z", 0), p2.get("z", 0)), "z2": max(p1.get("z", 0), p2.get("z", 0)),
                         "routeIds": [format(int(rid) & ((1 << 64) - 1), "016X") for rid in d.get("routeIds", [])],
+                        "path": d.get("path") or [],
                         "consists": [],
                     })
                 except Exception:
@@ -807,152 +864,264 @@ def main():
         for rid in dep["routeIds"]:
             route_consist[rid] = best
 
-    # 4. MTR Routes with per-hop inter-station distances (trackDist + straightDist + cumTrackDist!)
-    routes = []
+    # 4. MTR Routes with per-hop inter-station distances, estimated travel times, and through-service links!
+    raw_routes = []
+    route_pf_ids_map = {}  # rid_hex -> [platformId, ...] (including hidden routes for depot path alignment)
     rt_dir = os.path.join(mtr_base, "routes")
     if os.path.isdir(rt_dir):
         for r, _, fs in os.walk(rt_dir):
             for fn in fs:
                 try:
                     d = mp_decode(open(os.path.join(r, fn), "rb").read())
-                    if d.get("hidden"):
-                        continue
-                    pf_list = [platforms[pd["platformId"]] for pd in d.get("routePlatformData", []) if pd.get("platformId") in platforms]
-                    if len(pf_list) < 2:
-                        continue
-                    stops = []
-                    route_pts = []
-                    cum_track = 0.0
-
-                    def push_pts(seq):
-                        for pt in seq:
-                            if route_pts and route_pts[-1] == pt:
-                                continue
-                            route_pts.append(pt)
-
-                    def pf_mid_pt(pf_obj):
-                        return [round((pf_obj["n1"][0] + pf_obj["n2"][0]) * 0.5 + 0.5, 1),
-                                round((pf_obj["n1"][2] + pf_obj["n2"][2]) * 0.5 + 0.5, 1),
-                                round((pf_obj["n1"][1] + pf_obj["n2"][1]) * 0.5, 1)]
-
-                    def other_pf_node(pf_obj, node):
-                        if node == pf_obj["n1"]:
-                            return pf_obj["n2"]
-                        if node == pf_obj["n2"]:
-                            return pf_obj["n1"]
-                        return None
-
-                    # Pre-compute each hop path so stop 0 and every stop k align to exact platform midpoints!
-                    hop_results = []
-                    for idx in range(1, len(pf_list)):
-                        prev_pf = pf_list[idx - 1]
-                        pf = pf_list[idx]
-                        sid = pf["stationId"]
-                        straight_d = math.hypot(pf["mx"] - prev_pf["mx"], pf["mz"] - prev_pf["mz"])
-                        starts = [n for n in (prev_pf["n1"], prev_pf["n2"]) if n in mtr_adj]
-                        targets = {n for n in (pf["n1"], pf["n2"]) if n in mtr_adj}
-                        if not starts and prev_pf["stationId"] is not None:
-                            starts = list(mtr_station_nodes.get(prev_pf["stationId"], ()))
-                        if not targets and sid is not None:
-                            targets = set(mtr_station_nodes.get(sid, ()))
-                        best_d, node_path = dijkstra_rail_path(mtr_adj, mtr_edge_pts, starts, targets) if (starts and targets) else (None, [])
-                        hop_results.append((straight_d, best_d, node_path))
-
-                    # Stop 0: start at rear end of platform 0 -> exact platform midpoint (pi[0])!
-                    pf0 = pf_list[0]
-                    mid0 = pf_mid_pt(pf0)
-                    first_path = hop_results[0][2] if hop_results else []
-                    if len(first_path) >= 2:
-                        rear0 = other_pf_node(pf0, first_path[0])
-                        if rear0 is not None:
-                            push_pts([[round(rear0[0] + 0.5, 1), round(rear0[2] + 0.5, 1), round(rear0[1], 1)]])
-                    push_pts([mid0])
-                    sid0 = pf0["stationId"]
-                    stops.append({
-                        "sid": sid0,
-                        "name": stations[sid0]["name"] if sid0 is not None else f"({pf0['mx']},{pf0['mz']})",
-                        "x": pf0["mx"],
-                        "z": pf0["mz"],
-                        "trackDist": 0.0,
-                        "straightDist": 0.0,
-                        "cumDist": 0.0,
-                        "pi": max(0, len(route_pts) - 1),
-                    })
-
-                    for idx in range(1, len(pf_list)):
-                        prev_pf = pf_list[idx - 1]
-                        pf = pf_list[idx]
-                        sid = pf["stationId"]
-                        st_name = stations[sid]["name"] if sid is not None else f"({pf['mx']},{pf['mz']})"
-                        straight_d, best_d, node_path = hop_results[idx - 1]
-                        mid_cur = pf_mid_pt(pf)
-
-                        hop_raw = [pf_mid_pt(prev_pf)]
-                        if best_d is not None and len(node_path) >= 2:
-                            track_d = best_d + 0.5 * (prev_pf["len"] + pf["len"])
-                            if track_d < straight_d:
-                                track_d = straight_d
-                            for k in range(len(node_path) - 1):
-                                ep = mtr_edge_pts3d.get((node_path[k], node_path[k + 1]))
-                                if ep:
-                                    hop_raw.extend(ep)
-                                else:
-                                    a_n, b_n = node_path[k], node_path[k + 1]
-                                    hop_raw.append([round(a_n[0] + 0.5, 1), round(a_n[2] + 0.5, 1), round(a_n[1], 1)])
-                                    hop_raw.append([round(b_n[0] + 0.5, 1), round(b_n[2] + 0.5, 1), round(b_n[1], 1)])
-                            hop_raw.append(mid_cur)
-                        else:
-                            track_d = straight_d
-                            hop_raw.append(mid_cur)
-
-                        push_pts(simplify_polyline_3d(hop_raw))
-                        pi_cur = max(0, len(route_pts) - 1)
-                        cum_track += track_d
-                        stops.append({
-                            "sid": sid,
-                            "name": st_name,
-                            "x": pf["mx"],
-                            "z": pf["mz"],
-                            "trackDist": round(track_d, 1),
-                            "straightDist": round(straight_d, 1),
-                            "cumDist": round(cum_track, 1),
-                            "pi": pi_cur,
-                        })
-
-                        # On final terminus, extend route_pts to far end of final platform (keeping stops[-1].pi at midpoint!)
-                        if idx == len(pf_list) - 1 and len(node_path) >= 2:
-                            far_end = other_pf_node(pf, node_path[-1])
-                            if far_end is not None:
-                                push_pts([[round(far_end[0] + 0.5, 1), round(far_end[2] + 0.5, 1), round(far_end[1], 1)]])
-
-                    if len(route_pts) < 2:
-                        route_pts = [[s["x"], s["z"], stations[s["sid"]]["cy"] if s["sid"] is not None else 70] for s in stops]
-                        for s_idx, s in enumerate(stops):
-                            s["pi"] = s_idx
                     rid_raw = d.get("id", 0)
                     rid_hex = format(int(rid_raw) & ((1 << 64) - 1), "016X") if isinstance(rid_raw, int) else str(rid_raw)
-                    t_mode = classify_mtr_mode(d.get("transportMode"))
-                    cars_n, car_len, acc_v, dec_v = route_consist.get(
-                        rid_hex,
-                        (1 if t_mode != 0 else 4, 6.0 if t_mode != 0 else 20.0, 1.0, 1.3),
-                    )
-                    routes.append({
-                        "id": rid_hex,
-                        "name": d.get("name", ""),
-                        "number": d.get("routeNumber", ""),
-                        "color": f"#{(d.get('color', 0) & 0xFFFFFF):06x}",
-                        "mode": t_mode,
-                        "cars": cars_n,
-                        "carLen": car_len,
-                        "accel": acc_v,
-                        "decel": dec_v,
-                        "totalDist": round(cum_track, 1),
-                        "pts": route_pts,
-                        "stops": stops,
-                    })
+                    pids = [pd["platformId"] for pd in d.get("routePlatformData", []) if pd.get("platformId") in platforms]
+                    route_pf_ids_map[rid_hex] = pids
+                    if not d.get("hidden") and len(pids) >= 2:
+                        raw_routes.append((rid_hex, d, pids))
                 except Exception:
                     pass
+
+    # Build (from_pf_id, to_pf_id) -> [(arc_len, speedLimit_kmh), ...] from MTR4 precomputed depot paths
+    depot_pf_pair_segs = {}
+    for dep in depots_list:
+        dpath = dep.get("path")
+        rids = dep.get("routeIds")
+        if not dpath or not rids:
+            continue
+        first_pids = route_pf_ids_map.get(rids[0])
+        if not first_pids:
+            continue
+        prev_pf = first_pids[0]
+        pf0_obj = platforms.get(prev_pf)
+        cur_segs = [(pf0_obj["len"] * 0.5, 80)] if pf0_obj else []
+        for seg in dpath:
+            try:
+                sp, ep = seg["startPosition"], seg["endPosition"]
+                _, arc_len = tessellate_mtr_rail(
+                    int(sp["x"]), int(sp["y"]), int(sp["z"]), seg.get("startAngle", ""),
+                    int(ep["x"]), int(ep["y"]), int(ep["z"]), seg.get("endAngle", ""),
+                    seg.get("shape", "QUADRATIC"),
+                )
+                sl = int(seg.get("speedLimit", 80) or 80)
+                pf_id = seg.get("savedRailBaseId", 0)
+                if pf_id != 0:
+                    cur_segs.append((arc_len * 0.5, sl))
+                    if (prev_pf, pf_id) not in depot_pf_pair_segs:
+                        depot_pf_pair_segs[(prev_pf, pf_id)] = cur_segs
+                    prev_pf = pf_id
+                    cur_segs = [(arc_len * 0.5, sl)]
+                else:
+                    cur_segs.append((arc_len, sl))
+            except Exception:
+                pass
+
+    routes = []
+    visible_route_meta = {}  # rid_hex -> { pfIds, sids, lastDwellMs }
+    for rid_hex, d, pids in raw_routes:
+        try:
+            pf_list = [platforms[pid] for pid in pids]
+            stops = []
+            route_pts = []
+            cum_track = 0.0
+
+            def push_pts(seq):
+                for pt in seq:
+                    if route_pts and route_pts[-1] == pt:
+                        continue
+                    route_pts.append(pt)
+
+            def pf_mid_pt(pf_obj):
+                return [round((pf_obj["n1"][0] + pf_obj["n2"][0]) * 0.5 + 0.5, 1),
+                        round((pf_obj["n1"][2] + pf_obj["n2"][2]) * 0.5 + 0.5, 1),
+                        round((pf_obj["n1"][1] + pf_obj["n2"][1]) * 0.5, 1)]
+
+            def other_pf_node(pf_obj, node):
+                if node == pf_obj["n1"]:
+                    return pf_obj["n2"]
+                if node == pf_obj["n2"]:
+                    return pf_obj["n1"]
+                return None
+
+            # Pre-compute each hop path so stop 0 and every stop k align to exact platform midpoints!
+            hop_results = []
+            for idx in range(1, len(pf_list)):
+                prev_pf = pf_list[idx - 1]
+                pf = pf_list[idx]
+                sid = pf["stationId"]
+                straight_d = math.hypot(pf["mx"] - prev_pf["mx"], pf["mz"] - prev_pf["mz"])
+                starts = [n for n in (prev_pf["n1"], prev_pf["n2"]) if n in mtr_adj]
+                targets = {n for n in (pf["n1"], pf["n2"]) if n in mtr_adj}
+                if not starts and prev_pf["stationId"] is not None:
+                    starts = list(mtr_station_nodes.get(prev_pf["stationId"], ()))
+                if not targets and sid is not None:
+                    targets = set(mtr_station_nodes.get(sid, ()))
+                best_d, node_path = dijkstra_rail_path(mtr_adj, mtr_edge_pts, starts, targets) if (starts and targets) else (None, [])
+                hop_results.append((straight_d, best_d, node_path))
+
+            # Stop 0: start at rear end of platform 0 -> exact platform midpoint (pi[0])!
+            pf0 = pf_list[0]
+            mid0 = pf_mid_pt(pf0)
+            first_path = hop_results[0][2] if hop_results else []
+            if len(first_path) >= 2:
+                rear0 = other_pf_node(pf0, first_path[0])
+                if rear0 is not None:
+                    push_pts([[round(rear0[0] + 0.5, 1), round(rear0[2] + 0.5, 1), round(rear0[1], 1)]])
+            push_pts([mid0])
+            sid0 = pf0["stationId"]
+            stops.append({
+                "sid": sid0,
+                "name": stations[sid0]["name"] if sid0 is not None else f"({pf0['mx']},{pf0['mz']})",
+                "x": pf0["mx"],
+                "z": pf0["mz"],
+                "trackDist": 0.0,
+                "straightDist": 0.0,
+                "cumDist": 0.0,
+                "pi": max(0, len(route_pts) - 1),
+            })
+
+            t_mode = classify_mtr_mode(d.get("transportMode"))
+            cars_n, car_len, acc_v, dec_v = route_consist.get(
+                rid_hex,
+                (1 if t_mode != 0 else 4, 6.0 if t_mode != 0 else 20.0, 1.0, 1.3),
+            )
+            est_durs = []
+
+            for idx in range(1, len(pf_list)):
+                prev_pf = pf_list[idx - 1]
+                pf = pf_list[idx]
+                sid = pf["stationId"]
+                st_name = stations[sid]["name"] if sid is not None else f"({pf['mx']},{pf['mz']})"
+                straight_d, best_d, node_path = hop_results[idx - 1]
+                mid_cur = pf_mid_pt(pf)
+
+                hop_raw = [pf_mid_pt(prev_pf)]
+                if best_d is not None and len(node_path) >= 2:
+                    track_d = best_d + 0.5 * (prev_pf["len"] + pf["len"])
+                    if track_d < straight_d:
+                        track_d = straight_d
+                    for k in range(len(node_path) - 1):
+                        ep = mtr_edge_pts3d.get((node_path[k], node_path[k + 1]))
+                        if ep:
+                            hop_raw.extend(ep)
+                        else:
+                            a_n, b_n = node_path[k], node_path[k + 1]
+                            hop_raw.append([round(a_n[0] + 0.5, 1), round(a_n[2] + 0.5, 1), round(a_n[1], 1)])
+                            hop_raw.append([round(b_n[0] + 0.5, 1), round(b_n[2] + 0.5, 1), round(b_n[1], 1)])
+                    hop_raw.append(mid_cur)
+                else:
+                    track_d = straight_d
+                    hop_raw.append(mid_cur)
+
+                # Estimate exact hop travel time (ms): prefer MTR4 precomputed depot path, fallback to rail speed limits
+                depot_segs = depot_pf_pair_segs.get((prev_pf["id"], pf["id"]))
+                if depot_segs:
+                    hop_ms = simulate_hop_ms(depot_segs, acc_v, dec_v)
+                elif best_d is not None and len(node_path) >= 2:
+                    fallback_segs = [(prev_pf["len"] * 0.5, 80)]
+                    for k in range(len(node_path) - 1):
+                        edge_k = (node_path[k], node_path[k + 1])
+                        el = mtr_edge_len.get(edge_k, 0.0)
+                        esl = mtr_edge_speed.get(edge_k, 80)
+                        if el > 0:
+                            fallback_segs.append((el, esl))
+                    fallback_segs.append((pf["len"] * 0.5, 80))
+                    hop_ms = simulate_hop_ms(fallback_segs, acc_v, dec_v)
+                else:
+                    default_kmh = 20.0 if t_mode == 1 else (40.0 if t_mode == 2 else 80.0)
+                    hop_ms = simulate_hop_ms([(track_d, default_kmh)], acc_v, dec_v)
+                est_durs.append(hop_ms)
+
+                push_pts(simplify_polyline_3d(hop_raw))
+                pi_cur = max(0, len(route_pts) - 1)
+                cum_track += track_d
+                stops.append({
+                    "sid": sid,
+                    "name": st_name,
+                    "x": pf["mx"],
+                    "z": pf["mz"],
+                    "trackDist": round(track_d, 1),
+                    "straightDist": round(straight_d, 1),
+                    "cumDist": round(cum_track, 1),
+                    "pi": pi_cur,
+                })
+
+                # On final terminus, extend route_pts to far end of final platform (keeping stops[-1].pi at midpoint!)
+                if idx == len(pf_list) - 1 and len(node_path) >= 2:
+                    far_end = other_pf_node(pf, node_path[-1])
+                    if far_end is not None:
+                        push_pts([[round(far_end[0] + 0.5, 1), round(far_end[2] + 0.5, 1), round(far_end[1], 1)]])
+
+            if len(route_pts) < 2:
+                route_pts = [[s["x"], s["z"], stations[s["sid"]]["cy"] if s["sid"] is not None else 70] for s in stops]
+                for s_idx, s in enumerate(stops):
+                    s["pi"] = s_idx
+            dwells = [pf["dwellMs"] for pf in pf_list]
+            routes.append({
+                "id": rid_hex,
+                "name": d.get("name", ""),
+                "number": d.get("routeNumber", ""),
+                "color": f"#{(d.get('color', 0) & 0xFFFFFF):06x}",
+                "mode": t_mode,
+                "cars": cars_n,
+                "carLen": car_len,
+                "accel": acc_v,
+                "decel": dec_v,
+                "totalDist": round(cum_track, 1),
+                "estDurs": est_durs,
+                "dwells": dwells,
+                "pts": route_pts,
+                "stops": stops,
+            })
+            visible_route_meta[rid_hex] = {
+                "pfIds": pids,
+                "sids": [s["sid"] for s in stops],
+                "lastDwellMs": dwells[-1] if dwells else 0,
+            }
+        except Exception:
+            pass
     routes.sort(key=lambda rt: rt["name"])
+
+    # 4b. Auto-detect same-train through-service / service-type change (種別変更) links from MTR4 depot chains!
+    through_links = []
+    seen_through = set()
+    for dep in depots_list:
+        rids = dep.get("routeIds") or []
+        for i in range(len(rids) - 1):
+            a_id, b_id = rids[i], rids[i + 1]
+            if a_id == b_id or (a_id, b_id) in seen_through:
+                continue
+            ma = visible_route_meta.get(a_id)
+            mb = visible_route_meta.get(b_id)
+            if not ma or not mb:
+                continue
+            # Must share the exact same physical junction platform (same train continues without turnaround!)
+            if ma["pfIds"][-1] != mb["pfIds"][0]:
+                continue
+            sa, sb = ma["sids"], mb["sids"]
+            if len(sa) < 2 or len(sb) < 2:
+                continue
+            junction_sid = sa[-1]
+            if junction_sid is None or junction_sid != sb[0]:
+                continue
+            # Exclude terminus turnarounds (immediate backtrack to previous station)
+            if sa[-2] == sb[1]:
+                continue
+            # Exclude reverse-direction turnarounds whose stop sets heavily overlap (allow circular loops!)
+            set_a = {s for s in sa[:-1] if s is not None}
+            set_b = {s for s in sb[1:] if s is not None}
+            is_circular_b = (sb[0] == sb[-1])
+            overlap = set_a & set_b
+            min_side = min(len(set_a), len(set_b))
+            if not is_circular_b and min_side > 0 and len(overlap) * 2 >= min_side:
+                continue
+            seen_through.add((a_id, b_id))
+            through_links.append({
+                "fromId": a_id,
+                "toId": b_id,
+                "stationId": junction_sid,
+                "dwellMs": ma["lastDwellMs"],
+            })
 
     # 5. Create Tracks & Create Stations (world/data/create_tracks.dat)
     # TrackNodeLocation stores X, Y, Z in half-block units (real_coord = value * 0.5)
@@ -1147,6 +1316,7 @@ def main():
         "stations": stations,
         "createStations": create_stations,
         "routes": routes,
+        "throughLinks": through_links,
         "mtrRails": mtr_rails,
         "mtrStationGraph": mtr_station_graph,
         "createRails": create_rails,
@@ -1160,9 +1330,9 @@ def main():
     dt = time.monotonic() - t0
     print(
         f"[extract_overlay] Done in {dt:.2f}s -> MTR stations={len(stations)}, routes={len(routes)}, "
-        f"mtrRails={raw_mtr_count}->{len(mtr_rails)} segs, mtrGraphEdges={len(mtr_station_graph)}, "
-        f"Create stations={len(create_stations)}, createRails={len(create_rails)} segs, "
-        f"createGraphEdges={len(create_station_graph)}, ftb={len(ftb_claims)}",
+        f"throughLinks={len(through_links)}, mtrRails={raw_mtr_count}->{len(mtr_rails)} segs, "
+        f"mtrGraphEdges={len(mtr_station_graph)}, Create stations={len(create_stations)}, "
+        f"createRails={len(create_rails)} segs, createGraphEdges={len(create_station_graph)}, ftb={len(ftb_claims)}",
         flush=True,
     )
 
