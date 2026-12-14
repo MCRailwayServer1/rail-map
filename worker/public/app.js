@@ -2224,9 +2224,9 @@ function renderStationInfo(st) {
     <div class="sp-title">${tag}<span>${escHtml(st.shortName)}</span></div>
     <div class="sp-sub">${escHtml(st.name)}<br>X=${st.cx}, Z=${st.cz}</div>
     <div class="sp-btn-row">
-      <button class="icon-btn primary" id="btn-set-from">起点にセット</button>
+      <button class="icon-btn primary" id="btn-set-from">出発にセット</button>
       <button class="icon-btn" id="btn-add-via-st">経由に追加</button>
-      <button class="icon-btn" id="btn-set-to">終点にセット</button>
+      <button class="icon-btn" id="btn-set-to">到着にセット</button>
       <button class="icon-btn" id="btn-copy-tp">/tp コピー</button>
     </div>
   `;
@@ -2587,7 +2587,7 @@ function renderMeasurePickers() {
       renderMeasurePickers();
       recalcMeasure();
     },
-    onMapPick: () => startMapPick({ kind: 'from', label: '起点駅 (A)' }),
+    onMapPick: () => startMapPick({ kind: 'from', label: '出発駅' }),
   });
 
   mountStationPicker(pickerToEl, {
@@ -2600,7 +2600,7 @@ function renderMeasurePickers() {
       renderMeasurePickers();
       recalcMeasure();
     },
-    onMapPick: () => startMapPick({ kind: 'to', label: '終点駅 (B)' }),
+    onMapPick: () => startMapPick({ kind: 'to', label: '到着駅' }),
   });
 
   renderMeasureVias();
@@ -3340,7 +3340,7 @@ function recalcMeasure(opts = {}) {
 
   if (!a || !b) {
     measureHighlight = null;
-    mResult.innerHTML = '<div class="sp-empty">起点駅と終点駅を選ぶと、最速・最短距離・直通（種別変更対応）・路線指定に沿って所要時間と距離を計測し、経路をマップ上にハイライトします。</div>';
+    mResult.innerHTML = '<div class="sp-empty">出発駅と到着駅を選ぶと、最速・乗換最少・最短距離・直通（種別変更対応）・路線指定に沿って複数ルート候補の所要時間と距離を検索し、経路をマップ上にハイライトします。</div>';
     scheduleRender();
     return;
   }
@@ -3397,7 +3397,7 @@ function recalcMeasure(opts = {}) {
           : '';
         railHtml = `<div class="m-box">
           <div class="m-head-row">
-            <span class="sp-sec-h">${pick.isThroughChange ? '直通（種別変更一体運行）' : '同一路線 厳密距離 (MTR)'}</span>
+            <span class="sp-sec-h">${pick.isThroughChange ? '直通（種別変更一体運行）' : '直通ルート (MTR)'}</span>
             ${badgeHtml}
           </div>
           <div class="m-big">${fmtDist(pick.dist)}</div>
@@ -3422,7 +3422,7 @@ function recalcMeasure(opts = {}) {
           <div class="sp-empty">指定した駅順を直通（種別変更含む）で結ぶ MTR 系統が見つかりません（逆方向のみ運行、または乗換が必要です）。</div>
           <div class="sp-btn-row" style="margin-top:8px">
             <button class="icon-btn primary" id="btn-switch-fastest">最速（乗換あり）で探索</button>
-            <button class="icon-btn" id="btn-inline-swap">起終点を入替</button>
+            <button class="icon-btn" id="btn-inline-swap">発着を入替</button>
           </div>
         </div>`;
       }
@@ -3459,7 +3459,7 @@ function recalcMeasure(opts = {}) {
           }).join('');
           railHtml = `<div class="m-box">
             <div class="m-head-row">
-              <span class="sp-sec-h">指定路線 厳密距離</span>
+              <span class="sp-sec-h">指定路線ルート</span>
               <span class="m-badge m-badge-exact">✓ 指定路線・厳密</span>
             </div>
             <div class="m-big">${fmtDist(m.dist)}</div>
@@ -3483,8 +3483,8 @@ function recalcMeasure(opts = {}) {
               <span class="sp-sec-h">指定路線: ${escHtml(title)}</span>
               <span class="m-badge m-badge-approx">経路不一致</span>
             </div>
-            <div class="sp-empty">${revMatch ? 'この路線は逆方向（終点→起点）の運行です。起終点を入れ替えると計測できます。' : '指定路線は選択した全駅をこの順序で経由しません。'}</div>
-            ${revMatch ? '<div class="sp-btn-row" style="margin-top:8px"><button class="icon-btn primary" id="btn-inline-swap">起終点を入替</button></div>' : ''}
+            <div class="sp-empty">${revMatch ? 'この路線は逆方向（到着→出発）の運行です。発着を入れ替えると検索できます。' : '指定路線は選択した全駅をこの順序で経由しません。'}</div>
+            ${revMatch ? '<div class="sp-btn-row" style="margin-top:8px"><button class="icon-btn primary" id="btn-inline-swap">発着を入替</button></div>' : ''}
           </div>`;
         }
       }
@@ -4141,7 +4141,7 @@ canvas.addEventListener('pointermove', (e) => {
   const tr = (!st && !mapPickTarget) ? findLiveTrainAtScreen(e.clientX, e.clientY) : null;
   let near = '';
   if (st) {
-    near = ` | [${st.kind.toUpperCase()}] ${st.name} (${mapPickTarget ? 'クリックで選択' : 'クリックで詳細・距離'})`;
+    near = ` | [${st.kind.toUpperCase()}] ${st.name} (${mapPickTarget ? 'クリックで選択' : 'クリックで詳細・乗換'})`;
   } else if (tr) {
     const phaseJa = tr.phase === 'accel' ? '加速' : (tr.phase === 'brake' ? '減速' : '巡航');
     const stateTxt = tr.stopped
@@ -4271,7 +4271,7 @@ function ensureView3d() {
       },
       onHover: ({ st, tr }) => {
         if (st) {
-          hudCoords.textContent = `[${st.kind.toUpperCase()}] ${st.name} (X=${st.cx}, Y=${st.cy ?? '?'}, Z=${st.cz}) | ${mapPickTarget ? 'クリックで選択' : 'クリックで詳細・距離'}`;
+          hudCoords.textContent = `[${st.kind.toUpperCase()}] ${st.name} (X=${st.cx}, Y=${st.cy ?? '?'}, Z=${st.cz}) | ${mapPickTarget ? 'クリックで選択' : 'クリックで詳細・乗換'}`;
         } else if (tr) {
           const phaseJa = tr.phase === 'accel' ? '加速' : (tr.phase === 'brake' ? '減速' : '巡航');
           const stateTxt = tr.stopped
@@ -4877,7 +4877,7 @@ async function bootstrap() {
   if (!applyHash()) fitWorld();
   else scheduleRender();
 
-  hudCoords.textContent = `準備完了 | MTR駅:${mtrStations.length} Create駅:${createStations.length} 路線:${overlay.routes.length} | 駅クリックで距離・路線表示`;
+  hudCoords.textContent = `準備完了 | MTR駅:${mtrStations.length} Create駅:${createStations.length} 路線:${overlay.routes.length} | 駅クリックで詳細・乗換案内`;
 
   pollLiveMtr();
   setInterval(pollLiveMtr, 15_000);

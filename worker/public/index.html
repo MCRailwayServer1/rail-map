@@ -51,7 +51,7 @@
       </div>
 
       <div class="meta-right">
-        <button id="btn-panel" class="icon-btn" title="駅・列車・路線・距離パネル">路線・距離</button>
+        <button id="btn-panel" class="icon-btn" title="駅・列車・乗換案内・路線パネル">路線・乗換</button>
         <span id="fmt-badge" class="badge desktop-only only-2d">...</span>
         <button id="btn-fit" class="icon-btn desktop-only only-2d" title="全体表示 (0)">全体</button>
         <button id="btn-3d-reset" class="icon-btn desktop-only only-3d" title="3D視点を初期角度に戻す (0)">角度リセット</button>
@@ -68,7 +68,7 @@
         <div class="sp-tabs">
           <button class="sp-tab active" data-tab="info">駅情報</button>
           <button class="sp-tab" data-tab="trains">列車</button>
-          <button class="sp-tab" data-tab="measure">距離</button>
+          <button class="sp-tab" data-tab="measure">乗換案内</button>
           <button class="sp-tab" data-tab="routes">路線</button>
         </div>
         <button id="btn-close-panel" class="sp-close" title="閉じる">×</button>
@@ -84,11 +84,11 @@
 
       <div id="tab-measure" class="sp-body hidden">
         <div class="m-form">
-          <div class="m-label">起点駅 (A)
+          <div class="m-label">出発駅
             <div class="st-picker" id="picker-from"></div>
           </div>
           <div id="m-vias" class="m-vias"></div>
-          <div class="m-label">終点駅 (B)
+          <div class="m-label">到着駅
             <div class="st-picker" id="picker-to"></div>
           </div>
           <label class="m-label">検索モード / 並び順
@@ -204,10 +204,10 @@
           </div>
 
           <div class="help-sec">
-            <div class="lic-sec-h">ライブ列車追尾・路線距離・共有リンク</div>
+            <div class="lic-sec-h">ライブ列車追尾・乗換案内・共有リンク</div>
             <ul class="help-list">
               <li><b>列車追尾</b>: 列車クリック（または左下の <code>LIVE</code> バッジ）→ <code>📍 追尾</code> で 60fps カメラ追尾。画面下バーの <b>解除</b> または <code>Esc</code> で解除できます。</li>
-              <li><b>路線・距離計測</b>: <code>路線・距離</code> パネルで駅間の最短・直通・路線指定・経由駅付きの線路距離を計算できます。</li>
+              <li><b>乗換案内・経路検索</b>: <code>路線・乗換</code> パネルで駅間の最速・乗換最少・最短距離・直通（種別変更対応）・路線指定・経由駅付きの複数ルート候補と所要時間・距離を検索できます。</li>
               <li><b>画面共有</b>: 上部の <b>共有</b> ボタンで、2D/3D のカメラ角度・表示レイヤー・設置済みピン一式をそのまま再現する URL をコピーできます。</li>
             </ul>
           </div>
