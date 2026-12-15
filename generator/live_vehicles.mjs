@@ -202,11 +202,12 @@ export function validateVehicleSnapshot(data, opts = {}) {
     if (!finiteNumber(v.speedKmh) || v.speedKmh < 0) {
       return fail('invalid_speed', `${p}.speedKmh must be a finite non-negative number`);
     }
-    if (!finiteNumber(v.deviationMillis)) {
-      return fail('invalid_deviation', `${p}.deviationMillis must be a finite number`);
+    if (v.deviationMillis !== null && !finiteNumber(v.deviationMillis)) {
+      return fail('invalid_deviation', `${p}.deviationMillis must be a finite number or null`);
     }
-    if (typeof v.scheduleAvailable !== 'boolean' || typeof v.realTimeSchedule !== 'boolean') {
-      return fail('invalid_schedule_flags', `${p}.scheduleAvailable/realTimeSchedule must be boolean`);
+    if (typeof v.scheduleAvailable !== 'boolean'
+      || (v.realTimeSchedule !== null && typeof v.realTimeSchedule !== 'boolean')) {
+      return fail('invalid_schedule_flags', `${p}.scheduleAvailable must be boolean and realTimeSchedule boolean or null`);
     }
     if (!Array.isArray(v.cars)) return fail('invalid_cars', `${p}.cars must be an array`);
 
@@ -377,6 +378,8 @@ export function createLiveVehiclesClient(options = {}) {
   let visibilityState = {
     allowlist: null,
     generation: 0,
+    epoch: 0,
+    sourceUrl: null,
     fetchedPerf: null,
     validUntilPerf: -Infinity,
   };
@@ -524,10 +527,81 @@ export function createLiveVehiclesClient(options = {}) {
     return allow.allowlist;
   }
 
+  function invalidateVisibilityState() {
+    visibilityState.allowlist = null;
+    visibilityState.sourceUrl = null;
+    visibilityState.fetchedPerf = null;
+    visibilityState.validUntilPerf = -Infinity;
+    cached = null;
+    cacheValidUntilPerf = -Infinity;
+  }
+
+  function visibilityContextInvalidReason(config, context, now) {
+    if (config.visibility !== 'public' || !context) return 'not_public';
+    if (!visibilityState.allowlist || visibilityState.sourceUrl !== config.mtrApiUrl) {
+      return 'metadata_invalid';
+    }
+    if (context.sourceUrl !== visibilityState.sourceUrl
+      || context.generation !== visibilityState.generation
+      || context.epoch !== visibilityState.epoch) {
+      return 'generation_mismatch';
+    }
+    if (!(context.allowlist instanceof Set) || !setsEqual(context.allowlist, visibilityState.allowlist)) {
+      return 'allowlist_mismatch';
+    }
+    if (!(now < visibilityState.validUntilPerf)) return 'expired';
+    // The current environment configuration must still match the request that started
+    // with this allowlist. Switching public <-> all or changing MTR_API_URL invalidates it.
+    const currentConfig = getLiveVehiclesConfig(env());
+    if (!currentConfig.enabled
+      || currentConfig.visibility !== 'public'
+      || currentConfig.mtrApiUrl !== visibilityState.sourceUrl
+      || currentConfig.dimension !== config.dimension) {
+      return 'config_changed';
+    }
+    return null;
+  }
+
+  function assertVisibilityContextValid(config, context, now = nowPerf()) {
+    const reason = visibilityContextInvalidReason(config, context, now);
+    if (reason) {
+      throw new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_CHANGED, 'visibility_changed', { reason });
+    }
+  }
+
+  function assertRequestConfigStillMatches(config) {
+    const currentConfig = getLiveVehiclesConfig(env());
+    if (!currentConfig.enabled
+      || currentConfig.visibility !== config.visibility
+      || currentConfig.dimension !== config.dimension
+      || (config.visibility === 'public' && currentConfig.mtrApiUrl !== config.mtrApiUrl)) {
+      throw new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_CHANGED, 'visibility_changed', {
+        reason: 'config_changed',
+      });
+    }
+  }
+
   async function ensureVisibility(config) {
     const now = nowPerf();
-    if (visibilityState.allowlist && now < visibilityState.validUntilPerf) {
-      return { ok: true, allowlist: visibilityState.allowlist, generation: visibilityState.generation };
+    if (visibilityState.allowlist && visibilityState.sourceUrl !== config.mtrApiUrl) {
+      // Metadata from a different MTR API origin cannot validate this request.
+      invalidateVisibilityState();
+      visibilityState.generation++;
+      visibilityState.epoch++;
+      visibilityNextFetchAllowedPerf = -Infinity;
+      visibilityFailures = 0;
+      visibilityLastError = null;
+    }
+    if (visibilityState.allowlist
+      && visibilityState.sourceUrl === config.mtrApiUrl
+      && now < visibilityState.validUntilPerf) {
+      return {
+        ok: true,
+        allowlist: visibilityState.allowlist,
+        generation: visibilityState.generation,
+        epoch: visibilityState.epoch,
+        sourceUrl: visibilityState.sourceUrl,
+      };
     }
     if (visibilityState.allowlist && now >= visibilityState.validUntilPerf) {
       // Expired public metadata always takes priority over the short vehicle cache.
@@ -546,10 +620,14 @@ export function createLiveVehiclesClient(options = {}) {
       const newAllowlist = await fetchVisibilityMetadataOnce(config);
       const endPerf = nowPerf();
       const oldAllowlist = visibilityState.allowlist;
-      const changed = Boolean(oldAllowlist) && !setsEqual(oldAllowlist, newAllowlist);
+      const changed = oldAllowlist !== null && !setsEqual(oldAllowlist, newAllowlist);
       visibilityState.allowlist = newAllowlist;
+      visibilityState.sourceUrl = config.mtrApiUrl;
       visibilityState.fetchedPerf = endPerf;
       visibilityState.validUntilPerf = endPerf + config.visibilityTtlMs;
+      // Every successful metadata refresh starts a new validity epoch so requests that
+      // started under the previous (possibly expired) allowlist cannot publish 200.
+      visibilityState.epoch++;
       visibilityFailures = 0;
       visibilityLastError = null;
       visibilityNextFetchAllowedPerf = -Infinity;
@@ -562,6 +640,8 @@ export function createLiveVehiclesClient(options = {}) {
         ok: true,
         allowlist: newAllowlist,
         generation: visibilityState.generation,
+        epoch: visibilityState.epoch,
+        sourceUrl: visibilityState.sourceUrl,
       };
     })()
       .catch((err) => {
@@ -657,13 +737,16 @@ export function createLiveVehiclesClient(options = {}) {
       throw new VehicleRelayError(VEHICLE_ERROR_CODES.STALE, 'stale', { ageMs: effectiveBaseAgeMs, maxAgeMs: config.maxAgeMs });
     }
 
+    // Revalidate the visibility decision and current configuration at vehicle-fetch
+    // completion, before accepting the snapshot or publishing the cache entry.
+    assertRequestConfigStillMatches(config);
     let visibilityGeneration = 0;
+    let visibilityEpoch = 0;
     let outgoingSnapshot = snapshot;
     if (config.visibility === 'public') {
-      if (!visibilityContext || visibilityContext.generation !== visibilityState.generation) {
-        throw new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_CHANGED, 'visibility_changed', { reason: 'generation_mismatch' });
-      }
+      assertVisibilityContextValid(config, visibilityContext, nowPerf());
       visibilityGeneration = visibilityState.generation;
+      visibilityEpoch = visibilityState.epoch;
       if (lastServed
         && lastServed.sessionId === snapshot.sessionId
         && snapshot.sequence <= lastServed.sequence
@@ -697,7 +780,9 @@ export function createLiveVehiclesClient(options = {}) {
       sequence: snapshot.sequence,
       sessionId: snapshot.sessionId,
       fingerprint,
+      visibilityMode: config.visibility,
       visibilityGeneration,
+      visibilityEpoch,
     };
     cacheValidUntilPerf = endPerf + config.cacheTtlMs;
     nextFetchAllowedAtPerf = -Infinity;
@@ -744,22 +829,44 @@ export function createLiveVehiclesClient(options = {}) {
         const err = new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE, 'visibility_unavailable');
         return failureResult(err, { status: 503 });
       }
-      visibilityContext = { allowlist: visibility.allowlist, generation: visibility.generation };
+      visibilityContext = {
+        allowlist: visibility.allowlist,
+        generation: visibility.generation,
+        epoch: visibility.epoch,
+        sourceUrl: visibility.sourceUrl,
+      };
     }
 
     const now = nowPerf();
-    if (config.visibility === 'public' && !visibilityState.allowlist) {
-      const err = new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE, 'visibility_unavailable');
-      return failureResult(err, { status: 503 });
+    if (config.visibility === 'public') {
+      try {
+        assertVisibilityContextValid(config, visibilityContext, now);
+      } catch (err) {
+        return failureResult(err, { status: 503 });
+      }
     }
     const currentVisibilityGeneration = config.visibility === 'public' ? visibilityState.generation : 0;
-    if (cached && config.visibility === 'public' && cached.visibilityGeneration !== currentVisibilityGeneration) {
+    const currentVisibilityEpoch = config.visibility === 'public' ? visibilityState.epoch : 0;
+    if (cached && (cached.visibilityMode !== config.visibility
+      || (config.visibility === 'public' && (
+        cached.visibilityGeneration !== currentVisibilityGeneration
+        || cached.visibilityEpoch !== currentVisibilityEpoch
+      )))) {
       cached = null;
       cacheValidUntilPerf = -Infinity;
     }
     if (cached && now < cacheValidUntilPerf) {
       const ageMs = cached.baseAgeMs + Math.max(0, now - cached.receivedPerf);
       if (ageMs <= config.maxAgeMs) {
+        if (config.visibility === 'public') {
+          try {
+            assertVisibilityContextValid(config, visibilityContext, nowPerf());
+          } catch (err) {
+            cached = null;
+            cacheValidUntilPerf = -Infinity;
+            return failureResult(err, { status: 503 });
+          }
+        }
         stats.cacheHits++;
         lastServed = {
           sessionId: cached.sessionId,
@@ -803,6 +910,15 @@ export function createLiveVehiclesClient(options = {}) {
     inflightPromise = fetchOnce(config, visibilityContext)
       .then((entry) => {
         const endNow = nowPerf();
+        if (config.visibility === 'public') {
+          try {
+            assertVisibilityContextValid(config, visibilityContext, endNow);
+          } catch (err) {
+            cached = null;
+            cacheValidUntilPerf = -Infinity;
+            return failureResult(err, { status: 503 });
+          }
+        }
         const ageMs = entry.baseAgeMs + Math.max(0, endNow - entry.receivedPerf);
         if (ageMs > config.maxAgeMs) {
           const err = new VehicleRelayError(VEHICLE_ERROR_CODES.STALE, 'stale', { ageMs, maxAgeMs: config.maxAgeMs });
@@ -859,6 +975,8 @@ export function createLiveVehiclesClient(options = {}) {
       visibilityState = {
         allowlist: null,
         generation: 0,
+        epoch: 0,
+        sourceUrl: null,
         fetchedPerf: null,
         validUntilPerf: -Infinity,
       };

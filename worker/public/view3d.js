@@ -1742,7 +1742,7 @@ export class RailMap3D {
     }
 
     // Development-only diagnostic overlay: raw-latest vs same-time estimate centers and manual pair links
-    if (live.diagnostic) {
+    if (live.diagnostic && live.diagnostic.current !== false) {
       const diag = live.diagnostic;
       const drawDiagMarkerAt = (pos, color, dashed) => {
         if (!pos) return null;

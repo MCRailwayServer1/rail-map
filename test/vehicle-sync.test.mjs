@@ -10,6 +10,7 @@ import {
   buildCarGeometry,
   computeTrainBodyCenterFromSegments,
   computeVehicleRetryDelayMs,
+  evaluateDiagnosticOverlayAvailability,
   evaluateVehicleEstimateComparison,
   normalizeRouteId,
   parseVehicleSnapshotText,
@@ -94,6 +95,15 @@ test('vehicle-sync validation: 64-bit IDs stay strings, duplicate IDs/indexes re
   assert.equal(parseVehicleSnapshotText('{bad', {}).error, 'invalid_json');
   assert.equal(parseVehicleSnapshotText('x'.repeat(VEHICLE_MAX_JSON_BYTES + 1), {}).error, 'payload_too_large');
   assert.equal(validateVehicleSnapshot(snapshot({ vehicles: [] })).valid, true);
+  assert.equal(validateVehicleSnapshot(snapshot({
+    vehicles: [vehicle('1', [car(0, 0, 0)], { deviationMillis: null, scheduleAvailable: false, realTimeSchedule: null })],
+  })).valid, true, 'null deviation/realTimeSchedule accepted per External API v1');
+  assert.equal(validateVehicleSnapshot(snapshot({
+    vehicles: [vehicle('1', [car(0, 0, 0)], { deviationMillis: 'x' })],
+  })).valid, false);
+  assert.equal(validateVehicleSnapshot(snapshot({
+    vehicles: [vehicle('1', [car(0, 0, 0)], { realTimeSchedule: 'false' })],
+  })).valid, false);
 });
 
 test('vehicle-sync state: conservative age/RTT, sequence duplicates, session rollback, capture reset', () => {
@@ -784,4 +794,92 @@ test('V-R03/R05 browser poller: only explicit 404 VEHICLES_DISABLED is permanent
     assert.equal(state2.getLatestEntry().sequence, 1, 'stale incoming snapshot must not overwrite fresh generation');
     assert.ok(state2.isFresh(now2), 'fresh prior generation remains valid');
   }
+});
+
+
+test('V-R09: diagnostic overlay availability follows freshness, failures, recovery, session, auth and disabled states', () => {
+  const T_BASE = 1_800_000_000_000;
+  let now = 0;
+  const state = new VehicleSyncState({ nowPerf: () => now });
+  assert.equal(evaluateDiagnosticOverlayAvailability({ enabled: false, state, nowPerf: now }).reason, 'diagnostics_off');
+  assert.equal(evaluateDiagnosticOverlayAvailability({ enabled: true, state, nowPerf: now }).reason, 'no_snapshot');
+
+  // Fresh snapshot, including normal 0-vehicle and partial snapshots.
+  state.applySnapshot(snapshot({ sequence: 1, capturedAt: T_BASE }), { ageMs: 0, rttMs: 0, nowPerf: now });
+  let avail = evaluateDiagnosticOverlayAvailability({ enabled: true, state, nowPerf: now });
+  assert.equal(avail.current, true);
+  assert.equal(avail.sequence, 1);
+  assert.equal(avail.partial, false);
+
+  // Failure within the 2 s freshness window keeps the current overlay available (no false clear).
+  now = 500;
+  state.markError('VEHICLES_TIMEOUT', { nowPerf: now });
+  assert.equal(evaluateDiagnosticOverlayAvailability({ enabled: true, state, nowPerf: now }).current, true);
+  // Beyond 2 s the previous snapshot expires and the overlay must be cleared (statistics stay in aggregator).
+  now = 2001;
+  avail = evaluateDiagnosticOverlayAvailability({ enabled: true, state, nowPerf: now });
+  assert.equal(avail.current, false);
+  assert.equal(avail.reason, 'stale');
+
+  // Recovery with a new snapshot makes it current again for the new capturedAt/sequence.
+  now = 2500;
+  state.applySnapshot(snapshot({ sequence: 2, capturedAt: T_BASE + 2400 }), { ageMs: 0, rttMs: 0, nowPerf: now });
+  avail = evaluateDiagnosticOverlayAvailability({ enabled: true, state, nowPerf: now });
+  assert.equal(avail.current, true);
+  assert.equal(avail.sequence, 2);
+  assert.equal(avail.capturedAt, T_BASE + 2400);
+
+  // Session change becomes current only for the new session.
+  state.applySnapshot(
+    snapshot({ sessionId: SESSION_B, sequence: 1, capturedAt: T_BASE + 3000 }),
+    { ageMs: 0, rttMs: 0, nowPerf: now + 100 }
+  );
+  avail = evaluateDiagnosticOverlayAvailability({ enabled: true, state, nowPerf: now + 100 });
+  assert.equal(avail.current, true);
+  assert.equal(avail.sessionId, SESSION_B);
+
+  // Partial and zero-vehicle snapshots remain valid current snapshots (distinguished by flags/list).
+  state.applySnapshot(
+    snapshot({ sessionId: SESSION_B, sequence: 2, capturedAt: T_BASE + 3500, partial: true, vehicles: [] }),
+    { ageMs: 0, rttMs: 0, nowPerf: now + 200 }
+  );
+  avail = evaluateDiagnosticOverlayAvailability({ enabled: true, state, nowPerf: now + 200 });
+  assert.equal(avail.current, true);
+  assert.equal(avail.partial, true);
+  assert.equal(state.getLatestRawVehicles().length, 0);
+
+  // Tab-style interpolation reset clears the latest entry until the next accepted snapshot.
+  state.resetInterpolation();
+  assert.equal(evaluateDiagnosticOverlayAvailability({ enabled: true, state, nowPerf: now + 300 }).reason, 'no_snapshot');
+
+  // Auth expiry and disabled stop overlays even while a snapshot age would otherwise be fresh.
+  const stateAuth = new VehicleSyncState({ nowPerf: () => 0 });
+  stateAuth.applySnapshot(snapshot(), { ageMs: 0, rttMs: 0, nowPerf: 0 });
+  stateAuth.markAuthExpired({ nowPerf: 0 });
+  assert.equal(evaluateDiagnosticOverlayAvailability({ enabled: true, state: stateAuth, nowPerf: 0 }).reason, 'auth_expired');
+  assert.equal(stateAuth.getSource(0, { liveAvailable: true, liveFresh: true }).source, 'none');
+  const stateDisabled = new VehicleSyncState({ nowPerf: () => 0 });
+  stateDisabled.applySnapshot(snapshot(), { ageMs: 0, rttMs: 0, nowPerf: 0 });
+  stateDisabled.markDisabled({ nowPerf: 0 });
+  assert.equal(evaluateDiagnosticOverlayAvailability({ enabled: true, state: stateDisabled, nowPerf: 0 }).reason, 'disabled');
+});
+
+test('V-R09: app 2D/3D overlay is guarded by current availability and clears on recovery boundaries', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const app = fs.readFileSync(path.join(root, 'worker/public/app.js'), 'utf8');
+  const view3d = fs.readFileSync(path.join(root, 'worker/public/view3d.js'), 'utf8');
+  const frameBody = app.slice(app.indexOf('function frame()'), app.indexOf('function resize()'));
+  assert.ok(!frameBody.includes('recomputeVehicleDiagnosticsComparison'), 'no per-frame full diagnostic recompute');
+  assert.ok(frameBody.includes('drawVehicleDiagnosticOverlay()'));
+  const drawStart = app.indexOf('function drawVehicleDiagnosticOverlay()');
+  const drawBody = app.slice(drawStart, app.indexOf('function pointToSegDist', drawStart));
+  assert.ok(drawBody.includes('evaluateDiagnosticOverlayAvailability'), '2D overlay guarded per draw');
+  assert.ok(drawBody.includes('if (!availability.current) return;'));
+  assert.ok(app.includes("clearVehicleDiagnosticOverlay('auth_expired')"));
+  assert.ok(app.includes("clearVehicleDiagnosticOverlay('inactive')"));
+  assert.ok(app.includes('diagnostic: diagAvailability?.current ?'));
+  assert.ok(view3d.includes("if (live.diagnostic && live.diagnostic.current !== false)"));
 });

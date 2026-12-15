@@ -31,6 +31,7 @@ import {
   VehiclePoller,
   VehicleSyncState,
   computeTrainBodyCenterFromSegments,
+  evaluateDiagnosticOverlayAvailability,
   evaluateVehicleEstimateComparison,
   normalizeRouteId,
 } from './routing/vehicle-sync.js?v=1';
@@ -202,6 +203,7 @@ let vehicleDiagPairSignature = '';
 let vehicleDiagPairLines = [];
 let vehicleDiagRealCenters = new Map();
 let vehicleDiagEstimateCenters = new Map();
+let vehicleDiagOverlayReason = 'no_snapshot';
 let selectedTrainUid = null; // currently inspected live train in JR East view
 let followTrainUid = null;   // camera auto-follow target train uid
 let lastFollowPerf = 0;      // previous frame timestamp for smooth 60-120fps follow damping
@@ -1568,6 +1570,7 @@ function checkLiveFreshness() {
   if (!isLiveFresh(nowPerf)) livePlayersCache = [];
   if (info.source === 'none' && liveSnapshot?.ok) liveMarkedStale = true;
   syncMeasureLiveToggleUi();
+  if (vehicleDiagEnabled) syncVehicleDiagnosticOverlayState(nowPerf, { render: true });
   updateLiveBadge(nowPerf, liveTrainsCache);
   if (selectedStation && !sidePanel.classList.contains('hidden') && !tabInfo.classList.contains('hidden')) {
     renderStationInfo(selectedStation);
@@ -1644,7 +1647,7 @@ function onVehicleSnapshot(result) {
   if (vehicleDiagEnabled && result?.accepted) {
     recomputeVehicleDiagnosticsComparison(nowPerf, { force: true });
   } else if (vehicleDiagEnabled) {
-    renderVehicleDiagnosticsUi(false);
+    syncVehicleDiagnosticOverlayState(nowPerf, { render: true });
   }
   scheduleRender();
   ensureLiveAnimLoop();
@@ -1654,7 +1657,9 @@ function onVehiclePollError() {
   vehiclePollAttempted = true;
   const nowPerf = performance.now();
   updateLiveBadge(nowPerf, liveTrainsCache);
-  if (vehicleDiagEnabled) renderVehicleDiagnosticsUi(false);
+  // Within 2 s of the last accepted snapshot the diagnostic overlay stays current; after
+  // expiry it is cleared without discarding historical statistics.
+  if (vehicleDiagEnabled) syncVehicleDiagnosticOverlayState(nowPerf, { render: true });
   // Keep previous fresh real coordinates until the 2 s freshness ceiling; never synthesize empty data.
   checkLiveFreshness();
 }
@@ -1664,6 +1669,7 @@ function onVehiclesDisabled() {
   const nowPerf = performance.now();
   liveTrainsCache = getRenderableTrains(nowPerf);
   updateLiveBadge(nowPerf, liveTrainsCache);
+  if (vehicleDiagEnabled) syncVehicleDiagnosticOverlayState(nowPerf, { render: true });
   if (sidePanel && !sidePanel.classList.contains('hidden') && tabTrains && !tabTrains.classList.contains('hidden')) {
     renderTrainTab();
   }
@@ -1679,6 +1685,11 @@ function onVehiclesAuthExpired() {
   updateFollowBanner(null);
   liveTrainsCache = [];
   renderModelCache = { nowPerf: NaN, source: 'none', status: 'auth_expired', trains: [] };
+  if (vehicleDiagEnabled) {
+    vehicleDiagManualPairs.clear();
+    clearVehicleDiagnosticOverlay('auth_expired');
+    renderVehicleDiagnosticsUi(false);
+  }
   updateLiveBadge(performance.now(), []);
   scheduleRender();
   if (typeof location !== 'undefined') location.href = '/auth/login';
@@ -1746,6 +1757,40 @@ function maybeRecordVehicleDiagResource(nowPerf = performance.now()) {
   }
 }
 
+function clearVehicleDiagnosticOverlay(reason = 'no_snapshot') {
+  vehicleDiagRealTrains = [];
+  vehicleDiagEstimateTrains = [];
+  vehicleDiagPairLines = [];
+  vehicleDiagRealCenters = new Map();
+  vehicleDiagEstimateCenters = new Map();
+  vehicleDiagLastComputeKey = '';
+  vehicleDiagPairSignature = '';
+  vehicleDiagOverlayReason = reason;
+}
+
+function syncVehicleDiagnosticOverlayState(nowPerf = performance.now(), opts = {}) {
+  if (!vehicleDiagEnabled || !vehicleDiagnostics) return false;
+  const availability = evaluateDiagnosticOverlayAvailability({
+    enabled: true,
+    state: vehicleState,
+    nowPerf,
+  });
+  if (!availability.current) {
+    const hadCurrent = vehicleDiagRealTrains.length > 0
+      || vehicleDiagEstimateTrains.length > 0
+      || vehicleDiagPairLines.length > 0
+      || vehicleDiagRealCenters.size > 0
+      || vehicleDiagEstimateCenters.size > 0
+      || vehicleDiagOverlayReason !== availability.reason;
+    if (hadCurrent) clearVehicleDiagnosticOverlay(availability.reason);
+    if (opts.render || hadCurrent) renderVehicleDiagnosticsUi(false);
+    return false;
+  }
+  vehicleDiagOverlayReason = 'current';
+  if (opts.render) renderVehicleDiagnosticsUi(false);
+  return true;
+}
+
 function syncVehicleDiagPairSelection() {
   const realUids = new Set(vehicleDiagRealTrains.map((t) => t.uid));
   for (const uid of Array.from(vehicleDiagManualPairs.keys())) {
@@ -1755,24 +1800,31 @@ function syncVehicleDiagPairSelection() {
 
 function recomputeVehicleDiagnosticsComparison(nowPerf = performance.now(), opts = {}) {
   if (!vehicleDiagEnabled || !vehicleDiagnostics) return;
+  const availability = evaluateDiagnosticOverlayAvailability({
+    enabled: true,
+    state: vehicleState,
+    nowPerf,
+  });
+  if (!availability.current) {
+    // Dropped when stale/auth-expired/disabled; historical samples in vehicleDiagnostics remain.
+    clearVehicleDiagnosticOverlay(availability.reason);
+    renderVehicleDiagnosticsUi(false);
+    return;
+  }
   const latestEntry = vehicleState.getLatestEntry();
   if (!latestEntry) {
-    vehicleDiagRealTrains = [];
-    vehicleDiagEstimateTrains = [];
-    vehicleDiagPairLines = [];
-    vehicleDiagRealCenters = new Map();
-    vehicleDiagEstimateCenters = new Map();
-    vehicleDiagLastComputeKey = '';
+    clearVehicleDiagnosticOverlay('no_snapshot');
     renderVehicleDiagnosticsUi(false);
     return;
   }
   if (latestEntry.sessionId !== vehicleDiagLastSessionId) {
-    // Session change discards old manual correspondences.
+    // Session change discards old manual correspondences and current overlay data.
     vehicleDiagManualPairs.clear();
-    vehicleDiagPairSignature = '';
+    clearVehicleDiagnosticOverlay('session_change');
     vehicleDiagLastSessionId = latestEntry.sessionId;
     vehicleDiagLastSeqKey = null;
   }
+  vehicleDiagOverlayReason = 'current';
   const manualSig = Array.from(vehicleDiagManualPairs.entries())
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([a, b]) => `${a}>${b}`)
@@ -1886,8 +1938,22 @@ function renderVehicleDiagnosticsUi(force = false) {
   const acq = stats.acquisition.latest;
   const res = stats.resource.latest;
   const srcInfo = currentSourceInfo(nowPerf);
+  const availability = evaluateDiagnosticOverlayAvailability({
+    enabled: vehicleDiagEnabled,
+    state: vehicleState,
+    nowPerf,
+  });
+  const overlayReasonLabel = {
+    current: '現在の実座標で比較中',
+    stale: '取得停止中（実座標が失効）',
+    auth_expired: '認証切れ',
+    disabled: '車両API無効',
+    no_snapshot: 'スナップショットなし',
+    diagnostics_off: '診断無効',
+  }[availability.reason] || availability.reason;
   if (vehicleDiagMetricsEl) {
     vehicleDiagMetricsEl.innerHTML = `
+      <div><b>診断オーバーレイ</b>: ${availability.current ? '有効' : '消去済み'}（${escHtml(overlayReasonLabel)}。過去の統計は保持）</div>
       <div><b>表示ソース</b>: ${escHtml(srcInfo.badgeLabel)} / fetch=${escHtml(String(metrics.fetchState))} / error=${escHtml(metrics.lastError?.code || 'なし')}</div>
       <div><b>セッション</b>: ${escHtml(String(metrics.sessionId || 'なし'))} / seq=${metrics.sequence ?? '—'} / partial=${metrics.partial ?? '—'} / entries=${metrics.entries}</div>
       <div><b>実測取得間隔</b>: seqΔ=${acq?.sequenceDelta ?? '—'} 欠番=${acq?.sequenceGap ?? '—'} capturedΔ=${acq?.capturedAtDeltaMs ?? '—'}ms</div>
@@ -1905,11 +1971,17 @@ function renderVehicleDiagnosticsUi(force = false) {
     `;
   }
   if (!vehicleDiagPairsEl) return;
-  const sig = vehicleDiagRealTrains.map((t) => `${t.uid}:${t.name}:${t.destName}`).join('|')
-    + '::'
-    + vehicleDiagEstimateTrains.map((t) => `${t.uid}:${t.name}`).join('|');
+  const sig = availability.current
+    ? (vehicleDiagRealTrains.map((t) => `${t.uid}:${t.name}:${t.destName}`).join('|')
+      + '::'
+      + vehicleDiagEstimateTrains.map((t) => `${t.uid}:${t.name}`).join('|'))
+    : `inactive:${availability.reason}`;
   if (!force && sig === vehicleDiagPairSignature) return;
   vehicleDiagPairSignature = sig;
+  if (!availability.current) {
+    vehicleDiagPairsEl.innerHTML = `<div class="vd-empty">現在の実座標がありません（${escHtml(overlayReasonLabel)}）。比較候補を消去しました。過去の統計はJSON出力で保持しています。</div>`;
+    return;
+  }
   const realUids = new Set(vehicleDiagRealTrains.map((t) => t.uid));
   for (const uid of Array.from(vehicleDiagManualPairs.keys())) {
     if (!realUids.has(uid)) vehicleDiagManualPairs.delete(uid);
@@ -1936,6 +2008,12 @@ function renderVehicleDiagnosticsUi(force = false) {
 }
 
 function drawVehicleDiagnosticOverlay() {
+  const availability = evaluateDiagnosticOverlayAvailability({
+    enabled: vehicleDiagEnabled,
+    state: vehicleState,
+    nowPerf: performance.now(),
+  });
+  if (!availability.current) return;
   const drawGhostAt = (pos, color, dashed) => {
     if (!pos) return;
     const sx = w2sX(pos.x), sy = w2sZ(pos.z);
@@ -5070,12 +5148,16 @@ function ensureView3d() {
         updateFollowBanner(null);
       }
       if (vehicleDiagEnabled) maybeRecordVehicleDiagResource(nowPerf);
+      const diagAvailability = vehicleDiagEnabled
+        ? evaluateDiagnosticOverlayAvailability({ enabled: true, state: vehicleState, nowPerf })
+        : null;
       return {
         trains,
         players: (layers.players && fresh) ? livePlayersCache : [],
         followTrain,
         coordPins,
-        diagnostic: vehicleDiagEnabled ? {
+        diagnostic: diagAvailability?.current ? {
+          current: true,
           estimateTrains: vehicleDiagEstimateTrains,
           realTrains: vehicleDiagRealTrains,
           manualPairs: vehicleDiagManualPairs,
@@ -5414,6 +5496,12 @@ for (const [id, key] of [
 
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
+    // Diagnostic overlays are not carried across tab hide/restore; wait for a newly accepted
+    // snapshot to recompute them at its capturedAt (historical statistics remain intact).
+    if (vehicleDiagEnabled) {
+      clearVehicleDiagnosticOverlay('inactive');
+      renderVehicleDiagnosticsUi(false);
+    }
     syncVehiclePollingActivity();
     if (!document.hidden) {
       scheduleRender();

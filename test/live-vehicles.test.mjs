@@ -97,6 +97,9 @@ test('live_vehicles validation accepts contract fixture, null route, partial and
     vehicles: [makeVehicle('9223372036854775807', { routeId: null, routeName: null, routeColor: null })],
   })).valid, true);
   assert.equal(validateVehicleSnapshot(makeSnapshot({
+    vehicles: [makeVehicle('1', { deviationMillis: null, scheduleAvailable: false, realTimeSchedule: null })],
+  })).valid, true, 'unscheduled vehicle null deviation/realTimeSchedule matches MOD serializer contract');
+  assert.equal(validateVehicleSnapshot(makeSnapshot({
     vehicles: [makeVehicle('-9223372036854775808')],
   })).valid, true);
 
@@ -129,6 +132,9 @@ test('live_vehicles validation accepts contract fixture, null route, partial and
     makeSnapshot({ vehicles: [makeVehicle('1'), makeVehicle('1')] }),
     makeSnapshot({ vehicles: [makeVehicle('001')] }),
     makeSnapshot({ vehicles: [makeVehicle('1', { routeId: '1234' })] }),
+    makeSnapshot({ vehicles: [makeVehicle('1', { deviationMillis: '0' })] }),
+    makeSnapshot({ vehicles: [makeVehicle('1', { realTimeSchedule: 'false' })] }),
+    makeSnapshot({ vehicles: [makeVehicle('1', { scheduleAvailable: null })] }),
     makeSnapshot({ vehicles: [makeVehicle('1', { speedKmh: -1 })] }),
     makeSnapshot({ vehicles: [makeVehicle('1', { speedKmh: Infinity })] }),
     makeSnapshot({ vehicles: [makeVehicle('1', { cars: [makeCar(0), makeCar(0)] })] }),
@@ -851,4 +857,256 @@ test('V-R04 live_server public mode HTTP body excludes non-public vehicle IDs/na
   for (const forbidden of ['"102"', '"103"', 'SECRET_ROUTE_NAME', 'SECRET_DEST', 'SECRET_NULL_ROUTE', '12345.5', '-6789.5']) {
     assert.equal(text.includes(forbidden), false, `excluded secret leaked: ${forbidden}`);
   }
+});
+
+test('V-R08: metadata expiry during an in-flight vehicle fetch fails closed (refresh failure, expiration, recovery)', async () => {
+  let metaCalls = 0;
+  let metaFail = false;
+  let vehicleCalls = 0;
+  let vehicleSeq = 1;
+  let releaseVehicle = null;
+  let signalVehicleStarted = null;
+  const vehicleGate = new Promise((r) => { releaseVehicle = r; });
+  const h = makeHarness(async (url) => {
+    if (String(url).endsWith('/mtr/api/map/stations-and-routes')) {
+      metaCalls++;
+      if (metaFail) return new Response('', { status: 503 });
+      return metadataResponse([{ id: PUBLIC_A, hidden: false }]);
+    }
+    vehicleCalls++;
+    if (vehicleCalls === 1) {
+      if (signalVehicleStarted) { signalVehicleStarted(); signalVehicleStarted = null; }
+      await vehicleGate;
+    }
+    const seq = vehicleSeq++;
+    const snap = visibilitySnapshot({ sequence: seq, capturedAt: T0 + (seq - 1) * 1000 });
+    return jsonResponse(snap, { 'X-Server-Time': String(snap.capturedAt) });
+  }, {
+    LIVE_VEHICLES_VISIBILITY: 'public',
+    MTR_API_URL: 'http://mtr.invalid',
+    LIVE_VEHICLES_VISIBILITY_TTL_MS: '1000',
+    LIVE_VEHICLES_CACHE_MS: '5000',
+  });
+
+  const started = new Promise((r) => { signalVehicleStarted = r; });
+  const inFlight = h.client.getResponse();
+  await started;
+  // Metadata TTL expires while the vehicle request is still waiting on upstream.
+  h.advance(1200);
+  metaFail = true;
+  const refreshFailed = await h.client.getResponse();
+  assert.equal(refreshFailed.ok, false);
+  assert.equal(refreshFailed.status, 503);
+  assert.equal(refreshFailed.error, VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE);
+  assert.equal(metaCalls, 2);
+
+  releaseVehicle();
+  const old = await inFlight;
+  assert.equal(old.ok, false, 'in-flight request started before expiry must not become 200');
+  assert.equal(old.status, 503);
+  assert.equal(old.error, VEHICLE_ERROR_CODES.VISIBILITY_CHANGED);
+  assert.equal(JSON.stringify(old).includes('"101"'), false);
+  assert.equal(h.client.getDiagnostics().hasCachedSnapshot, false);
+
+  // Retry within metadata backoff fails closed; no cached vehicle data is served.
+  const duringBackoff = await h.client.getResponse();
+  assert.equal(duringBackoff.ok, false);
+  assert.equal(duringBackoff.status, 503);
+
+  // After backoff, successful refresh recovers with a fresh upstream fetch.
+  h.advance(1000);
+  metaFail = false;
+  const recovered = await h.client.getResponse();
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(recovered.snapshot.vehicles.map((v) => v.id), ['101']);
+  assert.equal(metaCalls, 3);
+});
+
+test('V-R08: successful metadata refresh (same or changed content) invalidates old in-flight response', async () => {
+  let hiddenPublic = false;
+  let metaCalls = 0;
+  let vehicleCalls = 0;
+  let vehicleSeq = 1;
+  let release = null;
+  let signalStarted = null;
+  let gate = null;
+  const h = makeHarness(async (url) => {
+    if (String(url).endsWith('/mtr/api/map/stations-and-routes')) {
+      metaCalls++;
+      return metadataResponse([
+        { id: PUBLIC_A, hidden: hiddenPublic },
+        { id: PUBLIC_B, hidden: false },
+      ]);
+    }
+    vehicleCalls++;
+    if (gate) {
+      if (signalStarted) { signalStarted(); signalStarted = null; }
+      await gate;
+    }
+    const seq = vehicleSeq++;
+    const snap = visibilitySnapshot({
+      sequence: seq,
+      capturedAt: T0 + (seq - 1) * 1000,
+      vehicles: [
+        makeVehicle('101', { routeId: PUBLIC_A, routeName: 'A' }),
+        makeVehicle('102', { routeId: PUBLIC_B, routeName: 'B' }),
+      ],
+    });
+    return jsonResponse(snap, { 'X-Server-Time': String(snap.capturedAt) });
+  }, {
+    LIVE_VEHICLES_VISIBILITY: 'public',
+    MTR_API_URL: 'http://mtr.invalid',
+    LIVE_VEHICLES_VISIBILITY_TTL_MS: '1000',
+    LIVE_VEHICLES_CACHE_MS: '100',
+  });
+
+  // Warm metadata and establish baseline.
+  const warm = await h.client.getResponse();
+  assert.equal(warm.ok, true);
+  assert.equal(metaCalls, 1);
+
+  // Same metadata content refresh while an old-policy request is in flight.
+  h.advance(900);
+  let releaseGate;
+  gate = new Promise((r) => { releaseGate = r; });
+  let startedPromise = new Promise((r) => { signalStarted = r; });
+  const oldInFlight = h.client.getResponse();
+  await startedPromise;
+  h.advance(200); // expires metadata (TTL 1000) and vehicle cache TTL
+  const refreshCall = h.client.getResponse();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(metaCalls, 2, 'concurrent refresh uses single-flight metadata fetch with same content');
+  releaseGate();
+  gate = null;
+  const [oldRes, newRes] = await Promise.all([oldInFlight, refreshCall]);
+  assert.equal(oldRes.ok, false, 'expired-context in-flight must not return 200 after same-content refresh');
+  assert.equal(oldRes.status, 503);
+  assert.equal(newRes.ok, false, 'coalesced request shares the rejected in-flight result, never old 200');
+  assert.equal(newRes.status, 503);
+
+  // Next request fetches again with the current epoch and succeeds.
+  const next = await h.client.getResponse();
+  assert.equal(next.ok, true);
+  assert.deepEqual(next.snapshot.vehicles.map((v) => v.id), ['101', '102']);
+
+  // Changed allowlist during an in-flight vehicle fetch also blocks old 200.
+  h.advance(900);
+  releaseGate = null;
+  gate = new Promise((r) => { releaseGate = r; });
+  startedPromise = new Promise((r) => { signalStarted = r; });
+  const oldInFlight2 = h.client.getResponse();
+  await startedPromise;
+  h.advance(200);
+  hiddenPublic = true;
+  const refreshCall2 = h.client.getResponse();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(metaCalls, 3);
+  releaseGate();
+  gate = null;
+  const [oldRes2, newRes2] = await Promise.all([oldInFlight2, refreshCall2]);
+  assert.equal(oldRes2.ok, false);
+  assert.equal(newRes2.ok, false);
+  assert.equal(JSON.stringify(oldRes2).includes('"101"'), false);
+  assert.equal(JSON.stringify(newRes2).includes('"101"'), false);
+  const afterChange = await h.client.getResponse();
+  assert.equal(afterChange.ok, true);
+  assert.equal(afterChange.snapshot.partial, false);
+  assert.equal(afterChange.snapshot.vehicles.some((v) => v.id === '101'), false, 'hidden route A must not be served');
+  assert.deepEqual(afterChange.snapshot.vehicles.map((v) => v.id), ['102']);
+});
+
+test('V-R08: TTL boundary, empty allowlist, parallel requests, and all/public cache isolation', async () => {
+  let metaCalls = 0;
+  let vehicleCalls = 0;
+  let vehicleSeq = 1;
+  let metaMode = 'publicA';
+  const h = makeHarness(async (url) => {
+    if (String(url).endsWith('/mtr/api/map/stations-and-routes')) {
+      metaCalls++;
+      if (metaMode === 'empty') return metadataResponse([{ id: PUBLIC_B, hidden: true }]);
+      return metadataResponse([{ id: PUBLIC_A, hidden: false }]);
+    }
+    vehicleCalls++;
+    const seq = vehicleSeq++;
+    const snap = makeSnapshot({
+      sequence: seq,
+      capturedAt: T0 + (seq - 1) * 100,
+      vehicles: [
+        makeVehicle('101', { routeId: PUBLIC_A, routeName: '公開A' }),
+        makeVehicle('102', { routeId: HIDDEN_C, routeName: '秘密C' }),
+      ],
+    });
+    return jsonResponse(snap, { 'X-Server-Time': String(snap.capturedAt) });
+  }, {
+    LIVE_VEHICLES_VISIBILITY: 'public',
+    MTR_API_URL: 'http://mtr.invalid',
+    LIVE_VEHICLES_VISIBILITY_TTL_MS: '1000',
+    LIVE_VEHICLES_CACHE_MS: '0',
+  });
+
+  // TTL boundary: valid at < 1000 ms, expired at exactly 1000 ms.
+  assert.equal((await h.client.getResponse()).ok, true);
+  assert.equal(metaCalls, 1);
+  h.advance(999);
+  assert.equal((await h.client.getResponse()).ok, true);
+  assert.equal(metaCalls, 1, 'still valid just before TTL');
+  assert.equal(vehicleCalls, 2, 'cache TTL 0 fetches new vehicles without metadata refresh');
+  h.advance(1);
+  assert.equal((await h.client.getResponse()).ok, true);
+  assert.equal(metaCalls, 2, 'exactly at TTL boundary refreshes metadata');
+
+  // Multiple concurrent callers share single metadata + vehicle fetches and only see public data.
+  h.advance(1100);
+  const parallel = await Promise.all([
+    h.client.getResponse(),
+    h.client.getResponse(),
+    h.client.getResponse(),
+  ]);
+  assert.equal(metaCalls, 3, 'parallel metadata fetch is single-flight');
+  assert.equal(vehicleCalls, 4, 'parallel vehicle fetch is coalesced');
+  for (const r of parallel) {
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.snapshot.vehicles.map((v) => v.id), ['101']);
+  }
+
+  // Normal empty allowlist still returns 200 with zero visible vehicles.
+  h.advance(1100);
+  metaMode = 'empty';
+  const empty = await h.client.getResponse();
+  assert.equal(empty.ok, true);
+  assert.deepEqual(empty.snapshot.vehicles, []);
+
+  // An `all` cache entry must never be reused when the same client becomes `public`.
+  metaMode = 'publicA';
+  h.env.LIVE_VEHICLES_VISIBILITY = 'all';
+  h.env.LIVE_VEHICLES_CACHE_MS = '5000';
+  // Use a fresh client/harness to avoid zero-TTL capture above.
+  const allH = makeHarness(async (url) => {
+    if (String(url).endsWith('/mtr/api/map/stations-and-routes')) {
+      metaCalls++;
+      return metadataResponse([{ id: PUBLIC_A, hidden: false }]);
+    }
+    vehicleCalls++;
+    const snap = makeSnapshot({
+      sequence: 1,
+      capturedAt: T0,
+      vehicles: [
+        makeVehicle('101', { routeId: PUBLIC_A }),
+        makeVehicle('102', { routeId: HIDDEN_C }),
+      ],
+    });
+    return jsonResponse(snap, { 'X-Server-Time': String(T0) });
+  }, {
+    LIVE_VEHICLES_VISIBILITY: 'all',
+    MTR_API_URL: 'http://mtr.invalid',
+    LIVE_VEHICLES_CACHE_MS: '5000',
+  });
+  const allRes = await allH.client.getResponse();
+  assert.equal(allRes.ok, true);
+  assert.deepEqual(allRes.snapshot.vehicles.map((v) => v.id), ['101', '102']);
+  allH.env.LIVE_VEHICLES_VISIBILITY = 'public';
+  const publicRes = await allH.client.getResponse();
+  assert.equal(publicRes.ok, true);
+  assert.deepEqual(publicRes.snapshot.vehicles.map((v) => v.id), ['101'], 'all cache not reused for public');
 });

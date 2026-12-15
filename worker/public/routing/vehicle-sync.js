@@ -1,7 +1,7 @@
 /**
  * DOM-independent Phase 5 real vehicle coordinate state:
  *   - strict External API v1 snapshot validation (signed 64-bit string IDs, anchors/dimensions)
- *   - per-session sequence/generation management (max 2 snapshot generations)
+ *   - per-session sequence/generation management (max 3 snapshot generations)
  *   - conservative relay-age/RTT + monotonic-clock freshness and 2 s source selection
  *   - indexed per-car anchor interpolation with flip pairing and discontinuity snap
  *   - bounded retry/backoff polling loop (serialized, abortable, visibility-aware)
@@ -184,11 +184,11 @@ export function validateVehicleSnapshot(data, opts = {}) {
     if (!isFiniteNumber(v.speedKmh) || v.speedKmh < 0) {
       return { valid: false, ok: false, error: 'invalid_speed', errors: [`${p}.speedKmh must be non-negative finite`], snapshot: null };
     }
-    if (!isFiniteNumber(v.deviationMillis)) {
-      return { valid: false, ok: false, error: 'invalid_deviation', errors: [`${p}.deviationMillis must be finite`], snapshot: null };
+    if (v.deviationMillis !== null && !isFiniteNumber(v.deviationMillis)) {
+      return { valid: false, ok: false, error: 'invalid_deviation', errors: [`${p}.deviationMillis must be finite or null`], snapshot: null };
     }
-    if (typeof v.scheduleAvailable !== 'boolean' || typeof v.realTimeSchedule !== 'boolean') {
-      return { valid: false, ok: false, error: 'invalid_schedule_flags', errors: [`${p} schedule flags must be boolean`], snapshot: null };
+    if (typeof v.scheduleAvailable !== 'boolean' || (v.realTimeSchedule !== null && typeof v.realTimeSchedule !== 'boolean')) {
+      return { valid: false, ok: false, error: 'invalid_schedule_flags', errors: [`${p} scheduleAvailable must be boolean and realTimeSchedule boolean or null`], snapshot: null };
     }
     if (!Array.isArray(v.cars)) {
       return { valid: false, ok: false, error: 'invalid_cars', errors: [`${p}.cars must be an array`], snapshot: null };
@@ -879,6 +879,31 @@ export function evaluateVehicleEstimateComparison({ partial = false, realTrain, 
     horizontalDistance: Math.hypot(dx, dz),
     yDiff: dy,
     speedDiffKmh: vehicleSpeedKmh - estimateSpeedKmh,
+  };
+}
+
+/**
+ * V-R09: whether the diagnostic overlay still represents the current real snapshot.
+ * A previous snapshot may stay displayed only while it is fresh (< 2 s) and polling has not
+ * stopped for auth/disabled reasons. Historical statistics live elsewhere and are preserved.
+ */
+export function evaluateDiagnosticOverlayAvailability({ enabled = true, state, nowPerf } = {}) {
+  if (!enabled) return { current: false, reason: 'diagnostics_off' };
+  if (!state || typeof state.getLatestEntry !== 'function') {
+    return { current: false, reason: 'no_state' };
+  }
+  if (state.authExpired) return { current: false, reason: 'auth_expired' };
+  if (state.disabled) return { current: false, reason: 'disabled' };
+  const latest = state.getLatestEntry();
+  if (!latest) return { current: false, reason: 'no_snapshot' };
+  if (!state.isFresh(nowPerf)) return { current: false, reason: 'stale' };
+  return {
+    current: true,
+    reason: 'current',
+    sessionId: latest.sessionId,
+    sequence: latest.sequence,
+    capturedAt: latest.capturedAt,
+    partial: Boolean(latest.partial),
   };
 }
 
