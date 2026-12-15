@@ -144,7 +144,7 @@ test('SDK validates static station order/platforms, accepts legacy routes, and s
   assert.equal(legacyA[0].depSec, 120);
 });
 
-function makeThroughFixture(locRels) {
+function makeThroughFixture(locRels, semiRels = [30_000]) {
   const mkStop = (sid, name, x, cumDist, pf = '1') => ({ sid, name, x, z: 0, trackDist: 500, cumDist, pf });
   const stations = [
     { id: 0, name: 'A', cx: 0, cz: 0 },
@@ -176,7 +176,7 @@ function makeThroughFixture(locRels) {
       semi: {
         durations: [100_000],
         dwells: [10_000, 0],
-        departures: [{ dev: 0, rels: [30_000] }],
+        departures: [{ dev: 0, rels: semiRels }],
       },
       loc: {
         durations: [40_000],
@@ -235,6 +235,17 @@ test('Transit through-service matching rejects next departures before arrival in
     null,
     'realtime transfer path must not use a departure before previous arrival'
   );
+});
+
+test('duplicate departures do not exhaust either through-service search budget', () => {
+  const now = 1_800_000_000_000;
+  // +30s arrives at +130s, outside the 25s window. Only +60s connects at +160s.
+  const fixture = makeThroughFixture([160_000], [...Array(8).fill(30_000), 60_000]);
+  const semi = fixture.liveSnapshot.routes.semi;
+  const evaluated = evaluateCandidateRealtime(fixture, fixture.cand, now, 0, 0);
+  const path = findRealtimeTransferPath(fixture, [0, 4], { nowEpochMs: now, dtSinceFetch: 0 });
+  assert.deepEqual([evaluated, path].map(result => result?.legs[0].live.depMs), [60_000, 60_000]);
+  assert.equal(semi._depList.length, 9, 'search must preserve all schedule entries');
 });
 
 test('Transit schedule preparation keeps ambiguous near-simultaneous departures separate', () => {

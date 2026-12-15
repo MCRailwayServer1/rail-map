@@ -315,7 +315,7 @@ export function sliceRoutePts(rt, i0, i1) {
   return rt.stops.slice(i0, i1 + 1).map((s) => [s.x, s.z]);
 }
 
-/** Binary search for up to maxCount real departures at stop sIdx with depMs >= minRelMs. */
+/** Find up to maxCount distinct departure times at stop sIdx with depMs >= minRelMs. */
 export function findNextLiveDeps(rLive, sIdx, minRelMs, dtSinceFetch, maxCount = 1) {
   const deps = rLive?._depList;
   if (!deps || deps.length === 0 || !rLive._stopDepOff) return [];
@@ -331,6 +331,9 @@ export function findNextLiveDeps(rLive, sIdx, minRelMs, dtSinceFetch, maxCount =
   const out = [];
   for (let i = lo; i < deps.length && out.length < maxCount; i++) {
     const d = deps[i];
+    // Equal adjusted times on this route give identical connections. Keep all
+    // trips in _depList, but spend only one search slot per exact timestamp.
+    if (i > lo && d.t0 === deps[i - 1].t0) continue;
     out.push({
       depMs: d.t0 + off - dtSinceFetch,
       t0: d.t0,
