@@ -130,24 +130,31 @@ export async function fetchOverlay(opts = {}) {
  */
 export async function fetchLive(opts = {}) {
   const { url = '/api/live', staleMs = LIVE_STALE_MS, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, signal = null } = opts;
-  const nowMs = Date.now();
+  const reqStartMs = Date.now();
   const tc = createTimeoutController(timeoutMs, signal);
   try {
     const res = await fetch(url, { cache: 'no-store', signal: tc.signal });
+    const nowMs = Date.now();
     if (res.status === 404 || res.status === 401) {
       return { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: nowMs };
     }
     if (!res.ok) {
       return { status: 'offline', data: null, dtSinceFetch: 0, fetchedAt: nowMs };
     }
+    const serverHdr = Number(res.headers?.get?.('X-Server-Time') || 0);
     const data = await res.json();
-    const rawAge = Number.isFinite(data?.fetchedAt) ? Math.max(0, nowMs - Number(data.fetchedAt)) : 0;
+    const refTime = Number.isFinite(data?.serverTime) && Number(data.serverTime) > 0
+      ? Number(data.serverTime)
+      : (Number.isFinite(data?.fetchedAt) ? Number(data.fetchedAt) : 0);
+    const rttHalf = Math.min(2000, Math.max(0, (nowMs - reqStartMs) * 0.5));
+    const clockNow = Number.isFinite(serverHdr) && serverHdr > 0 ? (serverHdr + rttHalf) : nowMs;
+    const rawAge = refTime > 0 ? Math.max(0, clockNow - refTime) : 0;
     if (!data?.ok || rawAge > staleMs) {
       return { status: 'offline', data, dtSinceFetch: 0, fetchedAt: nowMs };
     }
     return { status: 'ok', data, dtSinceFetch: rawAge, fetchedAt: nowMs };
   } catch {
-    return { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: nowMs };
+    return { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: Date.now() };
   } finally {
     tc.cleanup();
   }

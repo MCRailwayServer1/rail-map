@@ -19,6 +19,10 @@ import workerHandler from '../worker/src/index.ts';
 import { checkMissingOptionalLayers, validateDistDir } from '../generator/sync_r2.mjs';
 import { RailMap3D } from '../worker/public/view3d.js';
 import {
+  computeLiveSnapshotAnchor,
+  TrainVisualSmoother,
+} from '../worker/public/routing/live-sync.js';
+import {
   checkSiteMassDelete,
   companyMetaKey,
   parseArgs as parseSiteArgs,
@@ -57,6 +61,7 @@ test('all JS modules pass real Node syntax checks', () => {
   const jsFiles = [
     'worker/public/app.js',
     'worker/public/view3d.js',
+    'worker/public/routing/live-sync.js',
     'worker/public/routing/transit.js',
     'worker/public/sdk/live.js',
     'generator/build_tiles.mjs',
@@ -988,6 +993,103 @@ test('3D terrain 65x65 stitching: seamless region edges/corners and async neighb
   const html = fs.readFileSync(path.join(ROOT, 'worker/public/index.html'), 'utf8');
   assert.doesNotMatch(html, /github\.com\/liquidcatmofu\/rail-map/);
   assert.match(html, /github\.com\/MCRailwayServer1\/rail-map/);
+});
+
+test('Live clock sync & anti-rewind train smoother (live-sync.js + /api/live X-Server-Time)', async () => {
+  // 1. Worker /api/live includes X-Server-Time header alongside private, no-store
+  const secret = 'test-secret-key-at-least-32-bytes-long-0123456789';
+  const tok = await signSession({ sub: 'u1', name: 'Member', exp: Math.floor(Date.now() / 1000) + 600 }, secret);
+  const env = {
+    AUTH_MODE: 'password',
+    SESSION_SECRET: secret,
+    MAP_PASSWORD: 'pw',
+    MAP_BUCKET: { get: async () => null, list: async () => ({ delimitedPrefixes: [], objects: [] }) },
+    ASSETS: { fetch: async () => new Response('ok', { status: 200 }) },
+  };
+  const liveRes = await workerHandler.fetch(new Request('https://map.example.com/api/live', { headers: { Cookie: `rail_map_session=${tok}` } }), env);
+  assert.equal(liveRes.status, 200);
+  assert.equal(liveRes.headers.get('Cache-Control'), 'private, no-store');
+  const srvHdr = Number(liveRes.headers.get('X-Server-Time'));
+  assert.ok(Number.isFinite(srvHdr) && srvHdr > 1_700_000_000_000, 'X-Server-Time must be a valid epoch ms');
+
+  // 2. computeLiveSnapshotAnchor uses serverTime + X-Server-Time (immune to PC clock skew & fetchedAt cache lag)
+  const snap1 = { ok: true, serverTime: 1_700_000_000_000, fetchedAt: 1_700_000_008_000 }; // MTR cached 8s ago!
+  const a1 = computeLiveSnapshotAnchor(snap1, null, null, {
+    nowPerf: 1000,
+    clientNowMs: 1_700_000_040_000, // PC clock skewed +32s ahead!
+    serverNowHeaderMs: 1_700_000_008_500, // True NTP server clock = serverTime + 8.5s
+    rttMs: 100,
+    liveStaleMs: 95_000,
+  });
+  assert.equal(a1.action, 'replace');
+  assert.equal(a1.baseOffsetMs, 8550, 'uses serverNowHeader + rtt/2 - serverTime (ignores +32s PC skew & fetchedAt)');
+
+  // Identical cached serverTime snapshot -> keep existing monotonic anchor (no micro-jump)
+  const aSame = computeLiveSnapshotAnchor(
+    { ok: true, serverTime: 1_700_000_000_000, fetchedAt: 1_700_000_009_900 },
+    snap1,
+    a1,
+    { nowPerf: 3000, serverNowHeaderMs: 1_700_000_010_000 }
+  );
+  assert.equal(aSame.action, 'keep_anchor');
+
+  // Older out-of-order cached snapshot -> ignore completely (no rewind)
+  const aOlder = computeLiveSnapshotAnchor(
+    { ok: true, serverTime: 1_699_999_990_000, fetchedAt: 1_700_000_011_000 },
+    snap1,
+    a1,
+    { nowPerf: 4000, serverNowHeaderMs: 1_700_000_011_000 }
+  );
+  assert.equal(aOlder.action, 'ignore');
+
+  // 3. TrainVisualSmoother: zero lag in steady cruise, smooth forward catch-up, NEVER rewinds on delay spike
+  const sm = new TrainVisualSmoother();
+  const uid = 'r1:100';
+  let t = 1000;
+  // Steady cruising at 20 m/s (0.05s = +1.0m per frame) -> exact 0 lag
+  sm.beginFrame();
+  assert.equal(sm.step(uid, 100, t, 1000), 100);
+  sm.endFrame();
+  t += 50;
+  sm.beginFrame();
+  assert.equal(sm.step(uid, 101, t, 1000), 101);
+  sm.endFrame();
+
+  // Delay spike on next snapshot: rawDist suddenly drops backward by 25m (101 -> 76)
+  t += 50;
+  sm.beginFrame();
+  const afterDelay = sm.step(uid, 76, t, 1000);
+  sm.endFrame();
+  assert.ok(afterDelay >= 101 - 1e-6, `train must NOT rewind backward on delay spike (got ${afterDelay})`);
+
+  // Subsequent normal forward motion (76 -> 120 over 2.2s): rendered position stays monotonic >= prev and smoothly converges
+  let prevPos = afterDelay;
+  let raw = 76;
+  for (let i = 0; i < 60; i++) {
+    t += 50;
+    raw += 1.0; // +20 m/s
+    sm.beginFrame();
+    const pos = sm.step(uid, raw, t, 1000);
+    sm.endFrame();
+    assert.ok(pos >= prevPos - 1e-6, `monotonic forward motion violated at step ${i}: ${pos} < ${prevPos}`);
+    prevPos = pos;
+  }
+  // Once real train catches up, offset decays back to ~0 (within 0.5m of raw)
+  assert.ok(Math.abs(prevPos - raw) < 0.5, `expected convergence back to raw=${raw}, got ${prevPos}`);
+
+  // Forward jump (+30m on snapshot refresh): absorbs smoothly without 1-frame teleport
+  const beforeJump = prevPos;
+  t += 50;
+  sm.beginFrame();
+  const firstStepFwd = sm.step(uid, raw + 30, t, 1000);
+  sm.endFrame();
+  assert.ok(firstStepFwd < beforeJump + 5, `must ease forward jump instead of teleporting (jumped ${firstStepFwd - beforeJump}m)`);
+
+  // Huge discontinuity (>180m) snaps cleanly
+  t += 50;
+  sm.beginFrame();
+  assert.equal(sm.step(uid, 600, t, 1000), 600);
+  sm.endFrame();
 });
 
 test('Incremental 3D building & natural ground pipeline: skip unchanged, mask/MCA change, missing output recovery, --force, and deletion (R-06)', () => {

@@ -7,6 +7,10 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
+import {
+  computeLiveSnapshotAnchor,
+  TrainVisualSmoother,
+} from './routing/live-sync.js?v=1';
 import { RailMap3D } from './view3d.js?v=38';
 import {
   prepareLiveSchedules,
@@ -123,8 +127,10 @@ const throughInByRouteIdx = new Map();  // toRIdx -> [{ fromRIdx, stationId, dwe
 
 // Live MTR trains & online players state
 let liveSnapshot = null;     // latest /api/live JSON
-let liveFetchedPerf = 0;     // performance.now() when snapshot was received
-let liveBaseOffsetMs = 0;    // snapshot wall-clock age on arrival (compensates R2/edge cache delay)
+let liveFetchedPerf = 0;     // performance.now() when snapshot was anchored
+let liveBaseOffsetMs = 0;    // NTP-aligned age of snapshot.serverTime on arrival
+let liveAnchorServerTime = 0;// monotonic serverTime of current liveSnapshot
+const trainVisualSmoother = new TrainVisualSmoother();
 let liveTrainsCache = [];    // latest computed active trains for hover/click hit-testing
 let livePlayersCache = [];   // pre-measured players { name, x, z, labelW, routeId }
 let liveMarkedStale = false; // tracks transition from fresh LIVE -> stale offline state
@@ -719,12 +725,7 @@ function sampleRouteAtDist(rt, targetDist) {
 
 function getLiveAgeMs(nowPerf = performance.now()) {
   if (!liveSnapshot || !liveSnapshot.ok) return Infinity;
-  const localElapsed = Math.max(0, nowPerf - liveFetchedPerf);
-  if (Number.isFinite(liveSnapshot.fetchedAt)) {
-    const wallAge = Date.now() - liveSnapshot.fetchedAt;
-    return Math.max(localElapsed, wallAge > -15_000 ? Math.max(0, wallAge) : localElapsed);
-  }
-  return localElapsed;
+  return liveBaseOffsetMs + Math.max(0, nowPerf - liveFetchedPerf);
 }
 
 function isLiveFresh(nowPerf = performance.now()) {
@@ -736,9 +737,13 @@ function precomputeLiveSchedule(snapshot) {
 }
 
 function computeLiveTrains(nowPerf = performance.now()) {
-  if (!isLiveFresh(nowPerf) || !liveSnapshot.routes) return [];
+  if (!isLiveFresh(nowPerf) || !liveSnapshot.routes) {
+    trainVisualSmoother.clear();
+    return [];
+  }
   const dtSinceFetch = liveBaseOffsetMs + Math.max(0, nowPerf - liveFetchedPerf);
   const out = [];
+  trainVisualSmoother.beginFrame();
 
   for (const [rid, rLive] of Object.entries(liveSnapshot.routes)) {
     const rt = routeById.get(rid);
@@ -820,6 +825,7 @@ function computeLiveTrains(nowPerf = performance.now()) {
           }
         }
 
+        centerDist = trainVisualSmoother.step(uid, centerDist, nowPerf, rt._totalArc);
         const headPos = sampleRouteAtDist(rt, centerDist);
         // Build articulated per-car segments centered strictly on centerDist (exact platform center when stopped!)
         const carSegs = [];
@@ -863,6 +869,7 @@ function computeLiveTrains(nowPerf = performance.now()) {
       }
     }
   }
+  trainVisualSmoother.endFrame();
   return out;
 }
 
@@ -913,16 +920,37 @@ async function pollLiveMtr() {
   if (document.hidden) return;
   try {
     const hadTimings = Boolean(liveSnapshot?.timings);
+    const reqStartMs = Date.now();
     const res = await fetch('/api/live', { cache: 'no-store' });
     if (res.status === 401 || !res.ok) return;
+    const reqEndMs = Date.now();
+    const serverNowHeaderMs = Number(res.headers.get('X-Server-Time') || 0);
     const data = await res.json();
-    liveSnapshot = data;
-    liveFetchedPerf = performance.now();
-    const rawWallAge = Number.isFinite(data.fetchedAt) ? (Date.now() - data.fetchedAt) : 0;
-    liveBaseOffsetMs = rawWallAge > 0 && rawWallAge <= LIVE_STALE_MS ? rawWallAge : 0;
-    precomputeLiveSchedule(data);
+    const nowPerf = performance.now();
 
-    const fresh = isLiveFresh(liveFetchedPerf);
+    const anchor = computeLiveSnapshotAnchor(
+      data,
+      liveSnapshot,
+      { baseOffsetMs: liveBaseOffsetMs, fetchedPerf: liveFetchedPerf, serverTime: liveAnchorServerTime },
+      {
+        nowPerf,
+        clientNowMs: reqEndMs,
+        serverNowHeaderMs,
+        rttMs: Math.max(0, reqEndMs - reqStartMs),
+        liveStaleMs: LIVE_STALE_MS,
+      }
+    );
+    if (anchor.action === 'ignore') return;
+    if (anchor.action === 'replace') {
+      liveSnapshot = data;
+      liveFetchedPerf = anchor.fetchedPerf;
+      liveBaseOffsetMs = anchor.baseOffsetMs;
+      liveAnchorServerTime = anchor.serverTime;
+      precomputeLiveSchedule(data);
+      if (!data?.ok) trainVisualSmoother.clear();
+    }
+
+    const fresh = isLiveFresh(nowPerf);
     ctx.font = 'bold 11px system-ui, sans-serif';
     livePlayersCache = fresh
       ? (data.players || []).map((p) => ({
@@ -934,7 +962,7 @@ async function pollLiveMtr() {
     if (liveBadge) {
       if (fresh) {
         liveMarkedStale = false;
-        const trs = computeLiveTrains(liveFetchedPerf);
+        const trs = computeLiveTrains(nowPerf);
         liveTrainsCache = trs;
         liveBadge.textContent = `● LIVE 列車:${trs.length} 人:${livePlayersCache.length}`;
         liveBadge.classList.remove('hidden', 'stale');

@@ -339,10 +339,11 @@ export default {
 
     if (url.pathname === '/api/live') {
       const liveCacheSec = Math.max(3, Number(env.LIVE_CACHE_SECONDS || 10));
-      const clientLiveHeaders = {
+      const makeClientLiveHeaders = () => ({
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'private, no-store',
-      };
+        'X-Server-Time': String(Date.now()),
+      });
       if (env.LIVE_UPSTREAM_URL) {
         // Method 1: Cloudflare Tunnel / upstream origin with internal Edge Cache (0 R2 writes!)
         // Important: separate internal cache headers from client response headers (always private, no-store!)
@@ -350,7 +351,7 @@ export default {
         const cacheKey = new Request(`${url.origin}/__internal_live_cache`, { method: 'GET' });
         const cached = await cache.match(cacheKey);
         if (cached) {
-          return new Response(cached.body, { status: 200, headers: clientLiveHeaders });
+          return new Response(cached.body, { status: 200, headers: makeClientLiveHeaders() });
         }
 
         try {
@@ -370,7 +371,7 @@ export default {
               },
             });
             await cache.put(cacheKey, internalCacheRes);
-            return new Response(body, { status: 200, headers: clientLiveHeaders });
+            return new Response(body, { status: 200, headers: makeClientLiveHeaders() });
           }
         } catch {
           // Fall through to R2 or offline payload
@@ -379,11 +380,12 @@ export default {
       // Method 2: R2 live.json pushed by generator/push_live_r2.mjs (never shared-cached)
       const r2Res = await serveFromR2(request, env, 'live.json', 0, {
         'Cache-Control': 'private, no-store',
+        'X-Server-Time': String(Date.now()),
       });
       if (r2Res.status !== 404) return r2Res;
       return new Response(JSON.stringify({ ok: false, routes: {}, players: [] }), {
         status: 200,
-        headers: clientLiveHeaders,
+        headers: makeClientLiveHeaders(),
       });
     }
 
