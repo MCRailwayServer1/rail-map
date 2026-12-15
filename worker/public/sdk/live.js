@@ -6,9 +6,10 @@
  *   import { startLivePolling, summarizeLines, getStationDepartures, buildMapUrl } from '/sdk/live.js';
  */
 
-export const SDK_VERSION = '1.2.0';
+export const SDK_VERSION = '1.2.1';
 export const SDK_MAJOR = 1;
 const LIVE_STALE_MS = 95_000;
+const MAX_FUTURE_SKEW_MS = 10_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 8_000;
 
 let cachedOverlay = null;
@@ -163,10 +164,15 @@ export async function fetchNetwork(opts = {}) {
 /**
  * Extract a company-scoped usage view from `/data/network.json`.
  *
- * Strictly distinguishes **usage** (tracks traversed by matched routes/sidings) from
- * **ownership** (which MTR 4 does not store natively):
- * - `exclusiveUsedEdgeIds`: edges used only by the matched company's routes/sidings (NOT legal ownership)
- * - `sharedEdgeIds` / `sharedEdges`: edges also traversed by other (non-matched) routes
+ * Strictly distinguishes **usage** (derived from precomputed/estimated routes & siding paths)
+ * from **ownership** (which MTR 4 does not store natively):
+ * - Considers ALL usage relations: `usedByRouteIds`, `usedBySidingPullOutIds`, `usedBySidingPullInIds`,
+ *   and `edge.sidingId`.
+ * - Shared depots (depots referencing non-matched routes) and unattributed sidings (`depotId == null`)
+ *   are NEVER treated as company-exclusive facilities.
+ * - `exclusiveUsedEdgeIds`: edges used ONLY by matched company routes and/or exclusive company sidings
+ *   (strictly usage, NOT legal ownership).
+ * - `sharedEdgeIds` / `sharedEdges`: edges also used by other routes, other sidings, or shared/unattributed sidings.
  * - Unused or unrelated tracks are NEVER guessed or attributed.
  *
  * @param {object|null} network - `/data/network.json` payload
@@ -178,6 +184,7 @@ export function extractCompanyNetwork(network, filter, opts = {}) {
     serviceRoutes: [],
     hiddenRoutes: [],
     depots: [],
+    sharedDepotIds: [],
     sidings: [],
     platforms: [],
     stations: [],
@@ -185,9 +192,12 @@ export function extractCompanyNetwork(network, filter, opts = {}) {
     usedEdgeIds: [],
     exclusiveUsedEdgeIds: [],
     sharedEdgeIds: [],
+    serviceRouteEdgeIds: [],
+    hiddenRouteEdgeIds: [],
     sidingPathEdgeIds: [],
     usedEdges: [],
     sharedEdges: [],
+    edgeUsage: {},
   };
   if (!network || !Array.isArray(network.routes) || !Array.isArray(network.edges)) return empty;
 
@@ -209,37 +219,68 @@ export function extractCompanyNetwork(network, filter, opts = {}) {
   const serviceRoutes = [];
   const hiddenRoutes = [];
   const matchedRouteIds = new Set();
+  const matchedServiceRouteIds = new Set();
+  const matchedHiddenRouteIds = new Set();
   const matchedDepotIds = new Set();
   const matchedPlatformIds = new Set();
   const routeUsedEdgeIds = new Set();
+  const serviceRouteEdgeSet = new Set();
+  const hiddenRouteEdgeSet = new Set();
 
   for (const rt of network.routes) {
     if (!includeHidden && rt.hidden) continue;
     if (!matchRoute(rt)) continue;
     routes.push(rt);
     matchedRouteIds.add(rt.id);
-    if (rt.hidden) hiddenRoutes.push(rt);
-    else serviceRoutes.push(rt);
+    if (rt.hidden) {
+      hiddenRoutes.push(rt);
+      matchedHiddenRouteIds.add(rt.id);
+    } else {
+      serviceRoutes.push(rt);
+      matchedServiceRouteIds.add(rt.id);
+    }
     for (const did of (rt.depotIds || [])) matchedDepotIds.add(did);
     for (const pf of (rt.platforms || [])) {
-      if (pf?.platformId) matchedPlatformIds.add(pf.platformId);
+      if (pf?.platformId && !pf.missing) matchedPlatformIds.add(pf.platformId);
     }
-    for (const eid of (rt.usedEdgeIds || [])) routeUsedEdgeIds.add(eid);
+    for (const eid of (rt.usedEdgeIds || [])) {
+      routeUsedEdgeIds.add(eid);
+      if (rt.hidden) hiddenRouteEdgeSet.add(eid);
+      else serviceRouteEdgeSet.add(eid);
+    }
   }
 
   const depots = [];
+  const sharedDepotIdSet = new Set();
+  const exclusiveDepotIdSet = new Set();
   for (const dep of (network.depots || [])) {
-    if (matchedDepotIds.has(dep.id) || (matchDepot && matchDepot(dep))) {
-      depots.push(dep);
-      matchedDepotIds.add(dep.id);
+    const isMatched = matchedDepotIds.has(dep.id) || Boolean(matchDepot && matchDepot(dep));
+    if (!isMatched) continue;
+    depots.push(dep);
+    matchedDepotIds.add(dep.id);
+    const depRoutes = Array.isArray(dep.routeIds) ? dep.routeIds : [];
+    const hasOtherRoute = depRoutes.some((rid) => !matchedRouteIds.has(rid));
+    const hasMatchedRoute = depRoutes.some((rid) => matchedRouteIds.has(rid));
+    // A depot is shared/non-exclusive if it also serves non-matched routes, OR if it has no matched routes
+    // and was not explicitly matched by `depotMatch`
+    if (hasOtherRoute || (!hasMatchedRoute && !(matchDepot && matchDepot(dep)))) {
+      sharedDepotIdSet.add(dep.id);
+    } else {
+      exclusiveDepotIdSet.add(dep.id);
     }
   }
 
   const sidings = [];
+  const matchedSidingIdSet = new Set();
+  const exclusiveSidingIdSet = new Set();
   const sidingPathEdgeSet = new Set();
   for (const sd of (network.sidings || [])) {
     if (sd.depotId && matchedDepotIds.has(sd.depotId)) {
       sidings.push(sd);
+      matchedSidingIdSet.add(sd.id);
+      if (exclusiveDepotIdSet.has(sd.depotId)) {
+        exclusiveSidingIdSet.add(sd.id);
+      }
       if (includeSidingPaths) {
         if (sd.edgeId) sidingPathEdgeSet.add(sd.edgeId);
         for (const stp of (sd.pullOut?.steps || [])) {
@@ -260,6 +301,7 @@ export function extractCompanyNetwork(network, filter, opts = {}) {
   const exclusiveUsedEdgeIds = [];
   const sharedEdgeIds = [];
   const sharedEdges = [];
+  const edgeUsage = {};
   const usedNodeIds = new Set();
 
   for (const edge of network.edges) {
@@ -270,12 +312,52 @@ export function extractCompanyNetwork(network, filter, opts = {}) {
     if (edge.v) usedNodeIds.add(edge.v);
 
     const routeUsers = Array.isArray(edge.usedByRouteIds) ? edge.usedByRouteIds : [];
+    const pullOutUsers = Array.isArray(edge.usedBySidingPullOutIds) ? edge.usedBySidingPullOutIds : [];
+    const pullInUsers = Array.isArray(edge.usedBySidingPullInIds) ? edge.usedBySidingPullInIds : [];
+
     const companyRouteIds = routeUsers.filter((rid) => matchedRouteIds.has(rid));
+    const companyServiceRouteIds = routeUsers.filter((rid) => matchedServiceRouteIds.has(rid));
+    const companyHiddenRouteIds = routeUsers.filter((rid) => matchedHiddenRouteIds.has(rid));
     const otherRouteIds = routeUsers.filter((rid) => !matchedRouteIds.has(rid));
 
-    if (otherRouteIds.length > 0) {
+    // Only sidings from non-shared matched depots count as exclusively company sidings;
+    // sidings from shared depots, other depots, or with depotId=null count as shared/other!
+    const companySidingPullOutIds = pullOutUsers.filter((sid) => matchedSidingIdSet.has(sid));
+    const otherSidingPullOutIds = pullOutUsers.filter((sid) => !exclusiveSidingIdSet.has(sid));
+    const companySidingPullInIds = pullInUsers.filter((sid) => matchedSidingIdSet.has(sid));
+    const otherSidingPullInIds = pullInUsers.filter((sid) => !exclusiveSidingIdSet.has(sid));
+
+    const nonExclusiveSidingRail = Boolean(edge.sidingId && !exclusiveSidingIdSet.has(edge.sidingId));
+    const sharedByRoutes = otherRouteIds.length > 0;
+    const sharedBySidings = otherSidingPullOutIds.length > 0 || otherSidingPullInIds.length > 0 || nonExclusiveSidingRail;
+    const isShared = sharedByRoutes || sharedBySidings;
+
+    edgeUsage[edge.id] = {
+      serviceRouteIds: companyServiceRouteIds,
+      hiddenRouteIds: companyHiddenRouteIds,
+      sidingPullOutIds: companySidingPullOutIds,
+      sidingPullInIds: companySidingPullInIds,
+      otherRouteIds,
+      otherSidingPullOutIds,
+      otherSidingPullInIds,
+      isShared,
+    };
+
+    if (isShared) {
       sharedEdgeIds.push(edge.id);
-      sharedEdges.push({ edge, companyRouteIds, otherRouteIds });
+      sharedEdges.push({
+        edge,
+        companyRouteIds,
+        otherRouteIds,
+        companyServiceRouteIds,
+        companyHiddenRouteIds,
+        companySidingPullOutIds,
+        companySidingPullInIds,
+        otherSidingPullOutIds,
+        otherSidingPullInIds,
+        sharedByRoutes,
+        sharedBySidings,
+      });
     } else {
       exclusiveUsedEdgeIds.push(edge.id);
     }
@@ -299,6 +381,7 @@ export function extractCompanyNetwork(network, filter, opts = {}) {
     serviceRoutes,
     hiddenRoutes,
     depots,
+    sharedDepotIds: Array.from(sharedDepotIdSet),
     sidings,
     platforms,
     stations,
@@ -306,43 +389,59 @@ export function extractCompanyNetwork(network, filter, opts = {}) {
     usedEdgeIds,
     exclusiveUsedEdgeIds,
     sharedEdgeIds,
+    serviceRouteEdgeIds: Array.from(serviceRouteEdgeSet),
+    hiddenRouteEdgeIds: Array.from(hiddenRouteEdgeSet),
     sidingPathEdgeIds: Array.from(sidingPathEdgeSet),
     usedEdges,
     sharedEdges,
+    edgeUsage,
   };
 }
 
 /**
- * Fetch `/api/live` snapshot with automatic freshness, timeout, & offline classification.
- * Returns `{ status: 'ok' | 'offline' | 'unavailable', data, dtSinceFetch, fetchedAt }`.
+ * Fetch `/api/live` snapshot with NTP-aligned freshness, timeout, & offline classification.
+ * Matches `worker/public/routing/live-sync.js` freshness rules so map & SDK never disagree:
+ * - Rejects missing/invalid timestamps, timestamps > 10s in the future, and snapshots older than `staleMs`.
+ * - Uses `X-Server-Time` when present so client PC clock skew does not affect freshness.
+ * Returns `{ status: 'ok' | 'offline' | 'unavailable', data, dtSinceFetch, fetchedAt, serverTime }`.
  */
 export async function fetchLive(opts = {}) {
-  const { url = '/api/live', staleMs = LIVE_STALE_MS, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, signal = null } = opts;
+  const {
+    url = '/api/live',
+    staleMs = LIVE_STALE_MS,
+    maxFutureSkewMs = MAX_FUTURE_SKEW_MS,
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    signal = null,
+  } = opts;
   const reqStartMs = Date.now();
   const tc = createTimeoutController(timeoutMs, signal);
   try {
     const res = await fetch(url, { cache: 'no-store', signal: tc.signal });
     const nowMs = Date.now();
     if (res.status === 404 || res.status === 401) {
-      return { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: nowMs };
+      return { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: nowMs, serverTime: 0 };
     }
     if (!res.ok) {
-      return { status: 'offline', data: null, dtSinceFetch: 0, fetchedAt: nowMs };
+      return { status: 'offline', data: null, dtSinceFetch: 0, fetchedAt: nowMs, serverTime: 0 };
     }
     const serverHdr = Number(res.headers?.get?.('X-Server-Time') || 0);
     const data = await res.json();
-    const refTime = Number.isFinite(data?.serverTime) && Number(data.serverTime) > 0
+    const refTime = (Number.isFinite(data?.serverTime) && Number(data.serverTime) > 0)
       ? Number(data.serverTime)
-      : (Number.isFinite(data?.fetchedAt) ? Number(data.fetchedAt) : 0);
+      : ((Number.isFinite(data?.fetchedAt) && Number(data.fetchedAt) > 0) ? Number(data.fetchedAt) : 0);
     const rttHalf = Math.min(2000, Math.max(0, (nowMs - reqStartMs) * 0.5));
-    const clockNow = Number.isFinite(serverHdr) && serverHdr > 0 ? (serverHdr + rttHalf) : nowMs;
-    const rawAge = refTime > 0 ? Math.max(0, clockNow - refTime) : 0;
-    if (!data?.ok || rawAge > staleMs) {
-      return { status: 'offline', data, dtSinceFetch: 0, fetchedAt: nowMs };
+    const clockNow = (Number.isFinite(serverHdr) && serverHdr > 0) ? (serverHdr + rttHalf) : nowMs;
+    if (!data?.ok || !(refTime > 0) || !Number.isFinite(clockNow)) {
+      return { status: 'offline', data, dtSinceFetch: Infinity, fetchedAt: nowMs, serverTime: refTime };
     }
-    return { status: 'ok', data, dtSinceFetch: rawAge, fetchedAt: nowMs };
+    const signedAge = clockNow - refTime;
+    if (!Number.isFinite(signedAge) || signedAge < -maxFutureSkewMs || signedAge > staleMs) {
+      return { status: 'offline', data, dtSinceFetch: Math.max(0, signedAge), fetchedAt: nowMs, serverTime: refTime };
+    }
+    const dtSinceFetch = signedAge < 0 ? 0 : signedAge;
+    return { status: 'ok', data, dtSinceFetch, fetchedAt: nowMs, serverTime: refTime };
   } catch {
-    return { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: Date.now() };
+    return { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: Date.now(), serverTime: 0 };
   } finally {
     tc.cleanup();
   }
@@ -688,6 +787,7 @@ export function startLivePolling(onUpdate, opts = {}) {
     intervalMs = 15_000,
     immediate = true,
     timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    staleMs = LIVE_STALE_MS,
     fetchOverlayFn = fetchOverlay,
     fetchLiveFn = fetchLive,
   } = opts;
@@ -697,6 +797,7 @@ export function startLivePolling(onUpdate, opts = {}) {
   let seq = 0;
   let latestAppliedSeq = 0;
   let activeController = null;
+  let lastLiveAnchor = null; // { serverTime, baseOffsetMs, anchoredPerf }
 
   async function tick(force = false) {
     if (stopped || (typeof document !== 'undefined' && document.hidden)) return;
@@ -711,11 +812,41 @@ export function startLivePolling(onUpdate, opts = {}) {
     const mySeq = ++seq;
 
     try {
-      const [overlay, live] = await Promise.all([
+      const [overlay, liveRaw] = await Promise.all([
         fetchOverlayFn({ timeoutMs: Math.max(timeoutMs, 10_000), signal: ctrl.signal }),
-        fetchLiveFn({ timeoutMs, signal: ctrl.signal }),
+        fetchLiveFn({ timeoutMs, staleMs, signal: ctrl.signal }),
       ]);
       if (stopped || ctrl.signal.aborted || mySeq <= latestAppliedSeq) return;
+
+      let live = liveRaw;
+      const nowPerf = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      const snapTime = Number(liveRaw?.serverTime || liveRaw?.data?.serverTime || liveRaw?.data?.fetchedAt || 0);
+
+      if (liveRaw?.status === 'ok' && snapTime > 0) {
+        if (lastLiveAnchor && snapTime < lastLiveAnchor.serverTime) {
+          // Out-of-order older cached snapshot: ignore rather than rewinding state
+          latestAppliedSeq = mySeq;
+          return;
+        }
+        if (lastLiveAnchor && snapTime === lastLiveAnchor.serverTime) {
+          // Same snapshot repeated: advance age from original anchor — never extend freshness!
+          const ageMs = lastLiveAnchor.baseOffsetMs + Math.max(0, nowPerf - lastLiveAnchor.anchoredPerf);
+          if (ageMs > staleMs) {
+            live = { ...liveRaw, status: 'offline', dtSinceFetch: ageMs };
+          } else {
+            live = { ...liveRaw, dtSinceFetch: ageMs };
+          }
+        } else {
+          lastLiveAnchor = {
+            serverTime: snapTime,
+            baseOffsetMs: Math.max(0, Number(liveRaw.dtSinceFetch || 0)),
+            anchoredPerf: nowPerf,
+          };
+        }
+      } else if (liveRaw?.status === 'offline') {
+        lastLiveAnchor = null;
+      }
+
       latestAppliedSeq = mySeq;
       onUpdate({ overlay, live });
     } catch {

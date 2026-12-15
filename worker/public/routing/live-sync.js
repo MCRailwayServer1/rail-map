@@ -16,12 +16,69 @@
  *      holds/slows gently instead of reversing backward down the track!
  */
 
+export const DEFAULT_LIVE_STALE_MS = 95_000;
+export const MAX_FUTURE_SKEW_MS = 10_000;
+
+/**
+ * Evaluate snapshot timestamp freshness against NTP-aligned server clock (or client clock fallback).
+ * - Never resets an expired age (`signedAge > liveStaleMs`) back to 0.
+ * - Rejects missing/non-positive timestamps and timestamps too far in the future (`> maxFutureSkewMs`).
+ * - Clamps tiny negative jitter (`-maxFutureSkewMs <= signedAge < 0`) to `baseOffsetMs = 0`.
+ */
+export function evaluateLiveFreshness(data, opts = {}) {
+  const {
+    clientNowMs = Date.now(),
+    serverNowHeaderMs = 0,
+    rttMs = 0,
+    liveStaleMs = DEFAULT_LIVE_STALE_MS,
+    maxFutureSkewMs = MAX_FUTURE_SKEW_MS,
+  } = opts;
+
+  if (!data || !data.ok) {
+    return { valid: false, isStale: true, baseOffsetMs: Infinity, serverTime: 0, reason: 'not_ok' };
+  }
+
+  const snapTime = (Number.isFinite(data.serverTime) && Number(data.serverTime) > 0)
+    ? Number(data.serverTime)
+    : ((Number.isFinite(data.fetchedAt) && Number(data.fetchedAt) > 0) ? Number(data.fetchedAt) : 0);
+
+  if (!(snapTime > 0)) {
+    return { valid: false, isStale: true, baseOffsetMs: Infinity, serverTime: 0, reason: 'invalid_timestamp' };
+  }
+
+  const rttHalf = Math.min(2000, Math.max(0, Number(rttMs || 0) * 0.5));
+  const hasServerHdr = Number.isFinite(serverNowHeaderMs) && Number(serverNowHeaderMs) > 0;
+  const refNowMs = hasServerHdr
+    ? (Number(serverNowHeaderMs) + rttHalf)
+    : Number(clientNowMs);
+
+  if (!Number.isFinite(refNowMs) || refNowMs <= 0) {
+    return { valid: false, isStale: true, baseOffsetMs: Infinity, serverTime: snapTime, reason: 'invalid_clock' };
+  }
+
+  const signedAge = refNowMs - snapTime;
+  if (!Number.isFinite(signedAge) || signedAge < -maxFutureSkewMs) {
+    return { valid: false, isStale: true, baseOffsetMs: Infinity, serverTime: snapTime, reason: 'future_timestamp' };
+  }
+
+  const baseOffsetMs = signedAge < 0 ? 0 : signedAge;
+  const isStale = baseOffsetMs > liveStaleMs;
+  return {
+    valid: true,
+    isStale,
+    baseOffsetMs,
+    serverTime: snapTime,
+    reason: isStale ? 'stale' : 'fresh',
+  };
+}
+
 /**
  * Resolve how to apply an incoming `/api/live` snapshot against the previous monotonic anchor.
  * Returns:
- *   - `{ action: 'ignore' }` when an older cached snapshot arrives out of order
- *   - `{ action: 'keep_anchor', serverTime }` when the exact same MTR4 `serverTime` snapshot repeats
- *   - `{ action: 'replace', baseOffsetMs, fetchedPerf, serverTime }` when a newer (or offline) snapshot arrives
+ *   - `{ action: 'ignore', serverTime, isStale }` when an older cached snapshot arrives out of order
+ *   - `{ action: 'keep_anchor', serverTime, ageMs, isStale }` when the exact same MTR4 `serverTime` repeats
+ *     (preserves the original monotonic anchor so repeated identical snapshots NEVER extend freshness)
+ *   - `{ action: 'replace', baseOffsetMs, fetchedPerf, serverTime, isStale }` when a newer (or offline) snapshot arrives
  */
 export function computeLiveSnapshotAnchor(data, prevSnapshot, prevAnchor, opts = {}) {
   const {
@@ -29,39 +86,52 @@ export function computeLiveSnapshotAnchor(data, prevSnapshot, prevAnchor, opts =
     clientNowMs = Date.now(),
     serverNowHeaderMs = 0,
     rttMs = 0,
-    liveStaleMs = 95_000,
+    liveStaleMs = DEFAULT_LIVE_STALE_MS,
+    maxFutureSkewMs = MAX_FUTURE_SKEW_MS,
   } = opts;
 
   if (!data || !data.ok) {
-    return { action: 'replace', baseOffsetMs: 0, fetchedPerf: nowPerf, serverTime: 0 };
+    return { action: 'replace', baseOffsetMs: Infinity, fetchedPerf: nowPerf, serverTime: 0, isStale: true };
   }
 
-  const snapTime = (Number.isFinite(data.serverTime) && Number(data.serverTime) > 0)
-    ? Number(data.serverTime)
-    : (Number.isFinite(data.fetchedAt) ? Number(data.fetchedAt) : 0);
+  const evalRes = evaluateLiveFreshness(data, {
+    clientNowMs,
+    serverNowHeaderMs,
+    rttMs,
+    liveStaleMs,
+    maxFutureSkewMs,
+  });
 
+  const snapTime = evalRes.serverTime;
   const prevServerTime = Number(prevAnchor?.serverTime || 0);
   if (prevSnapshot?.ok && prevServerTime > 0 && snapTime > 0) {
+    const prevBase = Number(prevAnchor?.baseOffsetMs);
+    const prevPerf = Number(prevAnchor?.fetchedPerf || 0);
+    const prevAgeMs = Number.isFinite(prevBase) ? (prevBase + Math.max(0, nowPerf - prevPerf)) : Infinity;
     if (snapTime < prevServerTime) {
-      return { action: 'ignore', serverTime: prevServerTime };
+      return {
+        action: 'ignore',
+        serverTime: prevServerTime,
+        ageMs: prevAgeMs,
+        isStale: !Number.isFinite(prevAgeMs) || prevAgeMs > liveStaleMs,
+      };
     }
     if (snapTime === prevServerTime) {
-      return { action: 'keep_anchor', serverTime: prevServerTime };
+      return {
+        action: 'keep_anchor',
+        serverTime: prevServerTime,
+        ageMs: prevAgeMs,
+        isStale: !Number.isFinite(prevAgeMs) || prevAgeMs > liveStaleMs,
+      };
     }
   }
 
-  const rttHalf = Math.min(2000, Math.max(0, Number(rttMs || 0) * 0.5));
-  const refNowMs = (Number.isFinite(serverNowHeaderMs) && serverNowHeaderMs > 0)
-    ? (Number(serverNowHeaderMs) + rttHalf)
-    : Number(clientNowMs);
-
-  const rawAge = snapTime > 0 ? (refNowMs - snapTime) : 0;
-  const baseOffsetMs = (Number.isFinite(rawAge) && rawAge >= 0 && rawAge <= liveStaleMs) ? rawAge : 0;
   return {
     action: 'replace',
-    baseOffsetMs,
+    baseOffsetMs: evalRes.baseOffsetMs,
     fetchedPerf: nowPerf,
-    serverTime: snapTime,
+    serverTime: evalRes.valid ? snapTime : 0,
+    isStale: evalRes.isStale,
   };
 }
 

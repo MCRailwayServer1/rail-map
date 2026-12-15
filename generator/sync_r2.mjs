@@ -100,6 +100,185 @@ async function uploadBatch(s3, bucket, items, concurrency, onDone) {
   await Promise.all(workers);
 }
 
+export function validateNetworkData(network) {
+  if (!network || typeof network !== 'object') {
+    throw new Error('Aborting R2 sync: data/network.json must be a JSON object');
+  }
+  if (network.schemaVersion !== 1) {
+    throw new Error(`Aborting R2 sync: data/network.json has unsupported schemaVersion (${network.schemaVersion})`);
+  }
+  const requiredArrays = ['nodes', 'edges', 'stations', 'platforms', 'sidings', 'depots', 'routes'];
+  for (const field of requiredArrays) {
+    if (!Array.isArray(network[field])) {
+      throw new Error(`Aborting R2 sync: data/network.json is missing required array "${field}"`);
+    }
+  }
+
+  const collectUniqueIds = (arr, label) => {
+    const ids = new Set();
+    for (let i = 0; i < arr.length; i++) {
+      const id = arr[i]?.id;
+      if (typeof id !== 'string' || !id) {
+        throw new Error(`Aborting R2 sync: data/network.json ${label}[${i}] is missing a valid string "id"`);
+      }
+      if (ids.has(id)) {
+        throw new Error(`Aborting R2 sync: data/network.json has duplicate ${label} id "${id}"`);
+      }
+      ids.add(id);
+    }
+    return ids;
+  };
+
+  const nodeIds = collectUniqueIds(network.nodes, 'nodes');
+  const edgeIds = collectUniqueIds(network.edges, 'edges');
+  const stationIds = collectUniqueIds(network.stations, 'stations');
+  const platformIds = collectUniqueIds(network.platforms, 'platforms');
+  const sidingIds = collectUniqueIds(network.sidings, 'sidings');
+  const depotIds = collectUniqueIds(network.depots, 'depots');
+  const routeIds = collectUniqueIds(network.routes, 'routes');
+
+  for (const nd of network.nodes) {
+    if (Array.isArray(nd.edgeIds)) {
+      for (const eid of nd.edgeIds) {
+        if (!edgeIds.has(eid)) {
+          throw new Error(`Aborting R2 sync: data/network.json node "${nd.id}" references missing edge "${eid}"`);
+        }
+      }
+    }
+  }
+
+  for (const ed of network.edges) {
+    if (!nodeIds.has(ed.u) || !nodeIds.has(ed.v)) {
+      throw new Error(`Aborting R2 sync: data/network.json edge "${ed.id}" references missing endpoint node ("${ed.u}", "${ed.v}")`);
+    }
+    if (ed.platformId != null && !platformIds.has(ed.platformId)) {
+      throw new Error(`Aborting R2 sync: data/network.json edge "${ed.id}" references missing platform "${ed.platformId}"`);
+    }
+    if (ed.sidingId != null && !sidingIds.has(ed.sidingId)) {
+      throw new Error(`Aborting R2 sync: data/network.json edge "${ed.id}" references missing siding "${ed.sidingId}"`);
+    }
+    for (const rid of (ed.usedByRouteIds || [])) {
+      if (!routeIds.has(rid)) {
+        throw new Error(`Aborting R2 sync: data/network.json edge "${ed.id}" references missing route "${rid}" in usedByRouteIds`);
+      }
+    }
+    for (const sid of (ed.usedBySidingPullOutIds || [])) {
+      if (!sidingIds.has(sid)) {
+        throw new Error(`Aborting R2 sync: data/network.json edge "${ed.id}" references missing siding "${sid}" in usedBySidingPullOutIds`);
+      }
+    }
+    for (const sid of (ed.usedBySidingPullInIds || [])) {
+      if (!sidingIds.has(sid)) {
+        throw new Error(`Aborting R2 sync: data/network.json edge "${ed.id}" references missing siding "${sid}" in usedBySidingPullInIds`);
+      }
+    }
+  }
+
+  for (const pf of network.platforms) {
+    if (pf.stationId != null && !stationIds.has(pf.stationId)) {
+      throw new Error(`Aborting R2 sync: data/network.json platform "${pf.id}" references missing station "${pf.stationId}"`);
+    }
+    if (pf.edgeId != null && !edgeIds.has(pf.edgeId)) {
+      throw new Error(`Aborting R2 sync: data/network.json platform "${pf.id}" references missing edge "${pf.edgeId}"`);
+    }
+    if (pf.u != null && !nodeIds.has(pf.u)) {
+      throw new Error(`Aborting R2 sync: data/network.json platform "${pf.id}" references missing node "${pf.u}"`);
+    }
+    if (pf.v != null && !nodeIds.has(pf.v)) {
+      throw new Error(`Aborting R2 sync: data/network.json platform "${pf.id}" references missing node "${pf.v}"`);
+    }
+  }
+
+  for (const sd of network.sidings) {
+    if (sd.depotId != null && !depotIds.has(sd.depotId)) {
+      throw new Error(`Aborting R2 sync: data/network.json siding "${sd.id}" references missing depot "${sd.depotId}"`);
+    }
+    if (sd.edgeId != null && !edgeIds.has(sd.edgeId)) {
+      throw new Error(`Aborting R2 sync: data/network.json siding "${sd.id}" references missing edge "${sd.edgeId}"`);
+    }
+    for (const stp of [...(sd.pullOut?.steps || []), ...(sd.pullIn?.steps || [])]) {
+      if (!edgeIds.has(stp?.edgeId)) {
+        throw new Error(`Aborting R2 sync: data/network.json siding "${sd.id}" step references missing edge "${stp?.edgeId}"`);
+      }
+    }
+  }
+
+  for (const rt of network.routes) {
+    for (const did of (rt.depotIds || [])) {
+      if (!depotIds.has(did)) {
+        throw new Error(`Aborting R2 sync: data/network.json route "${rt.id}" references missing depot "${did}"`);
+      }
+    }
+    for (const pfRef of (rt.platforms || [])) {
+      if (!pfRef?.missing && !platformIds.has(pfRef?.platformId)) {
+        throw new Error(`Aborting R2 sync: data/network.json route "${rt.id}" references missing platform "${pfRef?.platformId}" without missing=true`);
+      }
+    }
+    for (const eid of (rt.usedEdgeIds || [])) {
+      if (!edgeIds.has(eid)) {
+        throw new Error(`Aborting R2 sync: data/network.json route "${rt.id}" references missing edge "${eid}" in usedEdgeIds`);
+      }
+    }
+    for (const hop of (rt.hops || [])) {
+      for (const stp of (hop?.steps || [])) {
+        if (!edgeIds.has(stp?.edgeId)) {
+          throw new Error(`Aborting R2 sync: data/network.json route "${rt.id}" hop step references missing edge "${stp?.edgeId}"`);
+        }
+      }
+    }
+  }
+
+  if (network.stats && typeof network.stats === 'object') {
+    for (const field of requiredArrays) {
+      if (typeof network.stats[field] === 'number' && network.stats[field] !== network[field].length) {
+        throw new Error(
+          `Aborting R2 sync: data/network.json stats.${field} (${network.stats[field]}) does not match ${field}.length (${network[field].length})`
+        );
+      }
+    }
+  }
+
+  return {
+    nodes: network.nodes.length,
+    edges: network.edges.length,
+    stations: network.stations.length,
+    platforms: network.platforms.length,
+    sidings: network.sidings.length,
+    depots: network.depots.length,
+    routes: network.routes.length,
+  };
+}
+
+export function checkNetworkShrinkage(prevScope, currentCounts, prefix = '', { allowMassDelete = false } = {}) {
+  if (allowMassDelete || !prevScope || typeof prevScope !== 'object' || !currentCounts) return;
+  const pfx = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  const networkKey = pfx ? `${pfx}/data/network.json` : 'data/network.json';
+  const prevMeta = prevScope[networkKey]?.meta;
+  if (!prevMeta || typeof prevMeta !== 'object') return;
+
+  const checks = [
+    { key: 'edges', zeroMinPrev: 10, dropMinPrev: 20, label: 'edges' },
+    { key: 'routes', zeroMinPrev: 5, dropMinPrev: 10, label: 'routes' },
+    { key: 'platforms', zeroMinPrev: 10, dropMinPrev: 20, label: 'platforms' },
+  ];
+  for (const { key, zeroMinPrev, dropMinPrev, label } of checks) {
+    const prevVal = Number(prevMeta[key] || 0);
+    const curVal = Number(currentCounts[key] || 0);
+    if (prevVal >= zeroMinPrev && curVal === 0) {
+      throw new Error(
+        `Aborting R2 sync: data/network.json ${label} dropped abruptly from ${prevVal} to 0. ` +
+        'Check for MTR input errors or partial generation, or re-run with --allow-mass-delete if intentional.'
+      );
+    }
+    if (prevVal >= dropMinPrev && curVal < prevVal * 0.5) {
+      throw new Error(
+        `Aborting R2 sync: data/network.json ${label} dropped by >50% (${prevVal} -> ${curVal}). ` +
+        'Check for partial/corrupt generation, or re-run with --allow-mass-delete if intentional.'
+      );
+    }
+  }
+}
+
 export function validateDistDir(outDir) {
   const manifestPath = path.join(outDir, 'manifest.json');
   const overlayPath = path.join(outDir, 'data', 'overlay.json');
@@ -124,14 +303,7 @@ export function validateDistDir(outDir) {
     } catch (err) {
       throw new Error(`Aborting R2 sync: malformed data/network.json (${err?.message || err})`);
     }
-    if (network?.schemaVersion !== 1) {
-      throw new Error(`Aborting R2 sync: data/network.json has unsupported schemaVersion (${network?.schemaVersion})`);
-    }
-    for (const field of ['nodes', 'edges', 'stations', 'platforms', 'sidings', 'depots', 'routes']) {
-      if (!Array.isArray(network?.[field])) {
-        throw new Error(`Aborting R2 sync: data/network.json is missing required array "${field}"`);
-      }
-    }
+    validateNetworkData(network);
   }
   const z0 = manifest?.tileIndex?.['0'];
   const exts = Array.isArray(manifest?.availableExts) && manifest.availableExts.length > 0
@@ -303,8 +475,22 @@ async function main() {
     process.exit(1);
   }
 
-  // Safety check: verify manifest.json, overlay.json, and all indexed tiles/heightmaps exist before touching R2!
+  // Safety check: verify manifest.json, overlay.json, network.json, and all indexed tiles/heightmaps before touching R2!
   const manifest = validateDistDir(outDir);
+  let currentNetworkCounts = null;
+  const networkPath = path.join(outDir, 'data', 'network.json');
+  if (fs.existsSync(networkPath)) {
+    const netObj = JSON.parse(fs.readFileSync(networkPath, 'utf8'));
+    currentNetworkCounts = {
+      nodes: netObj.nodes.length,
+      edges: netObj.edges.length,
+      stations: netObj.stations.length,
+      platforms: netObj.platforms.length,
+      sidings: netObj.sidings.length,
+      depots: netObj.depots.length,
+      routes: netObj.routes.length,
+    };
+  }
 
   const s3 = new S3Client({
     region: 'auto',
@@ -344,13 +530,18 @@ async function main() {
 
     // Fast path: skip hashing when mtimeMs and size are identical to last synced state
     if (prev && prev.mtimeMs === mtimeMs && prev.size === size && prev.hash) {
+      if (f.rel === 'data/network.json' && currentNetworkCounts && !prev.meta) {
+        nextScope[key] = { ...prev, meta: currentNetworkCounts };
+      }
       continue;
     }
 
     const buf = fs.readFileSync(f.full);
     const hash = crypto.createHash('sha256').update(buf).digest('hex');
     if (prev && prev.hash === hash) {
-      nextScope[key] = { hash, mtimeMs, size };
+      nextScope[key] = f.rel === 'data/network.json' && currentNetworkCounts
+        ? { hash, mtimeMs, size, meta: currentNetworkCounts }
+        : { hash, mtimeMs, size };
       continue;
     }
 
@@ -360,6 +551,7 @@ async function main() {
   }
 
   checkMissingOptionalLayers(prevScope, currentKeys, prefix, { allowMassDelete });
+  checkNetworkShrinkage(prevScope, currentNetworkCounts, prefix, { allowMassDelete });
 
   const liveKey = prefix ? `${prefix}/live.json` : 'live.json';
   const staleKeys = Object.keys(prevScope).filter((k) => !currentKeys.has(k) && k !== liveKey);
@@ -385,7 +577,9 @@ async function main() {
   try {
     // Phase 1: Upload all tiles, heightmaps, and overlay.json first and wait for 100% completion
     await uploadBatch(s3, bucket, phase1, concurrency, (item, done, total) => {
-      nextScope[item.key] = { hash: item.hash, mtimeMs: item.mtimeMs, size: item.size };
+      nextScope[item.key] = item.rel === 'data/network.json' && currentNetworkCounts
+        ? { hash: item.hash, mtimeMs: item.mtimeMs, size: item.size, meta: currentNetworkCounts }
+        : { hash: item.hash, mtimeMs: item.mtimeMs, size: item.size };
       if (done % 100 === 0 || done === total) {
         console.log(`[sync_r2]   phase1: ${done}/${total}`);
       }

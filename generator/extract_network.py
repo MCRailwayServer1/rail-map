@@ -26,7 +26,8 @@ import extract_overlay as eo
 
 SCHEMA_VERSION = 1
 
-# Exact opposite compass directions for MTR 4's 16-way tangent angles
+# Exact opposite compass directions for MTR 4's 16-way tangent angles.
+# Real MTR 4 saved data uses NEE/SWW/SEE/NWW; ENE/WSW/ESE/WNW are also mapped as aliases.
 OPPOSITE_ANGLE = {
     "N": "S", "S": "N",
     "E": "W", "W": "E",
@@ -34,6 +35,8 @@ OPPOSITE_ANGLE = {
     "NW": "SE", "SE": "NW",
     "NNE": "SSW", "SSW": "NNE",
     "NNW": "SSE", "SSE": "NNW",
+    "NEE": "SWW", "SWW": "NEE",
+    "SEE": "NWW", "NWW": "SEE",
     "ENE": "WSW", "WSW": "ENE",
     "ESE": "WNW", "WNW": "ESE",
 }
@@ -69,37 +72,70 @@ def _normalize_mode(tm) -> str:
     return s if s in ("TRAIN", "CABLE_CAR", "BOAT", "AIRPLANE") else "TRAIN"
 
 
-def _load_msgpack_dir(dir_path: str) -> list[dict]:
-    out = []
-    if not os.path.isdir(dir_path):
-        return out
+def _load_msgpack_dir_strict(dir_path: str) -> dict:
+    """
+    Read all MessagePack records under `dir_path`, recording read/decode failures explicitly
+    so input corruption or missing directories are never silently mistaken for empty data.
+    """
+    result = {
+        "dirPath": dir_path,
+        "exists": os.path.isdir(dir_path),
+        "files": 0,
+        "records": [],
+        "readErrors": [],
+        "decodeErrors": [],
+    }
+    if not result["exists"]:
+        return result
     for r, _, fs in os.walk(dir_path):
         for fn in sorted(fs):
             p = os.path.join(r, fn)
+            result["files"] += 1
             try:
-                obj = eo.mp_decode(open(p, "rb").read())
-                if isinstance(obj, dict):
-                    out.append(obj)
-            except Exception:
-                pass
-    return out
+                with open(p, "rb") as f:
+                    raw = f.read()
+            except Exception as exc:
+                result["readErrors"].append(f"{p}: {exc}")
+                continue
+            try:
+                obj = eo.mp_decode(raw)
+                if not isinstance(obj, dict):
+                    result["decodeErrors"].append(f"{p}: expected msgpack map, got {type(obj).__name__}")
+                else:
+                    result["records"].append(obj)
+            except Exception as exc:
+                result["decodeErrors"].append(f"{p}: {exc}")
+    return result
 
 
-def _can_continue_angle(in_ang: str, out_ang: str, allow_turnback: bool = False) -> bool:
+def _load_msgpack_dir(dir_path: str) -> list[dict]:
+    return _load_msgpack_dir_strict(dir_path)["records"]
+
+
+def _can_continue_angle(
+    in_ang: str,
+    out_ang: str,
+    *,
+    allow_turnback: bool = False,
+    same_edge_reversal: bool = False,
+    strict: bool = False,
+) -> bool:
     """
     In MTR 4, a rail segment enters node N along tangent angle `in_ang` (its angle at N)
-    and can smoothly continue onto an outgoing rail at N whose angle at N is OPPOSITE_ANGLE[in_ang].
-    When `allow_turnback` is True (turnback rail), reversal onto the same angle is permitted.
-    If angle metadata is empty/unknown, fall back to permissive traversal.
+    and continues smoothly onto another outgoing rail at N whose angle at N is OPPOSITE_ANGLE[in_ang].
+    When `allow_turnback` is True on a `canTurnBack` rail, MTR 4 permits reversing back onto the
+    same edge (`same_edge_reversal=True`, `out_ang == in_ang`).
+    In `strict` mode (precomputed path verification), missing/unknown angles are rejected rather
+    than permissively accepted.
     """
     if not in_ang or not out_ang:
-        return True
+        return not strict
     opp = OPPOSITE_ANGLE.get(in_ang)
     if opp is None:
+        return not strict
+    if out_ang == opp and not same_edge_reversal:
         return True
-    if out_ang == opp:
-        return True
-    if allow_turnback and out_ang == in_ang:
+    if allow_turnback and same_edge_reversal and out_ang == in_ang:
         return True
     return False
 
@@ -115,7 +151,8 @@ def _find_directed_path(
     Direction- and tangent-angle-aware Dijkstra from `start_pf` to `end_pf` on the physical rail graph.
     - Never merges distinct (x, y, z) nodes (grade separations stay strictly isolated).
     - Respects directional speed limits (`allowUV` / `allowVU`).
-    - Enforces MTR 4 16-compass tangent continuity at every turnout/switch unless `canTurnBack` is set.
+    - Enforces MTR 4 16-compass tangent continuity at every turnout/switch; reversal is permitted
+      only back along a `canTurnBack` rail (matching MTR 4's real pathfinder behavior).
     Returns `(steps, total_length)` where `steps = [{"edgeId": ..., "dir": "uv"|"vu"}, ...]`, or None.
     """
     if not start_pf or not end_pf:
@@ -128,20 +165,19 @@ def _find_directed_path(
         return ([], 0.0)
 
     se = edge_by_id[start_eid]
-    ee = edge_by_id[end_eid]
-    # State: (node_id, arrive_angle_at_node, prev_edge_can_turnback)
-    dist_map: dict[tuple[str, str, bool], float] = {}
-    prev_map: dict[tuple[str, str, bool], tuple[tuple[str, str, bool] | None, str, str, float]] = {}
-    pq: list[tuple[float, str, str, bool]] = []
+    # State: (node_id, arrive_angle_at_node, prev_edge_id_if_turnback_else_empty)
+    dist_map: dict[tuple[str, str, str], float] = {}
+    prev_map: dict[tuple[str, str, str], tuple[tuple[str, str, str] | None, str, str, float]] = {}
+    pq: list[tuple[float, str, str, str]] = []
 
     # Train can depart start platform in whichever direction(s) the platform rail allows
     if se["allowUV"]:
-        st = (se["v"], se["angV"], bool(se["flags"]["canTurnBack"]))
+        st = (se["v"], se["angV"], start_eid if se["flags"]["canTurnBack"] else "")
         dist_map[st] = 0.0
         prev_map[st] = (None, start_eid, "uv", 0.0)
         heapq.heappush(pq, (0.0, st[0], st[1], st[2]))
     if se["allowVU"]:
-        st = (se["u"], se["angU"], bool(se["flags"]["canTurnBack"]))
+        st = (se["u"], se["angU"], start_eid if se["flags"]["canTurnBack"] else "")
         dist_map[st] = 0.0
         prev_map[st] = (None, start_eid, "vu", 0.0)
         heapq.heappush(pq, (0.0, st[0], st[1], st[2]))
@@ -151,11 +187,15 @@ def _find_directed_path(
     visited = set()
 
     while pq:
-        cost, cur_node, in_ang, prev_tb = heapq.heappop(pq)
-        st = (cur_node, in_ang, prev_tb)
+        cost, cur_node, in_ang, prev_tb_eid = heapq.heappop(pq)
+        st = (cur_node, in_ang, prev_tb_eid)
         if st in visited:
             continue
         visited.add(st)
+
+        # Look up the previous edge ID so we can detect same-edge reversal cleanly
+        prev_rec = prev_map.get(st)
+        prev_eid = prev_rec[1] if prev_rec else ""
 
         for out in adj_by_node.get(cur_node, ()):
             eid = out["edgeId"]
@@ -163,7 +203,15 @@ def _find_directed_path(
                 continue
             if not out["allowed"]:
                 continue
-            if not _can_continue_angle(in_ang, out["startAng"], allow_turnback=prev_tb):
+            same_edge = (eid == prev_eid)
+            can_tb = bool(prev_tb_eid) and (eid == prev_tb_eid)
+            if not _can_continue_angle(
+                in_ang,
+                out["startAng"],
+                allow_turnback=can_tb,
+                same_edge_reversal=same_edge,
+                strict=False,
+            ):
                 continue
 
             next_cost = cost + out["length"]
@@ -172,7 +220,7 @@ def _find_directed_path(
                 goal_step = (eid, out["dir"], out["length"])
                 break
 
-            nst = (out["toNode"], out["endAng"], out["canTurnBack"])
+            nst = (out["toNode"], out["endAng"], eid if out["canTurnBack"] else "")
             if next_cost < dist_map.get(nst, float("inf")):
                 dist_map[nst] = next_cost
                 prev_map[nst] = (st, eid, out["dir"], out["length"])
@@ -202,57 +250,196 @@ def _find_directed_path(
 def _match_precomputed_segment_to_edge(
     seg: dict,
     edges_by_pair: dict[tuple[tuple[int, int, int], tuple[int, int, int]], list[dict]],
-) -> tuple[str, str, float] | None:
-    """Match a single MTR4 precomputed path segment to a physical edge ID and direction ('uv' | 'vu')."""
+    expected_mode: str | None = None,
+) -> dict | None:
+    """
+    Strictly validate and match a single MTR4 precomputed path segment against the current physical rail graph.
+    Verifies:
+      - Exact 3D start/end coordinates (p1 != p2)
+      - Required segment attributes (`startAngle`, `endAngle`, `shape`) are present (no guesswork on missing metadata)
+      - Directional traversability (`allowUV` / `allowVU` > 0)
+      - Exact tangent angles (`angU`/`angV`), rail shape, verticalRadius (when present), and transport mode
+      - Unambiguous match: rejects if 0 or >=2 physical edges match identical criteria.
+    """
+    if not isinstance(seg, dict):
+        return None
     sp = seg.get("startPosition")
     ep = seg.get("endPosition")
     if not isinstance(sp, dict) or not isinstance(ep, dict):
+        return None
+    if not all(k in sp for k in ("x", "y", "z")) or not all(k in ep for k in ("x", "y", "z")):
         return None
     p1 = _pos_tuple(sp)
     p2 = _pos_tuple(ep)
     if p1 == p2:
         return None
+
+    s_ang = str(seg.get("startAngle") or "").strip()
+    e_ang = str(seg.get("endAngle") or "").strip()
+    shape = str(seg.get("shape") or "").strip()
+    if not s_ang or not e_ang or not shape:
+        return None
+    if s_ang not in OPPOSITE_ANGLE or e_ang not in OPPOSITE_ANGLE:
+        return None
+
+    has_vrad = "verticalRadius" in seg and seg.get("verticalRadius") is not None
+    seg_vrad = float(seg.get("verticalRadius", 0.0)) if has_vrad else 0.0
+
     canon = (p1, p2) if p1 <= p2 else (p2, p1)
     cands = edges_by_pair.get(canon)
     if not cands:
         return None
     direction = "uv" if p1 <= p2 else "vu"
-    s_ang = str(seg.get("startAngle") or "")
-    e_ang = str(seg.get("endAngle") or "")
-    if len(cands) == 1:
-        ed = cands[0]
-        return (ed["id"], direction, ed["length"])
-    # Disambiguate parallel rails sharing the exact same endpoints using angles & shape
-    shape = str(seg.get("shape") or "")
+
+    matched = []
     for ed in cands:
+        if expected_mode and ed["mode"] != expected_mode:
+            continue
+        allowed = ed["allowUV"] if direction == "uv" else ed["allowVU"]
+        if not allowed:
+            continue
         eu_ang = ed["angU"] if direction == "uv" else ed["angV"]
         ev_ang = ed["angV"] if direction == "uv" else ed["angU"]
-        if (not s_ang or eu_ang == s_ang) and (not e_ang or ev_ang == e_ang):
-            if not shape or ed["shape"] == shape:
-                return (ed["id"], direction, ed["length"])
-    ed = cands[0]
-    return (ed["id"], direction, ed["length"])
+        if eu_ang != s_ang or ev_ang != e_ang:
+            continue
+        if ed["shape"] != shape:
+            continue
+        if has_vrad and abs(seg_vrad - float(ed.get("verticalRadius", 0.0))) > 0.05:
+            continue
+        matched.append(ed)
+
+    # Reject missing or ambiguous (multiple indistinguishable parallel rails) matches
+    if len(matched) != 1:
+        return None
+
+    ed = matched[0]
+    return {
+        "edgeId": ed["id"],
+        "dir": direction,
+        "length": ed["length"],
+        "p1": p1,
+        "p2": p2,
+        "uNode": node_id_for(p1),
+        "vNode": node_id_for(p2),
+        "startAng": s_ang,
+        "endAng": e_ang,
+        "edge": ed,
+    }
+
+
+def _validate_precomputed_chain(
+    raw_segs: list[dict],
+    edges_by_pair: dict[tuple[tuple[int, int, int], tuple[int, int, int]], list[dict]],
+    edge_by_id: dict[str, dict],
+    *,
+    expected_mode: str | None = None,
+    start_anchor: dict | None = None,
+    end_anchor: dict | None = None,
+) -> tuple[list[dict], float] | None:
+    """
+    Validate an entire MTR4 precomputed segment sequence (`depot.path` hop or siding pullOut/pullIn):
+      1. Every segment matches a unique, currently traversable physical edge (coords, angles, shape, speed > 0).
+      2. Consecutive segments share exact 3D endpoints (`prev.p2 == cur.p1`) with valid MTR4 tangent
+         angle continuity or valid same-edge turnback (`flags.canTurnBack == True`).
+      3. Optional `start_anchor` (platform/siding dict) aligns with the chain start node & departure angle.
+      4. Optional `end_anchor` (platform/siding dict) aligns with the chain end edge/node.
+    Returns `(steps, total_length)` if completely valid, or `None` if any check fails.
+    """
+    if not raw_segs:
+        return None
+
+    matched_segs = []
+    for seg in raw_segs:
+        m = _match_precomputed_segment_to_edge(seg, edges_by_pair, expected_mode=expected_mode)
+        if m is None:
+            return None
+        matched_segs.append(m)
+
+    # Verify start anchor alignment (platform or siding)
+    if start_anchor is not None:
+        first = matched_segs[0]
+        sa_nodes = {start_anchor["u"], start_anchor["v"]}
+        if first["uNode"] not in sa_nodes:
+            return None
+        sa_eid = start_anchor.get("edgeId")
+        if sa_eid and sa_eid in edge_by_id and first["edgeId"] != sa_eid:
+            sa_ed = edge_by_id[sa_eid]
+            # Leaving start platform/siding out of `first["uNode"]` must smoothly continue its tangent angle
+            sa_exit_ang = sa_ed["angU"] if first["uNode"] == sa_ed["u"] else sa_ed["angV"]
+            if not _can_continue_angle(sa_exit_ang, first["startAng"], allow_turnback=False, same_edge_reversal=False, strict=True):
+                return None
+
+    # Verify end anchor alignment (platform or siding)
+    if end_anchor is not None:
+        last = matched_segs[-1]
+        ea_eid = end_anchor.get("edgeId")
+        if ea_eid:
+            if last["edgeId"] != ea_eid:
+                return None
+        else:
+            ea_nodes = {end_anchor["u"], end_anchor["v"]}
+            if last["vNode"] not in ea_nodes:
+                return None
+
+    # Verify consecutive node & tangent angle continuity across the whole chain
+    for i in range(1, len(matched_segs)):
+        prev = matched_segs[i - 1]
+        cur = matched_segs[i]
+        if prev["p2"] != cur["p1"]:
+            return None
+        same_edge = (prev["edgeId"] == cur["edgeId"])
+        if same_edge:
+            # Reversal along the same rail is valid only if reversing direction on a canTurnBack rail
+            if prev["dir"] == cur["dir"]:
+                return None
+            if not prev["edge"]["flags"]["canTurnBack"]:
+                return None
+            if not _can_continue_angle(
+                prev["endAng"],
+                cur["startAng"],
+                allow_turnback=True,
+                same_edge_reversal=True,
+                strict=True,
+            ):
+                return None
+        else:
+            if not _can_continue_angle(
+                prev["endAng"],
+                cur["startAng"],
+                allow_turnback=False,
+                same_edge_reversal=False,
+                strict=True,
+            ):
+                return None
+
+    steps = [{"edgeId": m["edgeId"], "dir": m["dir"]} for m in matched_segs]
+    total_len = round(sum(m["length"] for m in matched_segs), 2)
+    return (steps, total_len)
 
 
 def _extract_siding_path(
     raw_segs: list[dict],
     edges_by_pair: dict[tuple[tuple[int, int, int], tuple[int, int, int]], list[dict]],
+    edge_by_id: dict[str, dict],
+    *,
+    siding_anchor: dict,
+    is_pull_out: bool,
+    mode: str,
 ) -> dict:
     if not raw_segs:
         return {"source": "none", "length": 0.0, "steps": []}
-    steps = []
-    total_len = 0.0
-    matched_all = True
-    for seg in raw_segs:
-        m = _match_precomputed_segment_to_edge(seg, edges_by_pair)
-        if m is None:
-            matched_all = False
-            continue
-        eid, d, elen = m
-        steps.append({"edgeId": eid, "dir": d})
-        total_len += elen
-    source = "siding_precomputed" if (steps and matched_all) else ("siding_partial" if steps else "unresolved")
-    return {"source": source, "length": round(total_len, 2), "steps": steps}
+    validated = _validate_precomputed_chain(
+        raw_segs,
+        edges_by_pair,
+        edge_by_id,
+        expected_mode=mode,
+        start_anchor=siding_anchor if is_pull_out else None,
+        end_anchor=None if is_pull_out else siding_anchor,
+    )
+    if validated is None:
+        return {"source": "unresolved", "length": 0.0, "steps": []}
+    steps, total_len = validated
+    return {"source": "siding_precomputed", "length": total_len, "steps": steps}
 
 
 def build_network_from_records(
@@ -438,10 +625,12 @@ def build_network_from_records(
         cands = edges_by_pair.get(canon)
         if not cands:
             return None
-        for ed in cands:
-            if ed["flags"].get(prefer_flag):
-                return ed["id"]
-        return cands[0]["id"]
+        flagged = [ed for ed in cands if ed["flags"].get(prefer_flag)]
+        if len(flagged) == 1:
+            return flagged[0]["id"]
+        if len(flagged) > 1:
+            return None
+        return cands[0]["id"] if len(cands) == 1 else None
 
     # 3. Platforms (persistent hex ID, station link, exact endpoints & rail edge)
     platforms: list[dict] = []
@@ -532,8 +721,24 @@ def build_network_from_records(
         acc = round(max(0.0, float(d.get("acceleration", 0.0) or 0.0) * 1e6), 2)
         dec = round(max(0.0, float(d.get("deceleration", 0.0) or 0.0) * 1e6), 2)
 
-        pull_out = _extract_siding_path(d.get("pathSidingToMainRoute") or [], edges_by_pair)
-        pull_in = _extract_siding_path(d.get("pathMainRouteToSiding") or [], edges_by_pair)
+        sd_mode = _normalize_mode(d.get("transportMode"))
+        siding_anchor = {"u": u_id, "v": v_id, "edgeId": eid}
+        pull_out = _extract_siding_path(
+            d.get("pathSidingToMainRoute") or [],
+            edges_by_pair,
+            edge_by_id,
+            siding_anchor=siding_anchor,
+            is_pull_out=True,
+            mode=sd_mode,
+        )
+        pull_in = _extract_siding_path(
+            d.get("pathMainRouteToSiding") or [],
+            edges_by_pair,
+            edge_by_id,
+            siding_anchor=siding_anchor,
+            is_pull_out=False,
+            mode=sd_mode,
+        )
         for stp in pull_out["steps"]:
             eobj = edge_by_id.get(stp["edgeId"])
             if eobj and sid_hex not in eobj["usedBySidingPullOutIds"]:
@@ -551,7 +756,7 @@ def build_network_from_records(
             "id": sid_hex,
             "name": str(d.get("name", "")),
             "depotId": dep_id,
-            "mode": _normalize_mode(d.get("transportMode")),
+            "mode": sd_mode,
             "length": sd_len,
             "maxVehicles": int(d.get("maxVehicles", 0) or 0),
             "carCount": len(vcars),
@@ -565,11 +770,13 @@ def build_network_from_records(
             "pullIn": pull_in,
         })
 
-    # 6. Pre-index MTR4 depot precomputed paths -> per-depot and global (from_pf, to_pf) -> (steps, length)
+    # 6. Pre-index MTR4 depot precomputed paths -> per-depot (from_pf, to_pf) -> (steps, length)
+    #    Every hop is strictly validated (coords, angles, shape, speed > 0, continuity, turnback, start/end platform alignment).
     raw_route_pids: dict[str, list[str]] = {}
     for d in raw_routes:
         rid = hex_id(d.get("id", 0))
-        pids = [hex_id(pd.get("platformId", 0)) for pd in (d.get("routePlatformData") or []) if hex_id(pd.get("platformId", 0)) in platform_by_id]
+        # Preserve raw platform order including any missing IDs so depot path starting platform does not shift!
+        pids = [hex_id(pd.get("platformId", 0)) for pd in (d.get("routePlatformData") or [])]
         raw_route_pids[rid] = pids
 
     depot_pair_paths: dict[str, dict[tuple[str, str], tuple[list[dict], float]]] = {}
@@ -583,40 +790,40 @@ def build_network_from_records(
         first_pids = raw_route_pids.get(rids[0]) or []
         if not first_pids:
             continue
-        prev_pf = first_pids[0]
-        cur_steps: list[dict] = []
-        cur_len = 0.0
-        cur_ok = True
+        prev_pf: str | None = first_pids[0] if first_pids[0] in platform_by_id else None
+        cur_raw_segs: list[dict] = []
         pair_map: dict[tuple[str, str], tuple[list[dict], float]] = {}
 
         for seg in dpath:
-            m = _match_precomputed_segment_to_edge(seg, edges_by_pair)
+            cur_raw_segs.append(seg)
             pf_raw = seg.get("savedRailBaseId", 0)
             pf_hex = hex_id(pf_raw) if pf_raw else None
-            if m is None:
-                cur_ok = False
-            else:
-                eid, direction, elen = m
-                cur_steps.append({"edgeId": eid, "dir": direction})
-                cur_len += elen
 
-            if pf_hex and pf_hex in platform_by_id:
-                if cur_ok and cur_steps:
+            if pf_hex:
+                if prev_pf and prev_pf in platform_by_id and pf_hex in platform_by_id:
                     # Only record when starting from a distinct platform (or circular self-loop with >1 edge)
-                    if prev_pf != pf_hex or len(cur_steps) > 1:
-                        key = (prev_pf, pf_hex)
-                        if key not in pair_map:
-                            pair_map[key] = (list(cur_steps), round(cur_len, 2))
-                prev_pf = pf_hex
-                cur_steps = []
-                cur_len = 0.0
-                cur_ok = True
+                    if prev_pf != pf_hex or len(cur_raw_segs) > 1:
+                        validated = _validate_precomputed_chain(
+                            cur_raw_segs,
+                            edges_by_pair,
+                            edge_by_id,
+                            expected_mode=dep["mode"],
+                            start_anchor=platform_by_id[prev_pf],
+                            end_anchor=platform_by_id[pf_hex],
+                        )
+                        if validated is not None:
+                            key = (prev_pf, pf_hex)
+                            if key not in pair_map:
+                                pair_map[key] = validated
+                prev_pf = pf_hex if pf_hex in platform_by_id else None
+                cur_raw_segs = []
 
         depot_pair_paths[did] = pair_map
 
-    # 7. Routes (all routes including hidden/deadhead, with precomputed vs estimated hop attribution)
+    # 7. Routes (all routes including hidden/deadhead; preserves original platform order including missing platforms)
     routes: list[dict] = []
     source_counts = {"depot_precomputed": 0, "mixed": 0, "estimated": 0, "unresolved": 0}
+    missing_platform_refs = 0
 
     for d in sorted(raw_routes, key=lambda x: (str(x.get("name", "")), hex_id(x.get("id", 0)))):
         rid = hex_id(d.get("id", 0))
@@ -627,19 +834,27 @@ def build_network_from_records(
         for idx_p, pd in enumerate(d.get("routePlatformData") or []):
             pid = hex_id(pd.get("platformId", 0))
             pf = platform_by_id.get(pid)
-            if not pf:
+            if pf is None:
+                missing_platform_refs += 1
+                pf_entries.append({
+                    "index": idx_p,
+                    "platformId": pid,
+                    "stationId": None,
+                    "customDestination": str(pd.get("customDestination") or ""),
+                    "missing": True,
+                })
                 continue
             pf_entries.append({
-                "index": len(pf_entries),
+                "index": idx_p,
                 "platformId": pid,
                 "stationId": pf["stationId"],
                 "customDestination": str(pd.get("customDestination") or ""),
+                "missing": False,
             })
             if rid not in pf["routeIds"]:
                 pf["routeIds"].append(rid)
 
-        # Build consecutive hop pairs (including closing hop for circular routes whose
-        # platform list does not already repeat the starting platform at the end)
+        # Build consecutive hop pairs (preserving exact original order; never bridge across missing platforms)
         hop_pairs: list[tuple[int, int]] = [(i, i + 1) for i in range(len(pf_entries) - 1)]
         if (
             circular in ("CLOCKWISE", "ANTICLOCKWISE")
@@ -662,16 +877,36 @@ def build_network_from_records(
             if rid not in eobj["usedByRouteIds"]:
                 eobj["usedByRouteIds"].append(rid)
 
-        if pf_entries:
+        if pf_entries and not pf_entries[0]["missing"]:
             mark_edge(platform_by_id[pf_entries[0]["platformId"]].get("edgeId"))
 
         hop_sources = set()
         for i_from, i_to in hop_pairs:
-            p_from = pf_entries[i_from]["platformId"]
-            p_to = pf_entries[i_to]["platformId"]
+            ent_from = pf_entries[i_from]
+            ent_to = pf_entries[i_to]
+            p_from = ent_from["platformId"]
+            p_to = ent_to["platformId"]
+
+            if ent_from["missing"] or ent_to["missing"]:
+                # Never fabricate or skip across a missing platform reference
+                hop_sources.add("unresolved")
+                if not ent_to["missing"]:
+                    mark_edge(platform_by_id[p_to].get("edgeId"))
+                hops.append({
+                    "fromPlatformIndex": i_from,
+                    "toPlatformIndex": i_to,
+                    "fromPlatformId": p_from,
+                    "toPlatformId": p_to,
+                    "source": "unresolved",
+                    "unresolvedReason": "missing_platform",
+                    "length": 0.0,
+                    "steps": [],
+                })
+                continue
+
             key = (p_from, p_to)
 
-            # 1) Use precomputed path strictly from a depot assigned to this route
+            # 1) Use strictly validated precomputed path from a depot assigned to this route
             pre = None
             for did in dep_ids:
                 pre = depot_pair_paths.get(did, {}).get(key)
@@ -697,7 +932,7 @@ def build_network_from_records(
                 mark_edge(stp["edgeId"])
             mark_edge(platform_by_id[p_to].get("edgeId"))
 
-            hops.append({
+            hop_obj = {
                 "fromPlatformIndex": i_from,
                 "toPlatformIndex": i_to,
                 "fromPlatformId": p_from,
@@ -705,7 +940,10 @@ def build_network_from_records(
                 "source": src,
                 "length": hlen,
                 "steps": steps,
-            })
+            }
+            if src == "unresolved":
+                hop_obj["unresolvedReason"] = "no_valid_path"
+            hops.append(hop_obj)
 
         if not hops:
             route_path_source = "unresolved"
@@ -757,6 +995,7 @@ def build_network_from_records(
             "routesMixed": source_counts["mixed"],
             "routesEstimated": source_counts["estimated"],
             "routesUnresolved": source_counts["unresolved"],
+            "missingPlatformRefs": missing_platform_refs,
         },
         "nodes": nodes,
         "edges": edges,
@@ -768,44 +1007,119 @@ def build_network_from_records(
     }
 
 
+def load_world_mtr_records(world_dir: str, *, allow_empty_world: bool = False, ignore_corrupt: bool = False) -> dict:
+    """
+    Load all 6 MTR 4 record directories from `world_dir` with strict failure detection so
+    missing input directories or corrupt files never overwrite an existing healthy network.json.
+    """
+    if not os.path.isdir(world_dir):
+        raise RuntimeError(f"World directory does not exist: {world_dir}")
+
+    mtr_base = os.path.join(world_dir, "mtr", "minecraft", "overworld")
+    if not os.path.isdir(mtr_base):
+        alt = os.path.join(world_dir, "mtr", "overworld")
+        if os.path.isdir(alt):
+            mtr_base = alt
+        else:
+            raise RuntimeError(
+                f"MTR4 data directory not found under world ({mtr_base} or {alt}). "
+                "Verify --world points to a valid Minecraft world directory."
+            )
+
+    categories = ("stations", "platforms", "rails", "sidings", "depots", "routes")
+    loaded = {cat: _load_msgpack_dir_strict(os.path.join(mtr_base, cat)) for cat in categories}
+
+    existing_dirs = [cat for cat in categories if loaded[cat]["exists"]]
+    if not existing_dirs and not allow_empty_world:
+        raise RuntimeError(
+            f"No MTR4 entity subdirectories ({', '.join(categories)}) exist under {mtr_base}. "
+            "Pass --allow-empty-world if an intentionally empty MTR world is expected."
+        )
+
+    read_errors = [err for cat in categories for err in loaded[cat]["readErrors"]]
+    decode_errors = [err for cat in categories for err in loaded[cat]["decodeErrors"]]
+    total_files = sum(loaded[cat]["files"] for cat in categories)
+
+    if (read_errors or decode_errors) and not ignore_corrupt:
+        sample = (read_errors + decode_errors)[:5]
+        raise RuntimeError(
+            f"Aborted network extraction due to input errors "
+            f"(readErrors={len(read_errors)}, decodeErrors={len(decode_errors)}, totalFiles={total_files}). "
+            f"Sample: {'; '.join(sample)}"
+        )
+
+    return {
+        "mtrBase": mtr_base,
+        "totalFiles": total_files,
+        "readErrorCount": len(read_errors),
+        "decodeErrorCount": len(decode_errors),
+        "missingDirs": [cat for cat in categories if not loaded[cat]["exists"]],
+        "records": {cat: loaded[cat]["records"] for cat in categories},
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="Extract MTR 4 physical rail network graph to dist/data/network.json")
     ap.add_argument("--world", required=True)
     ap.add_argument("--output", required=True)
+    ap.add_argument("--allow-empty-world", action="store_true", help="Allow extracting a world with no MTR subdirectories")
+    ap.add_argument("--ignore-corrupt", action="store_true", help="Skip unreadable/corrupt msgpack files instead of aborting")
     args = ap.parse_args()
 
     t0 = time.monotonic()
-    mtr_base = os.path.join(args.world, "mtr", "minecraft", "overworld")
-    if not os.path.isdir(mtr_base):
-        mtr_base = os.path.join(args.world, "mtr", "overworld")
+    try:
+        bundle = load_world_mtr_records(
+            args.world,
+            allow_empty_world=args.allow_empty_world,
+            ignore_corrupt=args.ignore_corrupt,
+        )
+    except Exception as exc:
+        print(f"[extract_network] ERROR: {exc}", file=sys.stderr, flush=True)
+        sys.exit(2)
 
-    raw_stations = _load_msgpack_dir(os.path.join(mtr_base, "stations"))
-    raw_platforms = _load_msgpack_dir(os.path.join(mtr_base, "platforms"))
-    raw_rails = _load_msgpack_dir(os.path.join(mtr_base, "rails"))
-    raw_sidings = _load_msgpack_dir(os.path.join(mtr_base, "sidings"))
-    raw_depots = _load_msgpack_dir(os.path.join(mtr_base, "depots"))
-    raw_routes = _load_msgpack_dir(os.path.join(mtr_base, "routes"))
-
+    recs = bundle["records"]
     payload = build_network_from_records(
-        raw_stations, raw_platforms, raw_rails, raw_sidings, raw_depots, raw_routes
+        recs["stations"],
+        recs["platforms"],
+        recs["rails"],
+        recs["sidings"],
+        recs["depots"],
+        recs["routes"],
     )
 
     out_dir = os.path.join(args.output, "data")
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, "network.json")
-    with open(out_path + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-    os.replace(out_path + ".tmp", out_path)
+    tmp_path = out_path + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp_path, out_path)
+    except Exception as exc:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        print(f"[extract_network] ERROR writing {out_path}: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
 
     size_kb = os.path.getsize(out_path) / 1024.0
     st = payload["stats"]
     dt = time.monotonic() - t0
+    warn_str = ""
+    if bundle["readErrorCount"] or bundle["decodeErrorCount"] or bundle["missingDirs"]:
+        warn_str = (
+            f" | readErrors={bundle['readErrorCount']}, decodeErrors={bundle['decodeErrorCount']}, "
+            f"missingDirs={bundle['missingDirs']}"
+        )
     print(
         f"[extract_network] Done in {dt:.2f}s -> {out_path} ({size_kb:.1f} KiB) | "
         f"nodes={st['nodes']}, edges={st['edges']}, platforms={st['platforms']}, "
         f"sidings={st['sidings']}, depots={st['depots']}, routes={st['routes']} "
         f"(precomputed={st['routesPrecomputed']}, mixed={st['routesMixed']}, "
-        f"estimated={st['routesEstimated']}, unresolved={st['routesUnresolved']})",
+        f"estimated={st['routesEstimated']}, unresolved={st['routesUnresolved']}, "
+        f"missingPfRefs={st['missingPlatformRefs']}){warn_str}",
         flush=True,
     )
 

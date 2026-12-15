@@ -8,9 +8,10 @@
  */
 
 import {
+  DEFAULT_LIVE_STALE_MS,
   computeLiveSnapshotAnchor,
   TrainVisualSmoother,
-} from './routing/live-sync.js?v=1';
+} from './routing/live-sync.js?v=2';
 import { RailMap3D } from './view3d.js?v=38';
 import {
   prepareLiveSchedules,
@@ -78,7 +79,7 @@ const routeFilter = document.getElementById('route-filter');
 const routeList = document.getElementById('route-list');
 
 const CELL_SIZE = 1024;
-const LIVE_STALE_MS = 90_000;
+const LIVE_STALE_MS = DEFAULT_LIVE_STALE_MS;
 
 function getMaxCacheTiles() {
   // Viewport-proportional 2D tile cache cap (48..128 tiles = 48..128 MiB decoded RGBA max, mobile-friendly)
@@ -724,7 +725,7 @@ function sampleRouteAtDist(rt, targetDist) {
 }
 
 function getLiveAgeMs(nowPerf = performance.now()) {
-  if (!liveSnapshot || !liveSnapshot.ok) return Infinity;
+  if (!liveSnapshot || !liveSnapshot.ok || !Number.isFinite(liveBaseOffsetMs)) return Infinity;
   return liveBaseOffsetMs + Math.max(0, nowPerf - liveFetchedPerf);
 }
 
@@ -947,10 +948,13 @@ async function pollLiveMtr() {
       liveBaseOffsetMs = anchor.baseOffsetMs;
       liveAnchorServerTime = anchor.serverTime;
       precomputeLiveSchedule(data);
-      if (!data?.ok) trainVisualSmoother.clear();
     }
 
     const fresh = isLiveFresh(nowPerf);
+    if (!fresh) {
+      trainVisualSmoother.clear();
+      liveTrainsCache = [];
+    }
     ctx.font = 'bold 11px system-ui, sans-serif';
     livePlayersCache = fresh
       ? (data.players || []).map((p) => ({
@@ -966,7 +970,7 @@ async function pollLiveMtr() {
         liveTrainsCache = trs;
         liveBadge.textContent = `● LIVE 列車:${trs.length} 人:${livePlayersCache.length}`;
         liveBadge.classList.remove('hidden', 'stale');
-      } else if (data.ok && Number.isFinite(data.fetchedAt)) {
+      } else if (data.ok) {
         liveMarkedStale = true;
         liveTrainsCache = [];
         liveBadge.textContent = '○ LIVE 停止中';

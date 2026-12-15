@@ -16,10 +16,18 @@ import {
   verifySession,
 } from '../worker/src/auth.ts';
 import workerHandler from '../worker/src/index.ts';
-import { checkMissingOptionalLayers, collectManifestFiles, validateDistDir } from '../generator/sync_r2.mjs';
+import {
+  checkMissingOptionalLayers,
+  checkNetworkShrinkage,
+  collectManifestFiles,
+  validateDistDir,
+  validateNetworkData,
+} from '../generator/sync_r2.mjs';
 import { RailMap3D } from '../worker/public/view3d.js';
 import {
+  DEFAULT_LIVE_STALE_MS,
   computeLiveSnapshotAnchor,
+  evaluateLiveFreshness,
   TrainVisualSmoother,
 } from '../worker/public/routing/live-sync.js';
 import {
@@ -36,6 +44,7 @@ import {
   buildMapUrl,
   cleanRouteName,
   extractCompanyNetwork,
+  fetchLive,
   fetchNetwork,
   fmtPlatform,
   getStationDepartures,
@@ -1254,8 +1263,13 @@ def pf(pid, name, p1, p2):
 def st(sid, name, x1, z1, x2, z2):
     return {"id": sid, "name": name, "color": 0x0088FF, "position1": pt(x1, 0, z1), "position2": pt(x2, 255, z2), "transportMode": "TRAIN"}
 
-def seg(p1, p2, saved_id=0):
-    return {"startPosition": pt(*p1), "endPosition": pt(*p2), "savedRailBaseId": saved_id}
+def seg(p1, p2, saved_id=0, sa="W", ea="E", shape="QUADRATIC", vrad=0.0):
+    return {
+        "startPosition": pt(*p1), "endPosition": pt(*p2),
+        "savedRailBaseId": saved_id,
+        "startAngle": sa, "endAngle": ea,
+        "shape": shape, "verticalRadius": vrad,
+    }
 
 # --- Topology layout ---
 # Track 1 (z=0, y=64): P1 (0..20) -> [20..50] (shared trunk) -> turnout at (50,64,0)
@@ -1401,12 +1415,12 @@ depots = [
         "position1": pt(-90, 0, 75), "position2": pt(-70, 255, 95),
         "routeIds": [211], "lastGeneratedStatus": "SUCCESSFUL",
         "path": [
-            # Hop 1 (C1 -> C2): valid physical segments
-            seg((10,64,80), (20,64,80), 0),
-            seg((20,64,80), (30,64,80), 112),
+            # Hop 1 (C1 -> C2): valid physical segments (loop uses E->W)
+            seg((10,64,80), (20,64,80), 0, "E", "W"),
+            seg((20,64,80), (30,64,80), 112, "E", "W"),
             # Hop 2 (C2 -> C3): stale/missing rail segment -> must fall back to estimated!
-            seg((30,64,80), (999,64,999), 0),
-            seg((30,64,90), (20,64,90), 113),
+            seg((30,64,80), (999,64,999), 0, "E", "W"),
+            seg((30,64,90), (20,64,90), 113, "W", "E"),
         ],
     },
 ]
@@ -1417,8 +1431,8 @@ sidings = [
         "position1": pt(-40,64,0), "position2": pt(-20,64,0),
         "railLength": 20.0, "maxVehicles": 2, "acceleration": 0.000001, "deceleration": 0.000001,
         "vehicleCars": [{"length": 20}, {"length": 20}],
-        "pathSidingToMainRoute": [seg((-20,64,0), (0,64,0), 0), seg((0,64,0), (20,64,0), 101)],
-        "pathMainRouteToSiding": [seg((0,64,0), (-20,64,0), 0), seg((-20,64,0), (-40,64,0), 401)],
+        "pathSidingToMainRoute": [seg((-20,64,0), (0,64,0), 0, "W", "E"), seg((0,64,0), (20,64,0), 101, "W", "E")],
+        "pathMainRouteToSiding": [seg((0,64,0), (-20,64,0), 0, "E", "W"), seg((-20,64,0), (-40,64,0), 401, "E", "W")],
     },
 ]
 
@@ -1661,4 +1675,499 @@ test('R2 sync validation & SDK fetchNetwork for data/network.json', async () => 
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('N-01: precomputed path strict verification rejects stale one-way, angle/shape/attr mismatch, gaps, illegal reversals, ambiguity, and bad anchors', () => {
+  const pyScript = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'generator'))})
+from extract_network import build_network_from_records
+
+def pt(x, y, z): return {"x": x, "y": y, "z": z}
+def rail(p1, p2, a1, a2, s1=80, s2=80, shape="QUADRATIC", is_pf=False, is_sd=False, turnback=False):
+    return {
+        "position1": pt(*p1), "position2": pt(*p2),
+        "angle1": a1, "angle2": a2, "speedLimit1": s1, "speedLimit2": s2,
+        "shape": shape, "verticalRadius": 0.0,
+        "isPlatform": is_pf, "isSiding": is_sd, "canTurnBack": turnback,
+        "canAccelerate": True, "canHaveSignal": True, "canConnectRemotely": False,
+        "signalColors": [], "styles": [], "transportMode": "TRAIN",
+    }
+def pf(pid, name, p1, p2):
+    return {"id": pid, "name": name, "position1": pt(*p1), "position2": pt(*p2), "dwellTime": 5000, "transportMode": "TRAIN"}
+def seg(p1, p2, saved=0, sa="E", ea="W", shape="QUADRATIC"):
+    d = {"startPosition": pt(*p1), "endPosition": pt(*p2), "savedRailBaseId": saved, "verticalRadius": 0.0}
+    if sa is not None: d["startAngle"] = sa
+    if ea is not None: d["endAngle"] = ea
+    if shape is not None: d["shape"] = shape
+    return d
+
+rails = [
+    # Case A (z=0): rail turned ONE-WAY blocking forward travel (s1=0, s2=80)
+    rail((0,64,0), (10,64,0), "E", "W", 80, 80, is_pf=True),
+    rail((10,64,0), (30,64,0), "E", "W", 0, 80),
+    rail((30,64,0), (40,64,0), "E", "W", 80, 80, is_pf=True),
+    # Case B (z=20): valid physical rail with TWO_RADII shape (stale depot says QUADRATIC)
+    rail((0,64,20), (10,64,20), "E", "W", 80, 80, is_pf=True),
+    rail((10,64,20), (30,64,20), "E", "W", 80, 80, shape="TWO_RADII"),
+    rail((30,64,20), (40,64,20), "E", "W", 80, 80, is_pf=True),
+    # Case C (z=40): ambiguous duplicate rails sharing exact endpoints, angles, shape
+    rail((0,64,40), (10,64,40), "E", "W", 80, 80, is_pf=True),
+    rail((10,64,40), (30,64,40), "E", "W", 80, 80),
+    rail((10,64,40), (30,64,40), "E", "W", 80, 80),
+    rail((30,64,40), (40,64,40), "E", "W", 80, 80, is_pf=True),
+    # Case D (z=60): valid MTR4 NEE <-> SWW 16-compass rail chain
+    rail((0,64,60), (20,64,50), "NEE", "SWW", 80, 80, is_pf=True),
+    rail((20,64,50), (40,64,40), "NEE", "SWW", 80, 80),
+    rail((40,64,40), (60,64,30), "NEE", "SWW", 80, 80, is_pf=True),
+    # Case E (z=80): gap / illegal reversal test + broken siding pullOut/pullIn
+    rail((0,64,80), (10,64,80), "E", "W", 80, 80, is_pf=True),
+    rail((10,64,80), (20,64,80), "E", "W", 80, 80), # canTurnBack=False!
+    rail((20,64,80), (30,64,80), "E", "W", 80, 80),
+    rail((30,64,80), (40,64,80), "E", "W", 80, 80, is_pf=True),
+    rail((-20,64,80), (-10,64,80), "E", "W", 40, 40, is_sd=True),
+    rail((-10,64,80), (0,64,80), "E", "W", 0, 40), # blocked for pullOut (-10 -> 0)!
+]
+
+platforms = [
+    pf(1, "A1", (0,64,0), (10,64,0)), pf(2, "A2", (30,64,0), (40,64,0)),
+    pf(3, "B1", (0,64,20), (10,64,20)), pf(4, "B2", (30,64,20), (40,64,20)),
+    pf(5, "C1", (0,64,40), (10,64,40)), pf(6, "C2", (30,64,40), (40,64,40)),
+    pf(7, "D1", (0,64,60), (20,64,50)), pf(8, "D2", (40,64,40), (60,64,30)),
+    pf(9, "E1", (0,64,80), (10,64,80)), pf(10, "E2", (30,64,80), (40,64,80)),
+]
+
+routes = [
+    {"id": 11, "name": "R_OneWayStale", "routePlatformData": [{"platformId": 1}, {"platformId": 2}]},
+    {"id": 12, "name": "R_ShapeMismatch", "routePlatformData": [{"platformId": 3}, {"platformId": 4}]},
+    {"id": 13, "name": "R_Ambiguous", "routePlatformData": [{"platformId": 5}, {"platformId": 6}]},
+    {"id": 14, "name": "R_Mtr4NEE", "routePlatformData": [{"platformId": 7}, {"platformId": 8}]},
+    {"id": 15, "name": "R_MissingAttr", "routePlatformData": [{"platformId": 9}, {"platformId": 10}]},
+    {"id": 16, "name": "R_BrokenGap", "routePlatformData": [{"platformId": 9}, {"platformId": 10}]},
+    {"id": 17, "name": "R_IllegalRev", "routePlatformData": [{"platformId": 9}, {"platformId": 10}]},
+    {"id": 18, "name": "R_BadAnchor", "routePlatformData": [{"platformId": 9}, {"platformId": 10}]},
+]
+
+depots = [
+    # One-way blocked stale path -> must NOT be depot_precomputed (and Dijkstra also fails -> unresolved)
+    {"id": 51, "name": "D1", "routeIds": [11], "position1": pt(0,0,0), "position2": pt(1,1,1),
+     "path": [seg((10,64,0),(30,64,0)), seg((30,64,0),(40,64,0), 2)]},
+    # Shape mismatch -> must NOT be depot_precomputed (falls back cleanly to estimated!)
+    {"id": 52, "name": "D2", "routeIds": [12], "position1": pt(0,0,20), "position2": pt(1,1,21),
+     "path": [seg((10,64,20),(30,64,20), 0, "E", "W", "QUADRATIC"), seg((30,64,20),(40,64,20), 4)]},
+    # Ambiguous parallel rails -> must NOT be depot_precomputed (falls back to estimated)
+    {"id": 53, "name": "D3", "routeIds": [13], "position1": pt(0,0,40), "position2": pt(1,1,41),
+     "path": [seg((10,64,40),(30,64,40)), seg((30,64,40),(40,64,40), 6)]},
+    # Valid MTR4 NEE/SWW path -> MUST be accepted as depot_precomputed!
+    {"id": 54, "name": "D4", "routeIds": [14], "position1": pt(0,0,60), "position2": pt(1,1,61),
+     "path": [seg((20,64,50),(40,64,40), 0, "NEE", "SWW"), seg((40,64,40),(60,64,30), 8, "NEE", "SWW")]},
+    # Missing startAngle attribute -> rejected from depot_precomputed (falls back to estimated)
+    {"id": 55, "name": "D5", "routeIds": [15], "position1": pt(0,0,80), "position2": pt(1,1,81),
+     "path": [seg((10,64,80),(20,64,80), 0, None, "W"), seg((20,64,80),(30,64,80)), seg((30,64,80),(40,64,80), 10)]},
+    # Broken chain gap (skips 20..30) -> rejected from depot_precomputed
+    {"id": 56, "name": "D6", "routeIds": [16], "position1": pt(0,0,80), "position2": pt(1,1,81),
+     "path": [seg((10,64,80),(20,64,80)), seg((30,64,80),(40,64,80), 10)]},
+    # Illegal reversal on non-turnback rail (10->20 then 20->10) -> rejected from depot_precomputed
+    {"id": 57, "name": "D7", "routeIds": [17], "position1": pt(0,0,80), "position2": pt(1,1,81),
+     "path": [seg((10,64,80),(20,64,80)), seg((20,64,80),(10,64,80), 0, "W", "E"), seg((10,64,80),(20,64,80)), seg((20,64,80),(30,64,80)), seg((30,64,80),(40,64,80), 10)]},
+    # Bad start anchor (starts at 20 instead of platform E1 endpoints 0/10) -> rejected from depot_precomputed
+    {"id": 58, "name": "D8", "routeIds": [18], "position1": pt(0,0,80), "position2": pt(1,1,81),
+     "path": [seg((20,64,80),(30,64,80)), seg((30,64,80),(40,64,80), 10)]},
+]
+
+sidings = [
+    {"id": 61, "name": "S_Blocked", "position1": pt(-20,64,80), "position2": pt(-10,64,80),
+     "pathSidingToMainRoute": [seg((-10,64,80),(0,64,80)), seg((0,64,80),(10,64,80), 9)],
+     "pathMainRouteToSiding": [seg((0,64,80),(-10,64,80), 0, "W", "E"), seg((-10,64,80),(-20,64,80), 61, "W", "E")]},
+]
+
+net = build_network_from_records([], platforms, rails, sidings, depots, routes)
+print(json.dumps(net))
+`;
+  const r = spawnSync('python3', ['-c', pyScript], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const net = JSON.parse(r.stdout);
+  const byName = new Map(net.routes.map((rt) => [rt.name, rt]));
+  const byEdge = new Map(net.edges.map((e) => [e.id, e]));
+
+  assert.equal(byName.get('R_OneWayStale').pathSource, 'unresolved', 'one-way blocked stale depot path must NOT be adopted');
+  assert.equal(byName.get('R_ShapeMismatch').pathSource, 'estimated', 'shape mismatch rejected from depot_precomputed and estimated cleanly');
+  assert.equal(byName.get('R_Ambiguous').pathSource, 'estimated', 'ambiguous parallel rails rejected from depot_precomputed');
+  assert.equal(byName.get('R_Mtr4NEE').pathSource, 'depot_precomputed', 'valid MTR4 NEE/SWW path accepted as depot_precomputed');
+  assert.equal(byName.get('R_MissingAttr').pathSource, 'estimated', 'missing startAngle rejected from depot_precomputed');
+  assert.equal(byName.get('R_BrokenGap').pathSource, 'estimated', 'broken gap chain rejected from depot_precomputed');
+  assert.equal(byName.get('R_IllegalRev').pathSource, 'estimated', 'illegal reversal without canTurnBack rejected from depot_precomputed');
+  assert.equal(byName.get('R_BadAnchor').pathSource, 'estimated', 'start platform mismatch rejected from depot_precomputed');
+
+  // Siding pullOut blocked by one-way rail -> unresolved & zero polluted edges; pullIn valid -> siding_precomputed
+  assert.equal(net.sidings[0].pullOut.source, 'unresolved');
+  assert.deepEqual(net.sidings[0].pullOut.steps, []);
+  assert.deepEqual(byEdge.get('e:-10,64,80~0,64,80').usedBySidingPullOutIds, []);
+  assert.equal(net.sidings[0].pullIn.source, 'siding_precomputed');
+  assert.deepEqual(byEdge.get('e:-10,64,80~0,64,80').usedBySidingPullInIds, [net.sidings[0].id]);
+});
+
+test('N-02: missing platforms preserve original order, never fabricate bridging hops, keep valid hops, and work on circular routes + SDK', () => {
+  const pyScript = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'generator'))})
+from extract_network import build_network_from_records, hex_id
+
+def pt(x, y, z): return {"x": x, "y": y, "z": z}
+def rail(p1, p2, a1="E", a2="W", is_pf=False):
+    return {
+        "position1": pt(*p1), "position2": pt(*p2), "angle1": a1, "angle2": a2,
+        "speedLimit1": 80, "speedLimit2": 80, "shape": "QUADRATIC", "verticalRadius": 0.0,
+        "isPlatform": is_pf, "isSiding": False, "canTurnBack": False,
+        "canAccelerate": True, "canHaveSignal": True, "canConnectRemotely": False,
+        "signalColors": [], "styles": [], "transportMode": "TRAIN",
+    }
+def pf(pid, name, p1, p2):
+    return {"id": pid, "name": name, "position1": pt(*p1), "position2": pt(*p2), "dwellTime": 5000, "transportMode": "TRAIN"}
+
+rails = [
+    # Linear A -> (missing B) -> C -> D (even though A->C is physically reachable, MUST NOT bridge across missing B!)
+    rail((0,64,0), (10,64,0), "E", "W", is_pf=True),
+    rail((10,64,0), (20,64,0), "E", "W"),
+    rail((20,64,0), (30,64,0), "E", "W", is_pf=True),
+    rail((30,64,0), (40,64,0), "E", "W"),
+    rail((40,64,0), (50,64,0), "E", "W", is_pf=True),
+    # Circular loop with missing middle platform: L1 -> MISSING -> L3 -> (closing) L1
+    rail((0,64,40), (10,64,40), "E", "W", is_pf=True),
+    rail((10,64,40), (10,64,50), "E", "E"),
+    rail((10,64,50), (0,64,50), "W", "E", is_pf=True),
+    rail((0,64,50), (0,64,40), "W", "W"),
+]
+platforms = [
+    pf(1, "A", (0,64,0), (10,64,0)),
+    pf(3, "C", (20,64,0), (30,64,0)),
+    pf(4, "D", (40,64,0), (50,64,0)),
+    pf(10, "L1", (0,64,40), (10,64,40)),
+    pf(12, "L3", (10,64,50), (0,64,50)),
+]
+routes = [
+    {"id": 100, "name": "LinearMissing", "circularState": "NONE",
+     "routePlatformData": [{"platformId": 1}, {"platformId": 999999}, {"platformId": 3}, {"platformId": 4}]},
+    {"id": 101, "name": "CircularMissing", "circularState": "CLOCKWISE",
+     "routePlatformData": [{"platformId": 10}, {"platformId": 888888}, {"platformId": 12}]},
+]
+net = build_network_from_records([], platforms, rails, [], [], routes)
+print(json.dumps({"net": net, "missingHex": hex_id(999999)}))
+`;
+  const r = spawnSync('python3', ['-c', pyScript], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const { net, missingHex } = JSON.parse(r.stdout);
+  assert.equal(net.stats.missingPlatformRefs, 2);
+
+  const lin = net.routes.find((rt) => rt.name === 'LinearMissing');
+  assert.equal(lin.platforms.length, 4, 'missing platform preserved in order');
+  assert.deepEqual(lin.platforms.map((p) => p.index), [0, 1, 2, 3]);
+  assert.equal(lin.platforms[1].platformId, missingHex);
+  assert.equal(lin.platforms[1].missing, true);
+  assert.equal(lin.platforms[1].stationId, null);
+  assert.equal(lin.hops.length, 3, 'no fabricated A->C bridging hop');
+  assert.equal(lin.hops[0].source, 'unresolved');
+  assert.equal(lin.hops[0].unresolvedReason, 'missing_platform');
+  assert.equal(lin.hops[1].source, 'unresolved');
+  assert.equal(lin.hops[1].unresolvedReason, 'missing_platform');
+  assert.equal(lin.hops[2].source, 'estimated', 'valid hop C->D preserved despite earlier missing platform');
+  assert.equal(lin.pathSource, 'mixed');
+  assert.ok(!lin.usedEdgeIds.includes('e:10,64,0~20,64,0'), 'edge between A and C not spuriously bridged');
+
+  const circ = net.routes.find((rt) => rt.name === 'CircularMissing');
+  assert.equal(circ.hops.length, 3);
+  assert.equal(circ.hops[0].unresolvedReason, 'missing_platform');
+  assert.equal(circ.hops[1].unresolvedReason, 'missing_platform');
+  assert.equal(circ.hops[2].source, 'estimated', 'closing hop L3->L1 still resolves cleanly');
+  assert.equal(circ.pathSource, 'mixed');
+
+  // R2 validation & SDK both handle missing platforms cleanly
+  assert.ok(validateNetworkData(net));
+  const view = extractCompanyNetwork(net, 'LinearMissing');
+  assert.equal(view.routes.length, 1);
+  assert.equal(view.platforms.length, 3, 'only existing platforms returned without crashing');
+});
+
+test('N-03: extract_network.py refuses to overwrite existing network.json on input errors & sync_r2 enforces referential integrity + shrinkage guard', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rail-map-n03-'));
+  try {
+    const outDir = path.join(tmpRoot, 'dist');
+    fs.mkdirSync(path.join(outDir, 'data'), { recursive: true });
+    const existingPath = path.join(outDir, 'data', 'network.json');
+    const sentinel = '{"sentinel":"healthy-network"}';
+    fs.writeFileSync(existingPath, sentinel);
+
+    // 1. Missing world directory -> non-zero exit & existing network.json untouched
+    const rMiss = spawnSync('python3', [
+      path.join(ROOT, 'generator/extract_network.py'),
+      '--world', path.join(tmpRoot, 'no-such-world'),
+      '--output', outDir,
+    ], { encoding: 'utf8' });
+    assert.notEqual(rMiss.status, 0);
+    assert.match(rMiss.stderr, /World directory does not exist/);
+    assert.equal(fs.readFileSync(existingPath, 'utf8'), sentinel, 'existing healthy network.json preserved');
+
+    // 2. World exists but mtr/ dir missing -> non-zero exit & existing network.json untouched
+    const badWorld = path.join(tmpRoot, 'bad-world');
+    fs.mkdirSync(badWorld, { recursive: true });
+    const rNoMtr = spawnSync('python3', [
+      path.join(ROOT, 'generator/extract_network.py'),
+      '--world', badWorld,
+      '--output', outDir,
+    ], { encoding: 'utf8' });
+    assert.notEqual(rNoMtr.status, 0);
+    assert.match(rNoMtr.stderr, /MTR4 data directory not found/);
+    assert.equal(fs.readFileSync(existingPath, 'utf8'), sentinel);
+
+    // 3. Corrupt msgpack file inside rails/ -> non-zero exit, error logged, existing network.json untouched
+    const corruptWorld = path.join(tmpRoot, 'corrupt-world');
+    fs.mkdirSync(path.join(corruptWorld, 'mtr/minecraft/overworld/rails'), { recursive: true });
+    fs.writeFileSync(path.join(corruptWorld, 'mtr/minecraft/overworld/rails/bad.dat'), Buffer.from([0xc1, 0xff, 0xff]));
+    const rCorrupt = spawnSync('python3', [
+      path.join(ROOT, 'generator/extract_network.py'),
+      '--world', corruptWorld,
+      '--output', outDir,
+    ], { encoding: 'utf8' });
+    assert.notEqual(rCorrupt.status, 0);
+    assert.match(rCorrupt.stderr, /decodeErrors=1/);
+    assert.equal(fs.readFileSync(existingPath, 'utf8'), sentinel);
+
+    // 4. Referential integrity & duplicate ID checks in validateNetworkData
+    const baseValid = () => ({
+      schemaVersion: 1,
+      stats: { nodes: 2, edges: 1, stations: 0, platforms: 1, sidings: 0, depots: 0, routes: 1 },
+      nodes: [
+        { id: 'n:0,64,0', x: 0, y: 64, z: 0, edgeIds: ['e:0,64,0~10,64,0'] },
+        { id: 'n:10,64,0', x: 10, y: 64, z: 0, edgeIds: ['e:0,64,0~10,64,0'] },
+      ],
+      edges: [{
+        id: 'e:0,64,0~10,64,0', u: 'n:0,64,0', v: 'n:10,64,0',
+        platformId: 'P1', sidingId: null, usedByRouteIds: ['R1'],
+        usedBySidingPullOutIds: [], usedBySidingPullInIds: [],
+      }],
+      stations: [],
+      platforms: [{ id: 'P1', stationId: null, edgeId: 'e:0,64,0~10,64,0', u: 'n:0,64,0', v: 'n:10,64,0' }],
+      sidings: [],
+      depots: [],
+      routes: [{
+        id: 'R1', depotIds: [], platforms: [{ index: 0, platformId: 'P1', missing: false }],
+        hops: [], usedEdgeIds: ['e:0,64,0~10,64,0'],
+      }],
+    });
+    assert.ok(validateNetworkData(baseValid()));
+
+    const dupNode = baseValid();
+    dupNode.nodes.push({ ...dupNode.nodes[0] });
+    assert.throws(() => validateNetworkData(dupNode), /duplicate nodes id/);
+
+    const badNodeRef = baseValid();
+    badNodeRef.edges[0].v = 'n:999,64,999';
+    assert.throws(() => validateNetworkData(badNodeRef), /missing endpoint node/);
+
+    const badEdgeRef = baseValid();
+    badEdgeRef.routes[0].usedEdgeIds.push('e:missing');
+    assert.throws(() => validateNetworkData(badEdgeRef), /missing edge "e:missing"/);
+
+    const unflaggedMissingPf = baseValid();
+    unflaggedMissingPf.routes[0].platforms.push({ index: 1, platformId: 'P_GHOST', missing: false });
+    assert.throws(() => validateNetworkData(unflaggedMissingPf), /without missing=true/);
+
+    const statsMismatch = baseValid();
+    statsMismatch.stats.edges = 999;
+    assert.throws(() => validateNetworkData(statsMismatch), /stats\.edges/);
+
+    // 5. Abnormal shrinkage guard
+    const prevScope = {
+      'data/network.json': { hash: 'h', meta: { nodes: 2000, edges: 2500, platforms: 250, routes: 75 } },
+    };
+    assert.throws(
+      () => checkNetworkShrinkage(prevScope, { nodes: 0, edges: 0, platforms: 0, routes: 0 }, ''),
+      /dropped abruptly from 2500 to 0/
+    );
+    assert.throws(
+      () => checkNetworkShrinkage(prevScope, { nodes: 500, edges: 800, platforms: 200, routes: 70 }, ''),
+      /dropped by >50%/
+    );
+    assert.doesNotThrow(
+      () => checkNetworkShrinkage(prevScope, { nodes: 500, edges: 800, platforms: 200, routes: 70 }, '', { allowMassDelete: true })
+    );
+    assert.doesNotThrow(
+      () => checkNetworkShrinkage(prevScope, { nodes: 1800, edges: 2100, platforms: 220, routes: 65 }, '')
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('N-04: SDK extractCompanyNetwork classifies siding pullOut/pullIn sharing, shared depots, unattributed sidings, and service vs hidden vs siding usage', () => {
+  const network = {
+    schemaVersion: 1,
+    nodes: [
+      { id: 'n:0,64,0', x: 0, y: 64, z: 0, edgeIds: [] },
+      { id: 'n:10,64,0', x: 10, y: 64, z: 0, edgeIds: [] },
+      { id: 'n:20,64,0', x: 20, y: 64, z: 0, edgeIds: [] },
+      { id: 'n:30,64,0', x: 30, y: 64, z: 0, edgeIds: [] },
+      { id: 'n:40,64,0', x: 40, y: 64, z: 0, edgeIds: [] },
+    ],
+    stations: [],
+    platforms: [],
+    depots: [
+      { id: 'D_A', name: 'Alpha Depot', routeIds: ['R_A_SVC', 'R_A_HID'] },
+      { id: 'D_B', name: 'Beta Depot', routeIds: ['R_B_SVC'] },
+      { id: 'D_SHARED', name: 'Joint Depot', routeIds: ['R_A_SVC', 'R_B_SVC'] },
+    ],
+    sidings: [
+      { id: 'S_A', name: 'Alpha Siding', depotId: 'D_A', edgeId: 'E_A_ONLY', pullOut: { steps: [{ edgeId: 'E_A_ONLY', dir: 'uv' }] }, pullIn: { steps: [] } },
+      { id: 'S_B', name: 'Beta Siding', depotId: 'D_B', edgeId: null, pullOut: { steps: [{ edgeId: 'E_OTHER_SIDING', dir: 'uv' }] }, pullIn: { steps: [] } },
+      { id: 'S_JOINT', name: 'Joint Siding', depotId: 'D_SHARED', edgeId: 'E_JOINT_DEPOT', pullOut: { steps: [{ edgeId: 'E_JOINT_DEPOT', dir: 'uv' }] }, pullIn: { steps: [] } },
+      { id: 'S_ORPHAN', name: 'No-Depot Siding', depotId: null, edgeId: null, pullOut: { steps: [] }, pullIn: { steps: [{ edgeId: 'E_UNATTR_SIDING', dir: 'vu' }] } },
+    ],
+    edges: [
+      // Used ONLY by Alpha hidden route + Alpha exclusive siding -> exclusiveUsedEdgeIds
+      { id: 'E_A_ONLY', u: 'n:0,64,0', v: 'n:10,64,0', sidingId: 'S_A', usedByRouteIds: ['R_A_HID'], usedBySidingPullOutIds: ['S_A'], usedBySidingPullInIds: [] },
+      // Used by Alpha service route AND Beta's siding pullOut ONLY (no Beta route!) -> MUST be shared!
+      { id: 'E_OTHER_SIDING', u: 'n:10,64,0', v: 'n:20,64,0', sidingId: null, usedByRouteIds: ['R_A_SVC'], usedBySidingPullOutIds: ['S_B'], usedBySidingPullInIds: [] },
+      // Used by Joint Depot's siding -> MUST be shared (never exclusive to Alpha)!
+      { id: 'E_JOINT_DEPOT', u: 'n:20,64,0', v: 'n:30,64,0', sidingId: 'S_JOINT', usedByRouteIds: [], usedBySidingPullOutIds: ['S_JOINT'], usedBySidingPullInIds: [] },
+      // Used by Alpha service route AND unattributed siding (depotId=null) pullIn -> MUST be shared!
+      { id: 'E_UNATTR_SIDING', u: 'n:30,64,0', v: 'n:40,64,0', sidingId: null, usedByRouteIds: ['R_A_SVC'], usedBySidingPullOutIds: [], usedBySidingPullInIds: ['S_ORPHAN'] },
+    ],
+    routes: [
+      { id: 'R_A_SVC', name: 'Alpha Express', hidden: false, depotIds: ['D_A', 'D_SHARED'], platforms: [], usedEdgeIds: ['E_OTHER_SIDING', 'E_UNATTR_SIDING'] },
+      { id: 'R_A_HID', name: 'Alpha Deadhead', hidden: true, depotIds: ['D_A'], platforms: [], usedEdgeIds: ['E_A_ONLY'] },
+      { id: 'R_B_SVC', name: 'Beta Local', hidden: false, depotIds: ['D_B', 'D_SHARED'], platforms: [], usedEdgeIds: [] },
+    ],
+  };
+
+  const view = extractCompanyNetwork(network, { routeMatch: 'Alpha', includeHidden: true, includeSidingPaths: true });
+  assert.deepEqual(view.sharedDepotIds, ['D_SHARED']);
+  assert.deepEqual(view.exclusiveUsedEdgeIds, ['E_A_ONLY'], 'only strictly exclusive Alpha edge is exclusive');
+  assert.deepEqual(view.sharedEdgeIds.sort(), ['E_JOINT_DEPOT', 'E_OTHER_SIDING', 'E_UNATTR_SIDING']);
+
+  const shOtherSiding = view.sharedEdges.find((s) => s.edge.id === 'E_OTHER_SIDING');
+  assert.equal(shOtherSiding.sharedByRoutes, false);
+  assert.equal(shOtherSiding.sharedBySidings, true);
+  assert.deepEqual(shOtherSiding.otherSidingPullOutIds, ['S_B']);
+
+  const shUnattr = view.sharedEdges.find((s) => s.edge.id === 'E_UNATTR_SIDING');
+  assert.equal(shUnattr.sharedBySidings, true);
+  assert.deepEqual(shUnattr.otherSidingPullInIds, ['S_ORPHAN']);
+
+  // Service vs hidden vs siding breakdown preserved
+  assert.deepEqual(view.serviceRouteEdgeIds.sort(), ['E_OTHER_SIDING', 'E_UNATTR_SIDING']);
+  assert.deepEqual(view.hiddenRouteEdgeIds, ['E_A_ONLY']);
+  assert.deepEqual(view.edgeUsage['E_A_ONLY'].hiddenRouteIds, ['R_A_HID']);
+  assert.deepEqual(view.edgeUsage['E_A_ONLY'].sidingPullOutIds, ['S_A']);
+  assert.equal(view.edgeUsage['E_A_ONLY'].isShared, false);
+});
+
+test('N-05: LIVE snapshot freshness parity (expired age preserved, boundary, future/invalid ts, PC clock skew, repeated/out-of-order, recovery)', async () => {
+  const T0 = 1_700_000_000_000;
+
+  // 1. Stale snapshot (> liveStaleMs) MUST preserve true age (NEVER reset baseOffsetMs to 0!)
+  const stale = computeLiveSnapshotAnchor(
+    { ok: true, serverTime: T0, fetchedAt: T0 },
+    null,
+    null,
+    { nowPerf: 1000, serverNowHeaderMs: T0 + 180_000, rttMs: 40, liveStaleMs: DEFAULT_LIVE_STALE_MS }
+  );
+  assert.equal(stale.action, 'replace');
+  assert.equal(stale.isStale, true);
+  assert.equal(stale.baseOffsetMs, 180_020, 'expired age preserved rather than reset to 0');
+
+  // 2. Exact boundary: 95_000ms fresh, 95_001ms stale
+  const atLimit = evaluateLiveFreshness({ ok: true, serverTime: T0 }, { serverNowHeaderMs: T0 + 95_000, rttMs: 0, liveStaleMs: 95_000 });
+  assert.equal(atLimit.isStale, false);
+  const pastLimit = evaluateLiveFreshness({ ok: true, serverTime: T0 }, { serverNowHeaderMs: T0 + 95_001, rttMs: 0, liveStaleMs: 95_000 });
+  assert.equal(pastLimit.isStale, true);
+
+  // 3. Invalid/missing timestamp & wildly future timestamp (>10s ahead) -> stale; tiny negative jitter (-500ms) -> clamped to 0 & fresh
+  assert.equal(evaluateLiveFreshness({ ok: true }, { serverNowHeaderMs: T0 }).isStale, true);
+  assert.equal(evaluateLiveFreshness({ ok: true, serverTime: T0 + 30_000 }, { serverNowHeaderMs: T0 }).isStale, true);
+  const minorJitter = evaluateLiveFreshness({ ok: true, serverTime: T0 + 500 }, { serverNowHeaderMs: T0, rttMs: 0 });
+  assert.equal(minorJitter.isStale, false);
+  assert.equal(minorJitter.baseOffsetMs, 0);
+
+  // 4. Repeated identical snapshot does NOT extend freshness across 100s
+  const snap1 = { ok: true, serverTime: T0 };
+  const a1 = computeLiveSnapshotAnchor(snap1, null, null, { nowPerf: 1000, serverNowHeaderMs: T0 + 5_000, rttMs: 0, liveStaleMs: 95_000 });
+  assert.equal(a1.isStale, false);
+  const aRepeatExpired = computeLiveSnapshotAnchor(snap1, snap1, a1, { nowPerf: 101_000, serverNowHeaderMs: T0 + 105_000, rttMs: 0, liveStaleMs: 95_000 });
+  assert.equal(aRepeatExpired.action, 'keep_anchor');
+  assert.equal(aRepeatExpired.ageMs, 105_000);
+  assert.equal(aRepeatExpired.isStale, true, 'identical snapshot re-delivery must not extend freshness');
+
+  // 5. Recovery after server resumes with newer serverTime -> fresh again
+  const aRecovered = computeLiveSnapshotAnchor(
+    { ok: true, serverTime: T0 + 200_000 },
+    snap1,
+    a1,
+    { nowPerf: 201_000, serverNowHeaderMs: T0 + 201_000, rttMs: 0, liveStaleMs: 95_000 }
+  );
+  assert.equal(aRecovered.action, 'replace');
+  assert.equal(aRecovered.isStale, false);
+  assert.equal(aRecovered.baseOffsetMs, 1000);
+
+  // 6. SDK fetchLive enforces identical freshness rules (stale, invalid ts, future ts, X-Server-Time clock skew immunity)
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, serverTime: T0 }), {
+      status: 200,
+      headers: { 'X-Server-Time': String(T0 + 180_000) },
+    });
+    const sdkStale = await fetchLive({ staleMs: 95_000 });
+    assert.equal(sdkStale.status, 'offline', 'SDK marks >95s snapshot offline');
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'X-Server-Time': String(T0) },
+    });
+    const sdkMissingTs = await fetchLive({ staleMs: 95_000 });
+    assert.equal(sdkMissingTs.status, 'offline', 'SDK rejects missing timestamp');
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, serverTime: T0 + 30_000 }), {
+      status: 200,
+      headers: { 'X-Server-Time': String(T0) },
+    });
+    const sdkFuture = await fetchLive({ staleMs: 95_000 });
+    assert.equal(sdkFuture.status, 'offline', 'SDK rejects wildly future timestamp');
+
+    // Client PC clock skewed (Date.now() far from T0), X-Server-Time says fresh (2s old)
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, serverTime: T0 }), {
+      status: 200,
+      headers: { 'X-Server-Time': String(T0 + 2_000) },
+    });
+    const sdkFresh = await fetchLive({ staleMs: 95_000 });
+    assert.equal(sdkFresh.status, 'ok', 'X-Server-Time makes SDK immune to PC clock skew');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 7. SDK startLivePolling ignores out-of-order older snapshots and ages repeated identical snapshots to offline
+  const updates = [];
+  const queue = [
+    { status: 'ok', data: { ok: true, serverTime: T0 + 10_000 }, dtSinceFetch: 1000, fetchedAt: T0 + 11_000, serverTime: T0 + 10_000 },
+    { status: 'ok', data: { ok: true, serverTime: T0 + 5_000 }, dtSinceFetch: 1000, fetchedAt: T0 + 12_000, serverTime: T0 + 5_000 }, // out-of-order older -> ignored!
+    { status: 'ok', data: { ok: true, serverTime: T0 + 10_000 }, dtSinceFetch: 0, fetchedAt: T0 + 13_000, serverTime: T0 + 10_000 },    // identical repeated -> exceeds staleMs=10!
+    { status: 'ok', data: { ok: true, serverTime: T0 + 20_000 }, dtSinceFetch: 2, fetchedAt: T0 + 20_002, serverTime: T0 + 20_000 },    // newer -> recovers to ok!
+  ];
+  let qIdx = 0;
+  let stop;
+  await new Promise((resolve) => {
+    stop = startLivePolling(
+      (payload) => {
+        updates.push(payload.live.status);
+        if (qIdx >= queue.length) resolve();
+      },
+      {
+        intervalMs: 20,
+        staleMs: 10,
+        immediate: true,
+        fetchOverlayFn: async () => ({ stations: [], routes: [] }),
+        fetchLiveFn: async () => queue[Math.min(qIdx++, queue.length - 1)],
+      }
+    );
+  });
+  stop();
+  assert.deepEqual(updates, ['ok', 'offline', 'ok'], 'tick 0=ok, tick 1(older)=ignored, tick 2(repeat)=offline, tick 3(newer)=ok');
 });
