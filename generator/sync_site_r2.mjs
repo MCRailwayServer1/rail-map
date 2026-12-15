@@ -5,9 +5,16 @@
  *
  * Strictly scoped to `<r2Prefix>/sites/<company>/` — NEVER touches map tiles or other companies!
  *
+ * Safety guarantees:
+ *   - Requires non-empty source directory and root `index.html` (unless `_root` or `--allow-no-index`).
+ *   - Mass-delete protection evaluated BEFORE any upload/write (`--allow-mass-delete` to override).
+ *   - Streams MD5 hashing & reads file bodies lazily during bounded-concurrency upload.
+ *   - Two-phase upload: Phase 1 uploads assets (CSS/JS/images/fonts), Phase 2 uploads HTML/JSON.
+ *   - Checks DeleteObjectsCommand per-object Errors and fails loudly if any deletion fails.
+ *
  * Usage:
  *   node generator/sync_site_r2.mjs --company shinkyu --dir /path/to/shinkyu-site/dist
- *   node generator/sync_site_r2.mjs --company _root --dir /path/to/portal-files   # uploads sites/index.html or sites/index.json
+ *   node generator/sync_site_r2.mjs --company _root --dir /path/to/portal-files
  *   node generator/sync_site_r2.mjs --company shinkyu --dir ./dist --dry-run
  *
  * Required env vars:
@@ -18,7 +25,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   S3Client,
   ListObjectsV2Command,
@@ -30,7 +37,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 
-function contentTypeFor(rel) {
+export function contentTypeFor(rel) {
   const lower = rel.toLowerCase();
   if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html; charset=utf-8';
   if (lower.endsWith('.css')) return 'text/css; charset=utf-8';
@@ -59,7 +66,7 @@ function contentTypeFor(rel) {
   return 'application/octet-stream';
 }
 
-function cacheControlFor(rel) {
+export function cacheControlFor(rel) {
   const lower = rel.toLowerCase();
   if (lower.endsWith('.html') || lower.endsWith('.htm') || lower.endsWith('.json')) {
     return 'private, no-cache';
@@ -67,14 +74,63 @@ function cacheControlFor(rel) {
   return 'private, max-age=300';
 }
 
+export function isDocumentFile(rel) {
+  const lower = rel.toLowerCase();
+  return lower.endsWith('.html') || lower.endsWith('.htm') || lower.endsWith('.json');
+}
+
+export function partitionSiteUploads(items) {
+  const assets = [];
+  const docs = [];
+  for (const it of items) {
+    if (isDocumentFile(it.rel)) docs.push(it);
+    else assets.push(it);
+  }
+  return { assets, docs };
+}
+
+export function validateSiteDir(srcDir, localFiles, { isRootPortal = false, allowNoIndex = false } = {}) {
+  if (!Array.isArray(localFiles) || localFiles.length === 0) {
+    throw new Error(`Refusing to sync empty directory: ${srcDir}`);
+  }
+  if (!isRootPortal && !allowNoIndex) {
+    const hasIndex = localFiles.some((f) => f.rel === 'index.html');
+    if (!hasIndex) {
+      throw new Error(
+        `Aborting site sync: missing root index.html in ${srcDir} (check build output, or pass --allow-no-index if intentional)`
+      );
+    }
+  }
+}
+
+export function checkSiteMassDelete(remoteCount, deleteCount, { allowMassDelete = false, minCount = 20, ratio = 0.35 } = {}) {
+  if (allowMassDelete || remoteCount <= 0 || deleteCount <= 0) return;
+  const threshold = Math.max(minCount, Math.floor(remoteCount * ratio));
+  if (deleteCount > threshold) {
+    throw new Error(
+      `Aborting site sync: ${deleteCount}/${remoteCount} previously published files would be deleted ` +
+      `(exceeds safety threshold ${threshold}). Check for incomplete build, or pass --allow-mass-delete if intentional.`
+    );
+  }
+}
+
 function parseArgs(argv) {
-  const out = { company: '', dir: '', dryRun: false, noDelete: false };
+  const out = {
+    company: '',
+    dir: '',
+    dryRun: false,
+    noDelete: false,
+    allowMassDelete: false,
+    allowNoIndex: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--company' && argv[i + 1]) out.company = argv[++i];
     else if (a === '--dir' && argv[i + 1]) out.dir = argv[++i];
     else if (a === '--dry-run') out.dryRun = true;
     else if (a === '--no-delete') out.noDelete = true;
+    else if (a === '--allow-mass-delete') out.allowMassDelete = true;
+    else if (a === '--allow-no-index') out.allowNoIndex = true;
   }
   return out;
 }
@@ -91,6 +147,20 @@ function walkFiles(baseDir, curDir = baseDir, acc = []) {
     }
   }
   return acc;
+}
+
+function hashFileMd5(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('md5');
+    let size = 0;
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => {
+      size += chunk.length;
+      hash.update(chunk);
+    });
+    stream.on('error', reject);
+    stream.on('end', () => resolve({ md5: hash.digest('hex'), size }));
+  });
 }
 
 async function listAllObjects(s3, bucket, prefix) {
@@ -112,11 +182,49 @@ async function listAllObjects(s3, bucket, prefix) {
   return map;
 }
 
+async function uploadBatch(s3, bucket, items, concurrency = 12) {
+  if (items.length === 0) return;
+  let idx = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+      while (idx < items.length) {
+        const item = items[idx++];
+        const body = fs.readFileSync(item.full);
+        await s3.send(new PutObjectCommand({
+          Bucket: bucket,
+          Key: item.key,
+          Body: body,
+          ContentType: contentTypeFor(item.rel),
+          CacheControl: cacheControlFor(item.rel),
+        }));
+      }
+    })
+  );
+}
+
+async function deleteObjectsStrict(s3, bucket, keys) {
+  const errors = [];
+  for (let i = 0; i < keys.length; i += 1000) {
+    const chunk = keys.slice(i, i + 1000).map((Key) => ({ Key }));
+    const res = await s3.send(new DeleteObjectsCommand({
+      Bucket: bucket,
+      Delete: { Objects: chunk, Quiet: true },
+    }));
+    if (Array.isArray(res?.Errors) && res.Errors.length > 0) {
+      errors.push(...res.Errors);
+    }
+  }
+  if (errors.length > 0) {
+    const sample = errors.slice(0, 5).map((e) => `${e.Key} (${e.Code || 'Err'}: ${e.Message || ''})`).join(', ');
+    throw new Error(`DeleteObjects reported ${errors.length} error(s): ${sample}`);
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const isRootPortal = args.company === '_root';
   if (!args.company || (!isRootPortal && !SLUG_RE.test(args.company))) {
-    console.error('Usage: node generator/sync_site_r2.mjs --company <slug|_root> --dir <static_dir> [--dry-run] [--no-delete]');
+    console.error('Usage: node generator/sync_site_r2.mjs --company <slug|_root> --dir <static_dir> [--dry-run] [--no-delete] [--allow-mass-delete] [--allow-no-index]');
     process.exit(1);
   }
   if (!args.dir || !fs.existsSync(args.dir) || !fs.statSync(args.dir).isDirectory()) {
@@ -150,10 +258,7 @@ async function main() {
     // Root portal only permits top-level portal files (e.g. index.html, index.json, assets) — never delete company subdirs!
     args.noDelete = true;
   }
-  if (localFiles.length === 0) {
-    console.error(`Refusing to sync empty directory: ${srcDir}`);
-    process.exit(1);
-  }
+  validateSiteDir(srcDir, localFiles, { isRootPortal, allowNoIndex: args.allowNoIndex });
 
   const s3 = new S3Client({
     region: 'auto',
@@ -168,13 +273,12 @@ async function main() {
   for (const f of localFiles) {
     const key = `${targetPrefix}${f.rel}`;
     localKeys.add(key);
-    const body = fs.readFileSync(f.full);
-    const md5 = crypto.createHash('md5').update(body).digest('hex');
+    const { md5, size } = await hashFileMd5(f.full);
     const rem = remote.get(key);
-    if (rem && rem.etag === md5 && rem.size === body.length) {
+    if (rem && rem.etag === md5 && rem.size === size) {
       continue;
     }
-    toUpload.push({ ...f, key, body });
+    toUpload.push({ ...f, key, size });
   }
 
   const toDelete = [];
@@ -186,8 +290,12 @@ async function main() {
     }
   }
 
+  // Mass-delete safety check BEFORE writing anything to R2
+  checkSiteMassDelete(remote.size, toDelete.length, { allowMassDelete: args.allowMassDelete });
+
+  const { assets, docs } = partitionSiteUploads(toUpload);
   console.log(
-    `[sync_site_r2] Target=${bucket}/${targetPrefix} | local=${localFiles.length} | upload=${toUpload.length} | delete=${toDelete.length}${args.dryRun ? ' (DRY-RUN)' : ''}`
+    `[sync_site_r2] Target=${bucket}/${targetPrefix} | local=${localFiles.length} | upload=${toUpload.length} (assets=${assets.length}, docs=${docs.length}) | delete=${toDelete.length}${args.dryRun ? ' (DRY-RUN)' : ''}`
   );
   if (args.dryRun) {
     for (const u of toUpload.slice(0, 20)) console.log(`  + ${u.key}`);
@@ -195,32 +303,21 @@ async function main() {
     return;
   }
 
-  const concurrency = 12;
-  let idx = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, Math.max(1, toUpload.length)) }, async () => {
-      while (idx < toUpload.length) {
-        const item = toUpload[idx++];
-        await s3.send(new PutObjectCommand({
-          Bucket: bucket,
-          Key: item.key,
-          Body: item.body,
-          ContentType: contentTypeFor(item.rel),
-          CacheControl: cacheControlFor(item.rel),
-        }));
-      }
-    })
-  );
-
-  for (let i = 0; i < toDelete.length; i += 1000) {
-    const chunk = toDelete.slice(i, i + 1000).map((Key) => ({ Key }));
-    await s3.send(new DeleteObjectsCommand({ Bucket: bucket, Delete: { Objects: chunk, Quiet: true } }));
+  // Phase 1: Upload non-HTML/JSON assets first
+  await uploadBatch(s3, bucket, assets, 12);
+  // Phase 2: Publish HTML/JSON documents after all assets are available
+  await uploadBatch(s3, bucket, docs, 12);
+  // Phase 3: Delete removed objects with strict per-object error checking
+  if (toDelete.length > 0) {
+    await deleteObjectsStrict(s3, bucket, toDelete);
   }
 
   console.log(`[sync_site_r2] Sync complete -> /sites/${isRootPortal ? '' : `${args.company}/`}`);
 }
 
-main().catch((err) => {
-  console.error('[sync_site_r2] Failed:', err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error('[sync_site_r2] Failed:', err);
+    process.exit(1);
+  });
+}

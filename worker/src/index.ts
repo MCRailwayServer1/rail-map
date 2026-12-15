@@ -411,11 +411,16 @@ export default {
     }
 
     if (url.pathname === '/sdk' || url.pathname.startsWith('/sdk/')) {
-      const assetRes = await env.ASSETS.fetch(request);
+      // Map versioned major alias /sdk/v1/live.js -> /sdk/live.js so sites can pin major version
+      const assetReq = url.pathname === '/sdk/v1/live.js'
+        ? new Request(new URL('/sdk/live.js', url.origin), request)
+        : request;
+      const assetRes = await env.ASSETS.fetch(assetReq);
       if (!assetRes.ok) return assetRes;
       const hdrs = new Headers(assetRes.headers);
       hdrs.set('Cache-Control', 'private, no-cache');
       hdrs.set('X-Content-Type-Options', 'nosniff');
+      hdrs.set('X-RailMap-SDK-Major', '1');
       return new Response(assetRes.body, { status: assetRes.status, headers: hdrs });
     }
 

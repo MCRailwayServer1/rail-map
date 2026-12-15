@@ -225,8 +225,10 @@ export class RailMap3D {
     this.bldgSet = new Set();      // "rx,rz" regions with 3D building meshes
     this.bldgVer = '1';
     this._bldgIndexLoaded = false;
-    this.bldgCache = new Map();    // "rx,rz" -> { state, opaqueVbo, opaqueVerts, glassVbo, glassVerts, ts, abort }
+    this.bldgCache = new Map();    // "rx,rz" -> { state, opaqueVbo, opaqueVerts, glassVbo, glassVerts, bytes, ts, abort }
     this.maxBldgRegions = 48;
+    this.maxBldgBytes = 128 * 1024 * 1024; // 128 MiB GPU vertex buffer budget
+    this.bldgBytes = 0;
     this._bldgInflight = new Set();
     this.z0TileSet = new Set();
     this.tileExt = 'jxl';
@@ -611,7 +613,35 @@ export class RailMap3D {
       if (v.glassVbo) this.gl.deleteBuffer(v.glassVbo);
     }
     this.bldgCache.clear();
+    this.bldgBytes = 0;
     this._bldgInflight.clear();
+  }
+
+  _evictBldgCache(protectKey = null, targetRegions = this.maxBldgRegions) {
+    if (this.bldgCache.size <= targetRegions && this.bldgBytes <= this.maxBldgBytes) return;
+    const crx = Math.floor(this.targetX / 512);
+    const crz = Math.floor(this.targetZ / 512);
+    const entries = Array.from(this.bldgCache.entries())
+      .filter(([k]) => k !== protectKey)
+      .sort((a, b) => {
+        const aLoad = a[1].state === 'loading' ? 1 : 0;
+        const bLoad = b[1].state === 'loading' ? 1 : 0;
+        if (aLoad !== bLoad) return aLoad - bLoad;
+        const [arx, arz] = a[0].split(',').map(Number);
+        const [brx, brz] = b[0].split(',').map(Number);
+        const ad = Math.max(Math.abs(arx - crx), Math.abs(arz - crz));
+        const bd = Math.max(Math.abs(brx - crx), Math.abs(brz - crz));
+        return bd - ad || a[1].ts - b[1].ts; // evict farthest region first
+      });
+    for (const [oldKey, oldVal] of entries) {
+      if (this.bldgCache.size <= targetRegions && this.bldgBytes <= this.maxBldgBytes) break;
+      oldVal.abort?.abort();
+      this._bldgInflight.delete(oldVal);
+      if (oldVal.opaqueVbo) this.gl.deleteBuffer(oldVal.opaqueVbo);
+      if (oldVal.glassVbo) this.gl.deleteBuffer(oldVal.glassVbo);
+      this.bldgBytes = Math.max(0, this.bldgBytes - (oldVal.bytes || 0));
+      this.bldgCache.delete(oldKey);
+    }
   }
 
   _loadBldgIndex() {
@@ -733,28 +763,11 @@ export class RailMap3D {
     if (this._bldgInflight.size >= 4) return null;
 
     if (this.bldgCache.size >= this.maxBldgRegions) {
-      const crx = Math.floor(this.targetX / 512);
-      const crz = Math.floor(this.targetZ / 512);
-      const entries = Array.from(this.bldgCache.entries()).sort((a, b) => {
-        const aLoad = a[1].state === 'loading' ? 1 : 0;
-        const bLoad = b[1].state === 'loading' ? 1 : 0;
-        if (aLoad !== bLoad) return aLoad - bLoad;
-        const [arx, arz] = a[0].split(',').map(Number);
-        const [brx, brz] = b[0].split(',').map(Number);
-        const ad = Math.max(Math.abs(arx - crx), Math.abs(arz - crz));
-        const bd = Math.max(Math.abs(brx - crx), Math.abs(brz - crz));
-        return bd - ad || a[1].ts - b[1].ts; // evict farthest region first!
-      });
-      const [oldKey, oldVal] = entries[0];
-      oldVal.abort?.abort();
-      this._bldgInflight.delete(oldVal);
-      if (oldVal.opaqueVbo) this.gl.deleteBuffer(oldVal.opaqueVbo);
-      if (oldVal.glassVbo) this.gl.deleteBuffer(oldVal.glassVbo);
-      this.bldgCache.delete(oldKey);
+      this._evictBldgCache(null, Math.max(0, this.maxBldgRegions - 1));
     }
 
     const abort = new AbortController();
-    entry = { state: 'loading', opaqueVbo: null, opaqueVerts: 0, glassVbo: null, glassVerts: 0, ts: now, retryAt: 0, abort };
+    entry = { state: 'loading', opaqueVbo: null, opaqueVerts: 0, glassVbo: null, glassVerts: 0, bytes: 0, ts: now, retryAt: 0, abort };
     this.bldgCache.set(key, entry);
     this._bldgInflight.add(entry);
 
@@ -801,9 +814,12 @@ export class RailMap3D {
         entry.opaqueVerts = op.verts;
         entry.glassVbo = gls.vbo;
         entry.glassVerts = gls.verts;
+        entry.bytes = (op.verts + gls.verts) * 24; // 6 Float32 attrs * 4 bytes per vertex
+        this.bldgBytes += entry.bytes;
         entry.abort = null;
         entry.state = 'ready';
         entry.ts = performance.now();
+        this._evictBldgCache(key);
         this.scheduleRender();
       })
       .catch(() => {

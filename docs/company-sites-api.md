@@ -4,10 +4,17 @@
 
 ---
 
-## 1. 推奨：公式クライアント SDK (`/sdk/live.js`)
+## 1. 推奨：公式クライアント SDK (`/sdk/v1/live.js` / `/sdk/live.js`)
 
-`rail-map` Worker が `/sdk/live.js`（依存ゼロの ES Module、`Cache-Control: private, no-cache`）を配信しています。  
-各会社サイトから直接 import することで、`rail-map` 側のアップデートが全会社サイトへ自動反映されます。
+`rail-map` Worker が依存ゼロの ES Module（`Cache-Control: private, no-cache`）を配信しています。
+
+- **メジャーバージョン固定（推奨）**: `import ... from '/sdk/v1/live.js'`
+- **互換エイリアス**: `import ... from '/sdk/live.js'`（現在 v1 と同一）
+
+**互換性ポリシー (SemVer):**
+- `/sdk/v1/live.js` の公開関数シグネチャ・戻り値フィールドの後方互換性は v1 系内で維持します（新機能は追加のみ）。
+- 破壊的変更が必要な場合は `/sdk/v2/live.js` として新設し、既存 `/sdk/v1/live.js` は移行期間中そのまま維持します。
+- `startLivePolling` は同時リクエスト重複防止・タイムアウト・リクエスト世代管理（古い応答で最新状態を上書きしない）・`stop()` 後の即時キャンセルを内蔵しています。
 
 ```html
 <script type="module">
@@ -112,7 +119,13 @@
 
 ---
 
-## 3. 会社サイト配信ルール (`/sites/<company>/`)
+## 3. 会社サイト配信ルール・信頼モデル (`/sites/<company>/`)
 - R2 の `sites/<company>/` 配下が `https://<host>/sites/<company>/` として認証付きで配信されます。
 - 全レスポンスに `Cache-Control: private`・`X-Robots-Tag: noindex, nofollow`・`X-Content-Type-Options: nosniff` が付与されます。
 - `/sites/` にアクセスすると、R2 の `sites/index.html`（あれば優先）または `sites/index.json` を使った会社一覧ポータルが表示されます。
+- **信頼モデルと公開権限（運用方針）**:
+  - `/sites/<company>/` は地図本体と **同一オリジン・同一認証** で動作するため、会社サイトの JavaScript はログイン済み利用者の権限で `/api/live` や `/data/overlay.json` へアクセスできます。
+  - 本構成は **`MCRailwayServer1` 内の信頼済みメンバー／管理者レビューを前提としたプライベートリポジトリのみを公開する運用** を前提としています。独立した信頼境界や不特定多数による公開が必要になった場合は、別オリジン配信と必要最小限の公開 API へ分離してください。
+- **R2 認証情報・デプロイ安全装置**:
+  - デプロイスクリプト（`generator/sync_site_r2.mjs` および各社テンプレートの `scripts/deploy.mjs`）はルート `index.html` 検証・書き込み前の大量削除ガード・アセット先行 2 段階公開・`DeleteObjectsCommand` エラー検知を備えています。
+  - 現状は地図と同じ R2 バケットを共有しているため、実権限分離が必要な場合は Worker の `SITES_BUCKET` バインディングを使って会社サイト専用 R2 バケット＋専用トークンへ分離できます。

@@ -6,11 +6,34 @@
  *   import { startLivePolling, summarizeLines, getStationDepartures, buildMapUrl } from '/sdk/live.js';
  */
 
-export const SDK_VERSION = '1.0.0';
+export const SDK_VERSION = '1.1.0';
+export const SDK_MAJOR = 1;
 const LIVE_STALE_MS = 95_000;
+const DEFAULT_FETCH_TIMEOUT_MS = 8_000;
 
 let cachedOverlay = null;
 let inflightOverlay = null;
+
+function createTimeoutController(timeoutMs, parentSignal) {
+  const ctrl = new AbortController();
+  let timer = null;
+  const onParentAbort = () => ctrl.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      ctrl.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => ctrl.abort(new Error('timeout')), timeoutMs);
+  }
+  const cleanup = () => {
+    if (timer !== null) clearTimeout(timer);
+    if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+  };
+  return { signal: ctrl.signal, cleanup };
+}
 
 /** Format a platform name into Japanese track label (e.g. "3" -> "3番線", "引上げ線" -> "引上げ線"). */
 export function fmtPlatform(pf) {
@@ -78,10 +101,11 @@ export function inferServiceLabel(rawName) {
  * Cached in-memory per page load unless `{ force: true }` is passed.
  */
 export async function fetchOverlay(opts = {}) {
-  const { force = false, url = '/data/overlay.json' } = opts;
+  const { force = false, url = '/data/overlay.json', timeoutMs = 10_000, signal = null } = opts;
   if (cachedOverlay && !force) return cachedOverlay;
   if (!inflightOverlay || force) {
-    inflightOverlay = fetch(url, { cache: force ? 'no-cache' : 'default' })
+    const tc = createTimeoutController(timeoutMs, signal);
+    const req = fetch(url, { cache: force ? 'no-cache' : 'default', signal: tc.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data && Array.isArray(data.routes) && Array.isArray(data.stations)) {
@@ -92,21 +116,24 @@ export async function fetchOverlay(opts = {}) {
       })
       .catch(() => null)
       .finally(() => {
-        inflightOverlay = null;
+        tc.cleanup();
+        if (inflightOverlay === req) inflightOverlay = null;
       });
+    inflightOverlay = req;
   }
   return inflightOverlay;
 }
 
 /**
- * Fetch `/api/live` snapshot with automatic freshness & offline classification.
+ * Fetch `/api/live` snapshot with automatic freshness, timeout, & offline classification.
  * Returns `{ status: 'ok' | 'offline' | 'unavailable', data, dtSinceFetch, fetchedAt }`.
  */
 export async function fetchLive(opts = {}) {
-  const { url = '/api/live', staleMs = LIVE_STALE_MS } = opts;
+  const { url = '/api/live', staleMs = LIVE_STALE_MS, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, signal = null } = opts;
   const nowMs = Date.now();
+  const tc = createTimeoutController(timeoutMs, signal);
   try {
-    const res = await fetch(url, { cache: 'no-store' });
+    const res = await fetch(url, { cache: 'no-store', signal: tc.signal });
     if (res.status === 404 || res.status === 401) {
       return { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: nowMs };
     }
@@ -121,6 +148,8 @@ export async function fetchLive(opts = {}) {
     return { status: 'ok', data, dtSinceFetch: rawAge, fetchedAt: nowMs };
   } catch {
     return { status: 'unavailable', data: null, dtSinceFetch: 0, fetchedAt: nowMs };
+  } finally {
+    tc.cleanup();
   }
 }
 
@@ -454,30 +483,73 @@ export function buildMapUrl(opts = {}) {
 
 /**
  * Start visibility-aware polling of overlay + live snapshots.
+ * Guarantees single in-flight request (no overlapping fetches on slow networks),
+ * monotonic sequence ordering (stale responses never overwrite newer ones),
+ * per-request timeout, and immediate cancellation on `stop()`.
  * Returns a `stop()` cleanup function.
  */
 export function startLivePolling(onUpdate, opts = {}) {
-  const { intervalMs = 15_000, immediate = true } = opts;
-  let stopped = false;
+  const {
+    intervalMs = 15_000,
+    immediate = true,
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    fetchOverlayFn = fetchOverlay,
+    fetchLiveFn = fetchLive,
+  } = opts;
 
-  async function tick() {
+  let stopped = false;
+  let inFlight = false;
+  let seq = 0;
+  let latestAppliedSeq = 0;
+  let activeController = null;
+
+  async function tick(force = false) {
     if (stopped || (typeof document !== 'undefined' && document.hidden)) return;
-    const [overlay, live] = await Promise.all([fetchOverlay(), fetchLive()]);
-    if (!stopped) onUpdate({ overlay, live });
+    if (inFlight && !force) return;
+
+    if (force && activeController) {
+      activeController.abort();
+    }
+    const ctrl = new AbortController();
+    activeController = ctrl;
+    inFlight = true;
+    const mySeq = ++seq;
+
+    try {
+      const [overlay, live] = await Promise.all([
+        fetchOverlayFn({ timeoutMs: Math.max(timeoutMs, 10_000), signal: ctrl.signal }),
+        fetchLiveFn({ timeoutMs, signal: ctrl.signal }),
+      ]);
+      if (stopped || ctrl.signal.aborted || mySeq <= latestAppliedSeq) return;
+      latestAppliedSeq = mySeq;
+      onUpdate({ overlay, live });
+    } catch {
+      // Ignore aborted/failed tick; next interval will retry cleanly
+    } finally {
+      if (activeController === ctrl) {
+        activeController = null;
+        inFlight = false;
+      }
+    }
   }
 
-  const timer = setInterval(tick, intervalMs);
+  const timer = setInterval(() => { tick(false); }, intervalMs);
   const onVis = () => {
-    if (!document.hidden) tick();
+    if (!document.hidden) tick(false);
   };
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onVis);
   }
-  if (immediate) tick();
+  if (immediate) tick(false);
 
   return () => {
     stopped = true;
     clearInterval(timer);
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+    inFlight = false;
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', onVis);
     }

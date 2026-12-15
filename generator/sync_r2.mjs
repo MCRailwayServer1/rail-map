@@ -38,21 +38,18 @@ export function collectManifestFiles(outDir, manifest) {
       }
     }
   }
-  // Optional 3D building/viaduct greedy meshes (bldg/index.json + bldg/{rx}/{rz}.bin)
+  // Optional 3D building/viaduct greedy meshes (bldg/index.json + bldg/{rx}/{rz}.bin + ground/{rx}/{rz}.webp)
   const bldgIdxPath = path.join(outDir, 'bldg', 'index.json');
   if (fs.existsSync(bldgIdxPath)) {
-    try {
-      const bidx = JSON.parse(fs.readFileSync(bldgIdxPath, 'utf8'));
-      rels.add('bldg/index.json');
-      const regs = Array.isArray(bidx?.regions) ? bidx.regions : [];
-      for (let i = 0; i < regs.length; i += 2) {
-        const bp = `bldg/${regs[i]}/${regs[i + 1]}.bin`;
-        if (fs.existsSync(path.join(outDir, bp))) rels.add(bp);
-        const gp = `ground/${regs[i]}/${regs[i + 1]}.webp`;
-        if (fs.existsSync(path.join(outDir, gp))) rels.add(gp);
+    const bidx = JSON.parse(fs.readFileSync(bldgIdxPath, 'utf8'));
+    rels.add('bldg/index.json');
+    const regs = Array.isArray(bidx?.regions) ? bidx.regions : [];
+    const hasGroundDir = fs.existsSync(path.join(outDir, 'ground'));
+    for (let i = 0; i < regs.length; i += 2) {
+      rels.add(`bldg/${regs[i]}/${regs[i + 1]}.bin`);
+      if (hasGroundDir) {
+        rels.add(`ground/${regs[i]}/${regs[i + 1]}.webp`);
       }
-    } catch {
-      // Ignore malformed optional index
     }
   }
   return Array.from(rels).map((rel) => ({ full: path.join(outDir, rel), rel }));
@@ -156,6 +153,72 @@ export function validateDistDir(outDir) {
   if (missingCount > 0) {
     throw new Error(`Aborting R2 sync: ${missingCount} tiles/heightmaps referenced in manifest.json are missing or invalid (e.g. ${firstMissing})`);
   }
+
+  // Validate optional 3D buildings & natural ground texture layer when present
+  const bldgDir = path.join(outDir, 'bldg');
+  const bldgIdxPath = path.join(bldgDir, 'index.json');
+  const groundDir = path.join(outDir, 'ground');
+  const hasBldgDir = fs.existsSync(bldgDir) && fs.statSync(bldgDir).isDirectory();
+  const hasBldgIdx = fs.existsSync(bldgIdxPath);
+  const hasGroundDir = fs.existsSync(groundDir) && fs.statSync(groundDir).isDirectory();
+
+  if ((hasBldgDir || hasGroundDir) && !hasBldgIdx) {
+    const hasEntries = (dir) => fs.existsSync(dir) && fs.readdirSync(dir).length > 0;
+    if (hasEntries(bldgDir) || hasEntries(groundDir)) {
+      throw new Error(`Aborting R2 sync: bldg/ or ground/ files exist without ${bldgIdxPath}`);
+    }
+  }
+
+  if (hasBldgIdx) {
+    let bidx;
+    try {
+      bidx = JSON.parse(fs.readFileSync(bldgIdxPath, 'utf8'));
+    } catch (err) {
+      throw new Error(`Aborting R2 sync: malformed bldg/index.json (${err?.message || err})`);
+    }
+    const regs = bidx?.regions;
+    if (!Array.isArray(regs) || regs.length % 2 !== 0) {
+      throw new Error('Aborting R2 sync: bldg/index.json "regions" must be an even-length array');
+    }
+    let bldgMissing = 0;
+    let firstBldgMissing = '';
+    for (let i = 0; i < regs.length; i += 2) {
+      const rx = regs[i], rz = regs[i + 1];
+      if (!Number.isInteger(rx) || !Number.isInteger(rz)) {
+        throw new Error(`Aborting R2 sync: bldg/index.json contains non-integer region coord at index ${i}`);
+      }
+      const bp = path.join(bldgDir, String(rx), `${rz}.bin`);
+      let bOk = false;
+      try {
+        bOk = fs.statSync(bp).size >= 16;
+      } catch {
+        bOk = false;
+      }
+      if (!bOk) {
+        bldgMissing++;
+        if (!firstBldgMissing) firstBldgMissing = path.relative(outDir, bp);
+      }
+      if (hasGroundDir) {
+        const gp = path.join(groundDir, String(rx), `${rz}.webp`);
+        let gOk = false;
+        try {
+          gOk = fs.statSync(gp).size > 0;
+        } catch {
+          gOk = false;
+        }
+        if (!gOk) {
+          bldgMissing++;
+          if (!firstBldgMissing) firstBldgMissing = path.relative(outDir, gp);
+        }
+      }
+    }
+    if (bldgMissing > 0) {
+      throw new Error(
+        `Aborting R2 sync: ${bldgMissing} building/ground files referenced in bldg/index.json are missing or invalid (e.g. ${firstBldgMissing})`
+      );
+    }
+  }
+
   return manifest;
 }
 
@@ -228,8 +291,16 @@ async function main() {
     }
 
     const item = { ...f, key, hash, mtimeMs, size };
-    if (f.rel === 'manifest.json') phase2.push(item);
+    if (f.rel === 'manifest.json' || f.rel === 'bldg/index.json') phase2.push(item);
     else phase1.push(item);
+  }
+
+  const prevBldgIdxKey = prefix ? `${prefix}/bldg/index.json` : 'bldg/index.json';
+  if (!allowMassDelete && prevScope[prevBldgIdxKey] && !currentKeys.has(prevBldgIdxKey)) {
+    throw new Error(
+      `Aborting R2 sync: previously published buildings layer (${prevBldgIdxKey}) is missing from ${outDir}. ` +
+      'Check if build_buildings.py failed, or re-run with --allow-mass-delete if intentionally disabling.'
+    );
   }
 
   const liveKey = prefix ? `${prefix}/live.json` : 'live.json';
