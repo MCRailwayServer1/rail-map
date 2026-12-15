@@ -4,15 +4,10 @@
  *   1. Direct HTTP (`MTR_API_URL`, e.g. http://127.0.0.1:8888)
  *   2. Podman container fallback (`MTR_CONTAINER`, default "minecraft-rail")
  *
- * Filters departures down to only currently-running trains + departures in the next 20 min,
- * shrinking the payload from ~300 KB down to ~6-12 KB while preserving millisecond accuracy!
+ * Keeps current services and departures in the next hour.
  */
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
-const DAY_MS = 86_400_000;
-const HALF_DAY_MS = 43_200_000;
+import { fetchMtrJson } from './live_transport.mjs';
+import { correctLiveArrivals } from './live_arrivals.mjs';
 
 let cachedRoutesMeta = null;
 let cachedRoutesMetaAt = 0;
@@ -21,46 +16,76 @@ let cachedSnapshotAt = 0;
 let nextFetchAllowedAt = 0;
 let inflightPromise = null;
 
-async function fetchMtrJson(endpointPath) {
-  const apiUrl = process.env.MTR_API_URL;
-  if (apiUrl) {
-    const base = apiUrl.replace(/\/+$/, '');
-    const res = await fetch(`${base}${endpointPath}`, { signal: AbortSignal.timeout(4000) });
-    if (!res.ok) throw new Error(`HTTP ${res.status} from ${endpointPath}`);
-    return res.json();
-  }
-  const container = process.env.MTR_CONTAINER || 'minecraft-rail';
-  const port = process.env.MTR_PORT || '8888';
-  const { stdout } = await execFileAsync(
-    'podman',
-    ['exec', container, 'curl', '-sS', '--max-time', '4', `http://127.0.0.1:${port}${endpointPath}`],
-    { maxBuffer: 8 * 1024 * 1024 }
-  );
-  return JSON.parse(stdout);
-}
-
 async function getRoutesMeta() {
   const now = Date.now();
   if (cachedRoutesMeta && now - cachedRoutesMetaAt < 60_000) {
     return cachedRoutesMeta;
   }
   const sr = await fetchMtrJson('/mtr/api/map/stations-and-routes');
+  if (!Array.isArray(sr?.data?.routes)) throw new Error('Invalid /map/stations-and-routes response');
   const map = new Map();
-  for (const r of sr?.data?.routes || []) {
+  for (const r of sr.data.routes) {
     if (r.hidden) continue;
     const durations = Array.isArray(r.durations) ? r.durations : [];
     const stations = Array.isArray(r.stations) ? r.stations : [];
     const dwells = stations.map((s) => Number(s.dwellTime || 0));
     const stationIds = stations.map((s) => String(s.id || ''));
     const platformNames = stations.map((s) => String(s.name || ''));
-    let totalDur = 0;
-    for (const d of durations) totalDur += d;
-    for (let i = 1; i < dwells.length; i++) totalDur += dwells[i];
-    map.set(r.id, { durations, dwells, stationIds, platformNames, totalDur });
+    // Upstream durations may include an extra depot/inter-route transition after the
+    // last operating stop. Origin departure -> end departure only uses the N-1
+    // operating hops plus dwells at every stop except the origin.
+    const operatingHops = stations.length - 1;
+    if (operatingHops < 1 || durations.length < operatingHops) continue;
+    const hops = durations.slice(0, operatingHops);
+    if ([...hops, ...dwells].some(t => !Number.isFinite(t) || t < 0)) continue;
+    const totalDur = hops.reduce((sum, duration, i) => sum + duration + dwells[i + 1], 0);
+    map.set(String(r.id), { durations, dwells, stationIds, platformNames, totalDur });
   }
   cachedRoutesMeta = map;
   cachedRoutesMetaAt = now;
   return map;
+}
+
+function parseDeparturesResponse(depRes) {
+  const depData = depRes?.data;
+  if (!depData || typeof depData !== 'object' || Array.isArray(depData)) {
+    throw new Error('Invalid /map/departures response: missing data');
+  }
+  const serverTime = Number(depData.cachedResponseTime);
+  if (!Number.isFinite(serverTime) || serverTime <= 0) {
+    throw new Error('Invalid /map/departures response: invalid cachedResponseTime');
+  }
+  if (!Array.isArray(depData.departures)) {
+    throw new Error('Invalid /map/departures response: departures is not an array');
+  }
+  for (const rDep of depData.departures) {
+    if (!rDep || typeof rDep !== 'object' || Array.isArray(rDep)) {
+      throw new Error('Invalid /map/departures response: invalid route entry');
+    }
+    if (rDep.id === undefined || rDep.id === null || rDep.id === '') {
+      throw new Error('Invalid /map/departures response: missing route id');
+    }
+    if (!Array.isArray(rDep.departures)) {
+      throw new Error('Invalid /map/departures response: route departures is not an array');
+    }
+    for (const g of rDep.departures) {
+      if (!g || typeof g !== 'object' || Array.isArray(g)) {
+        throw new Error('Invalid /map/departures response: invalid deviation group');
+      }
+      if (!Number.isFinite(g.deviation)) {
+        throw new Error('Invalid /map/departures response: invalid deviation');
+      }
+      if (!Array.isArray(g.departures)) {
+        throw new Error('Invalid /map/departures response: deviation departures is not an array');
+      }
+      for (const raw of g.departures) {
+        if (!Number.isFinite(raw)) {
+          throw new Error('Invalid /map/departures response: invalid departure time');
+        }
+      }
+    }
+  }
+  return { serverTime, depRoutes: depData.departures };
 }
 
 export async function buildLiveMtrSnapshot() {
@@ -70,12 +95,11 @@ export async function buildLiveMtrSnapshot() {
     fetchMtrJson('/mtr/api/map/clients').catch(() => ({ data: { clients: [] } })),
   ]);
 
-  const serverTime = Number(depRes?.data?.cachedResponseTime || depRes?.currentTime || Date.now());
+  const { serverTime, depRoutes } = parseDeparturesResponse(depRes);
   const routesOut = {};
-  let activeTrainHint = 0;
 
-  for (const rDep of depRes?.data?.departures || []) {
-    const meta = routesMeta.get(rDep.id);
+  for (const rDep of depRoutes) {
+    const meta = routesMeta.get(String(rDep.id));
     if (!meta || meta.durations.length === 0) continue;
 
     // Keep trains currently running (-totalDur - dwell0 - 60s buffer) plus upcoming 60 min (+3600s)
@@ -84,17 +108,16 @@ export async function buildLiveMtrSnapshot() {
     const maxRel = 3_600_000;
     const groups = [];
 
-    for (const g of rDep.departures || []) {
-      const dev = Number(g.deviation || 0);
+    for (const g of rDep.departures) {
+      const dev = Number(g.deviation);
       const rels = [];
-      for (const raw of g.departures || []) {
-        const rel = raw > HALF_DAY_MS ? raw - DAY_MS : raw;
+      for (const raw of g.departures) {
+        // Upstream values are end-station scheduled departures (including the end
+        // dwell) relative to cachedResponseTime. Convert to origin scheduled departure.
+        const rel = Number(raw) - meta.totalDur;
         const adj = rel + dev;
         if (adj >= minRel && adj <= maxRel) {
           rels.push(rel);
-          if (adj <= (meta.dwells[0] || 0) && -adj <= meta.totalDur) {
-            activeTrainHint++;
-          }
         }
       }
       if (rels.length > 0) {
@@ -103,13 +126,27 @@ export async function buildLiveMtrSnapshot() {
     }
 
     if (groups.length > 0) {
-      routesOut[rDep.id] = {
+      routesOut[String(rDep.id)] = {
         durations: meta.durations,
         dwells: meta.dwells,
         stationIds: meta.stationIds,
         platformNames: meta.platformNames,
         departures: groups,
       };
+    }
+  }
+
+  await correctLiveArrivals(routesOut, serverTime, body => fetchMtrJson('/mtr/api/map/arrivals', body));
+
+  // A correction can move a departure across either end of the active window.
+  let activeTrainHint = 0;
+  for (const [rid, route] of Object.entries(routesOut)) {
+    const { totalDur, dwells } = routesMeta.get(rid);
+    for (const { dev, rels } of route.departures) {
+      for (const rel of rels) {
+        const adjusted = rel + dev;
+        if (adjusted <= dwells[0] && adjusted >= -totalDur) activeTrainHint++;
+      }
     }
   }
 

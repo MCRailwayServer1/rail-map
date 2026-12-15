@@ -462,6 +462,56 @@ function makeRouteMatcher(filter) {
 }
 
 /**
+ * Check live route data against static overlay route without importing routing/transit.js
+ * (this SDK is served standalone). Legacy snapshots without stationIds/platformNames stay accepted,
+ * while clear station-order or platform mismatches are excluded.
+ */
+function isLiveRouteCompatible(overlay, rt, rLive) {
+  const stops = rt?.stops;
+  if (!Array.isArray(stops) || stops.length < 2) return false;
+  const expectedHops = stops.length - 1;
+  const durs = rLive?.durations ?? rLive?.d;
+  if (!Array.isArray(durs) || durs.length < expectedHops) return false;
+  for (let i = 0; i < expectedHops; i++) {
+    const v = Number(durs[i]);
+    if (!Number.isFinite(v) || v < 0) return false;
+  }
+  const dwells = rLive?.dwells ?? rLive?.w;
+  if (Array.isArray(dwells)) {
+    const limit = Math.min(dwells.length, stops.length);
+    for (let i = 0; i < limit; i++) {
+      const v = Number(dwells[i]);
+      if (!Number.isFinite(v) || v < 0) return false;
+    }
+  }
+
+  const liveSids = Array.isArray(rLive?.stationIds)
+    ? rLive.stationIds
+    : (Array.isArray(rLive?.s) ? rLive.s : null);
+  if (liveSids) {
+    if (liveSids.length !== stops.length) return false;
+    // Overlay stop.sid is the index into overlay.stations.
+    for (let i = 0; i < stops.length; i++) {
+      const hex = overlay.stations?.[stops[i].sid]?.hexId;
+      if (hex && hex !== liveSids[i]) return false;
+    }
+  }
+
+  const livePfs = Array.isArray(rLive?.platformNames)
+    ? rLive.platformNames
+    : (Array.isArray(rLive?.p) ? rLive.p : null);
+  if (livePfs) {
+    if (livePfs.length !== stops.length) return false;
+    for (let i = 0; i < stops.length; i++) {
+      const staticPf = String(stops[i]?.pf ?? '').trim();
+      const livePf = String(livePfs[i] ?? '').trim();
+      if (staticPf && livePf && staticPf !== livePf) return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Summarize per-route active train counts, upcoming departures, and max delay
  * for routes matching `filter` (string substring, RegExp, routeId array, or predicate).
  */
@@ -482,12 +532,18 @@ export function summarizeRoutes(overlay, liveRes, filter = null, opts = {}) {
     let maxDevSec = 0;
     let nextDepSec = null;
 
-    if (rLive && Array.isArray(rLive.durations) && rLive.durations.length > 0) {
+    if (
+      rLive &&
+      Array.isArray(rLive.durations) &&
+      rLive.durations.length > 0 &&
+      isLiveRouteCompatible(overlay, rt, rLive)
+    ) {
       const durs = rLive.durations;
-      const dwells = rLive.dwells || [];
+      const dwells = Array.isArray(rLive.dwells) ? rLive.dwells : [];
       const dwell0 = Number(dwells[0] || 0);
+      const nHops = Math.max(0, (rt.stops || []).length - 1);
       let totalDur = 0;
-      for (let i = 0; i < durs.length; i++) {
+      for (let i = 0; i < nHops; i++) {
         totalDur += Number(durs[i] || 0) + Number(dwells[i + 1] || 0);
       }
 
@@ -696,28 +752,35 @@ export function getStationDepartures(overlay, liveRes, stationNames, opts = {}) 
     if (!match(rt)) continue;
     const rLive = routesLive[rt.id];
     if (!rLive || !Array.isArray(rLive.durations) || rLive.durations.length === 0) continue;
+    if (!isLiveRouteCompatible(overlay, rt, rLive)) continue;
 
     const stops = rt.stops || [];
     const durs = rLive.durations;
-    const dwells = rLive.dwells || [];
+    const dwells = Array.isArray(rLive.dwells) ? rLive.dwells : [];
+    const dwell0 = Number(dwells[0] || 0);
 
     for (let si = 0; si < stops.length - 1; si++) {
       const sName = String(stops[si].name || '').split('|')[0];
       if (!targetNames.has(sName)) continue;
 
-      let offsetArr = 0;
-      for (let k = 0; k < si && k < durs.length; k++) {
-        offsetArr += Number(durs[k] || 0) + (k > 0 ? Number(dwells[k] || 0) : 0);
+      let arrOff = 0;
+      if (si === 0) {
+        arrOff = -dwell0;
+      } else {
+        for (let k = 0; k < si && k < durs.length; k++) {
+          arrOff += Number(durs[k] || 0) + (k > 0 ? Number(dwells[k] || 0) : 0);
+        }
       }
-      const dw = Number(dwells[si] || 0);
+      const depOff = arrOff + Number(dwells[si] || 0);
       const dest = String(stops[stops.length - 1]?.name || '').split('|')[0];
       const pf = stops[si].pf || '';
 
       for (const grp of (rLive.departures || [])) {
         const dev = Number(grp.dev || 0);
         for (const rel of (grp.rels || [])) {
-          const arrInMs = Number(rel) + dev + offsetArr - dtSinceFetch;
-          const depInMs = arrInMs + (si === 0 ? 0 : dw);
+          const baseMs = Number(rel) + dev - dtSinceFetch;
+          const arrInMs = baseMs + arrOff;
+          const depInMs = baseMs + depOff;
           if (depInMs >= -2000 && depInMs <= horizonMs) {
             const arrSec = Math.round(arrInMs / 1000);
             const depSec = Math.round(depInMs / 1000);
@@ -742,7 +805,7 @@ export function getStationDepartures(overlay, liveRes, stationNames, opts = {}) 
     }
   }
 
-  hits.sort((a, b) => a.depSec - b.depSec);
+  hits.sort((a, b) => a.depSec - b.depSec || a.arrSec - b.arrSec);
   return hits.slice(0, limit);
 }
 

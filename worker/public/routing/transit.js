@@ -249,13 +249,8 @@ export function prepareLiveSchedules(snapshot, routeById) {
       }
     }
     depList.sort((a, b) => a.t0 - b.t0);
-    const dedup = [];
-    for (const d of depList) {
-      if (dedup.length === 0 || Math.abs(d.t0 - dedup[dedup.length - 1].t0) > 1000) {
-        dedup.push(d);
-      }
-    }
-    rLive._depList = dedup;
+    // Keep every departure: near-simultaneous entries are ambiguous, not safely mergeable.
+    rLive._depList = depList;
   }
 }
 
@@ -320,7 +315,7 @@ export function sliceRoutePts(rt, i0, i1) {
   return rt.stops.slice(i0, i1 + 1).map((s) => [s.x, s.z]);
 }
 
-/** Binary search for up to maxCount real departures at stop sIdx with depMs >= minRelMs. */
+/** Find up to maxCount distinct departure times at stop sIdx with depMs >= minRelMs. */
 export function findNextLiveDeps(rLive, sIdx, minRelMs, dtSinceFetch, maxCount = 1) {
   const deps = rLive?._depList;
   if (!deps || deps.length === 0 || !rLive._stopDepOff) return [];
@@ -336,6 +331,9 @@ export function findNextLiveDeps(rLive, sIdx, minRelMs, dtSinceFetch, maxCount =
   const out = [];
   for (let i = lo; i < deps.length && out.length < maxCount; i++) {
     const d = deps[i];
+    // Equal adjusted times on this route give identical connections. Keep all
+    // trips in _depList, but spend only one search slot per exact timestamp.
+    if (i > lo && d.t0 === deps[i - 1].t0) continue;
     out.push({
       depMs: d.t0 + off - dtSinceFetch,
       t0: d.t0,
@@ -346,26 +344,30 @@ export function findNextLiveDeps(rLive, sIdx, minRelMs, dtSinceFetch, maxCount =
 }
 
 /** Match the exact same-vehicle continuation departure on toLive (sIdx = 0) after 種別変更. */
-export function matchThroughLiveDep(toLive, expectedDepMs, dtSinceFetch, tolMs = 25_000) {
+export function matchThroughLiveDep(toLive, expectedDepMs, dtSinceFetch, tolMs = 25_000, minDepMs = -Infinity) {
   const deps = toLive?._depList;
   if (!deps || deps.length === 0) return null;
   const targetT0 = expectedDepMs + dtSinceFetch;
+  const minT0 = Number.isFinite(minDepMs) ? minDepMs + dtSinceFetch : -Infinity;
+  const lowerT0 = Math.max(targetT0 - tolMs, minT0);
+  const upperT0 = targetT0 + tolMs;
+  if (lowerT0 > upperT0) return null;
   let lo = 0, hi = deps.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if (deps[mid].t0 < targetT0) lo = mid + 1;
+    if (deps[mid].t0 < lowerT0) lo = mid + 1;
     else hi = mid;
   }
   let best = null;
   let bestDiff = tolMs + 1;
-  for (let i = Math.max(0, lo - 1); i <= Math.min(deps.length - 1, lo); i++) {
+  for (let i = lo; i < deps.length && deps[i].t0 <= upperT0; i++) {
     const diff = Math.abs(deps[i].t0 - targetT0);
     if (diff < bestDiff) {
       bestDiff = diff;
       best = deps[i];
     }
   }
-  if (!best || bestDiff > tolMs) return null;
+  if (!best) return null;
   return {
     depMs: best.t0 - dtSinceFetch,
     t0: best.t0,
@@ -953,15 +955,16 @@ export function evaluateCandidateRealtime(ctx, cand, nowEpochMs, dtSinceFetch, m
           const nextRLive = liveSnapshot.routes[nextLg.route.id];
           if (!nextRLive?._depList?.length) { ok = false; break; }
           const endIdx = lg.route.stops.length - 1;
+          const arrAtEndMs = depMs + (rLive._stopArrOff[endIdx] - depOff);
           const expectedNextDepMs = depMs + (rLive._stopDepOff[endIdx] - depOff);
-          const nextDep = matchThroughLiveDep(nextRLive, expectedNextDepMs, dtSinceFetch, 25_000);
+          const nextDep = matchThroughLiveDep(nextRLive, expectedNextDepMs, dtSinceFetch, 25_000, arrAtEndMs);
           if (!nextDep) { ok = false; break; }
           blkThRes.push({
             connIdx: li,
-            arrMs,
+            arrMs: arrAtEndMs,
             depMs: nextDep.depMs,
-            dwellMs: Math.max(0, nextDep.depMs - arrMs),
-            arrEpoch: nowEpochMs + arrMs,
+            dwellMs: Math.max(0, nextDep.depMs - arrAtEndMs),
+            arrEpoch: nowEpochMs + arrAtEndMs,
             depEpoch: nowEpochMs + nextDep.depMs,
           });
           curDep = nextDep;
@@ -1165,7 +1168,8 @@ export function findRealtimeTransferPath(ctx, stationIds, opts = {}) {
           let matched = null;
           for (const cd of candDeps) {
             const expectedNextDep = cd.depMs + (endDepOff - depOff);
-            const nd = matchThroughLiveDep(nextLive, expectedNextDep, dtSinceFetch, 25_000);
+            const arrAtLast = cd.depMs + (rLive._stopArrOff[lastIdx] - depOff);
+            const nd = matchThroughLiveDep(nextLive, expectedNextDep, dtSinceFetch, 25_000, arrAtLast);
             if (nd) { matched = { cd, nd }; break; }
           }
           if (!matched) continue;

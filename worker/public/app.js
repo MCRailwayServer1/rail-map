@@ -1246,28 +1246,26 @@ function computeLiveTrains(nowPerf = performance.now()) {
 function getStationLiveArrivals(stationId, limit = 6) {
   if (!isLiveFresh() || !liveSnapshot.routes) return [];
   const dtSinceFetch = liveBaseOffsetMs + Math.max(0, performance.now() - liveFetchedPerf);
+  const nowMs = Date.now();
   const hits = [];
   for (const [rid, rLive] of Object.entries(liveSnapshot.routes)) {
     if (rLive._incompatible) continue;
     const rt = routeById.get(rid);
     if (!rt) continue;
     const stops = rt.stops || [];
-    const durs = rLive.durations || [];
-    const dwells = rLive.dwells || [];
-    for (let si = 0; si < stops.length; si++) {
+    if (!rLive._stopArrOff || !rLive._stopDepOff) continue;
+    for (let si = 0; si < stops.length - 1; si++) {
       if (stops[si].sid !== stationId) continue;
-      let offsetArr = 0;
-      for (let k = 0; k < si && k < durs.length; k++) {
-        offsetArr += durs[k] + (k > 0 ? (dwells[k] || 0) : 0);
-      }
-      const dw = dwells[si] || 0;
+      const arrOff = rLive._stopArrOff[si];
+      const depOff = rLive._stopDepOff[si];
       const dest = (stops[stops.length - 1]?.name || '').split('|')[0];
       for (const grp of (rLive.departures || [])) {
         const dev = grp.dev || 0;
         for (const rel of (grp.rels || [])) {
-          const arrInMs = (rel + dev + offsetArr) - dtSinceFetch;
-          const depInMs = arrInMs + dw;
-          if (depInMs >= -2000 && arrInMs <= 900_000) {
+          const baseMs = Number(rel) + dev - dtSinceFetch;
+          const arrInMs = baseMs + arrOff;
+          const depInMs = baseMs + depOff;
+          if (depInMs >= -2000 && depInMs <= 900_000) {
             hits.push({
               route: rt,
               rIdx: overlay.routes.indexOf(rt),
@@ -1276,6 +1274,7 @@ function getStationLiveArrivals(stationId, limit = 6) {
               pf: stops[si].pf || '',
               arrSec: Math.round(arrInMs / 1000),
               depSec: Math.round(depInMs / 1000),
+              depEpochMs: nowMs + depInMs,
               devSec: Math.round(dev / 1000),
             });
           }
@@ -1283,7 +1282,7 @@ function getStationLiveArrivals(stationId, limit = 6) {
       }
     }
   }
-  hits.sort((a, b) => a.arrSec - b.arrSec);
+  hits.sort((a, b) => a.depSec - b.depSec || a.arrSec - b.arrSec);
   return hits.slice(0, limit);
 }
 
@@ -2640,14 +2639,17 @@ function renderStationInfo(st) {
       html += `<div class="sp-sec"><div class="sp-sec-h">● リアルタイム発車案内 (${arrs.length})</div>`;
       html += arrs
         .map((a) => {
-          const eta = a.arrSec <= 2 ? '停車中' : (a.arrSec >= 60 ? `${Math.floor(a.arrSec / 60)}分${a.arrSec % 60}秒` : `あと${a.arrSec}秒`);
+          const eta = a.arrSec <= 2
+            ? '停車中'
+            : (a.depSec >= 60 ? `${Math.floor(a.depSec / 60)}分${a.depSec % 60}秒` : `あと${Math.max(0, a.depSec)}秒`);
+          const depClock = fmtClock(a.depEpochMs);
           const dev = a.devSec > 1 ? ` (+${a.devSec}s)` : '';
           return `<div class="route-pill" style="border-left-color:${a.route.color}" data-ridx="${a.rIdx}">
             <div class="route-main">
               <div class="route-name">${routeModeBadgeHtml(a.route)}${escHtml(a.title)}${pfBadgeHtml(a.pf)}</div>
               <div class="route-sub">→ ${escHtml(a.dest)} 方面${escHtml(dev)}</div>
             </div>
-            <span class="dist-val">${eta}</span>
+            <span class="dist-val">${depClock ? `${depClock} ` : ''}${eta}</span>
           </div>`;
         })
         .join('');
