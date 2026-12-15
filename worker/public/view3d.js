@@ -617,24 +617,26 @@ export class RailMap3D {
     this._bldgInflight.clear();
   }
 
-  _evictBldgCache(protectKey = null, targetRegions = this.maxBldgRegions) {
-    if (this.bldgCache.size <= targetRegions && this.bldgBytes <= this.maxBldgBytes) return;
+  _evictBldgCache(protectKey = null, targetRegions = this.maxBldgRegions, targetBytes = this.maxBldgBytes, minEvictDist = -1) {
+    if (this.bldgCache.size <= targetRegions && this.bldgBytes <= targetBytes) return true;
     const crx = Math.floor(this.targetX / 512);
     const crz = Math.floor(this.targetZ / 512);
     const entries = Array.from(this.bldgCache.entries())
       .filter(([k]) => k !== protectKey)
+      .map(([k, v]) => {
+        const [rx, rz] = k.split(',').map(Number);
+        const dist = Math.max(Math.abs(rx - crx), Math.abs(rz - crz));
+        return [k, v, dist];
+      })
+      .filter(([, , dist]) => minEvictDist < 0 || dist > minEvictDist)
       .sort((a, b) => {
         const aLoad = a[1].state === 'loading' ? 1 : 0;
         const bLoad = b[1].state === 'loading' ? 1 : 0;
         if (aLoad !== bLoad) return aLoad - bLoad;
-        const [arx, arz] = a[0].split(',').map(Number);
-        const [brx, brz] = b[0].split(',').map(Number);
-        const ad = Math.max(Math.abs(arx - crx), Math.abs(arz - crz));
-        const bd = Math.max(Math.abs(brx - crx), Math.abs(brz - crz));
-        return bd - ad || a[1].ts - b[1].ts; // evict farthest region first
+        return b[2] - a[2] || a[1].ts - b[1].ts; // evict farthest region first
       });
     for (const [oldKey, oldVal] of entries) {
-      if (this.bldgCache.size <= targetRegions && this.bldgBytes <= this.maxBldgBytes) break;
+      if (this.bldgCache.size <= targetRegions && this.bldgBytes <= targetBytes) break;
       oldVal.abort?.abort();
       this._bldgInflight.delete(oldVal);
       if (oldVal.opaqueVbo) this.gl.deleteBuffer(oldVal.opaqueVbo);
@@ -642,6 +644,7 @@ export class RailMap3D {
       this.bldgBytes = Math.max(0, this.bldgBytes - (oldVal.bytes || 0));
       this.bldgCache.delete(oldKey);
     }
+    return this.bldgCache.size <= targetRegions && this.bldgBytes <= targetBytes;
   }
 
   _loadBldgIndex() {
@@ -747,13 +750,20 @@ export class RailMap3D {
     return { vbo, verts: count * 6 };
   }
 
-  _ensureBldgRegion(rx, rz) {
+  _ensureBldgRegion(rx, rz, curRad = 1) {
     const key = `${rx},${rz}`;
     if (!this.bldgSet.has(key)) return null;
     const now = performance.now();
+    const crx = Math.floor(this.targetX / 512);
+    const crz = Math.floor(this.targetZ / 512);
+    const camSig = `${crx},${crz},${curRad}`;
+    const reqDist = Math.max(Math.abs(rx - crx), Math.abs(rz - crz));
+
     let entry = this.bldgCache.get(key);
     if (entry) {
       if (entry.state === 'err' && now >= entry.retryAt) {
+        this.bldgCache.delete(key);
+      } else if (entry.state === 'budget' && entry.budgetCam !== camSig) {
         this.bldgCache.delete(key);
       } else {
         entry.ts = now;
@@ -762,12 +772,23 @@ export class RailMap3D {
     }
     if (this._bldgInflight.size >= 4) return null;
 
-    if (this.bldgCache.size >= this.maxBldgRegions) {
-      this._evictBldgCache(null, Math.max(0, this.maxBldgRegions - 1));
+    // Evict strictly farther regions before fetching; never thrash closer visible regions!
+    if (this.bldgCache.size >= this.maxBldgRegions || this.bldgBytes >= this.maxBldgBytes) {
+      const hasRoom = this._evictBldgCache(
+        null,
+        Math.max(0, this.maxBldgRegions - 1),
+        this.maxBldgBytes,
+        reqDist
+      );
+      if (!hasRoom && this.bldgBytes >= this.maxBldgBytes) {
+        const skipped = { state: 'budget', opaqueVbo: null, opaqueVerts: 0, glassVbo: null, glassVerts: 0, bytes: 0, ts: now, retryAt: 0, budgetCam: camSig, abort: null };
+        this.bldgCache.set(key, skipped);
+        return skipped;
+      }
     }
 
     const abort = new AbortController();
-    entry = { state: 'loading', opaqueVbo: null, opaqueVerts: 0, glassVbo: null, glassVerts: 0, bytes: 0, ts: now, retryAt: 0, abort };
+    entry = { state: 'loading', opaqueVbo: null, opaqueVerts: 0, glassVbo: null, glassVerts: 0, bytes: 0, ts: now, retryAt: 0, budgetCam: '', abort };
     this.bldgCache.set(key, entry);
     this._bldgInflight.add(entry);
 
@@ -806,6 +827,32 @@ export class RailMap3D {
           entry.retryAt = performance.now() + 20_000;
           return;
         }
+
+        // Pre-check required GPU vertex buffer bytes BEFORE allocating Float32Array / VBO!
+        // 1 face = 6 vertices * 6 Float32 attrs * 4 bytes = 144 bytes.
+        const estBytes = (opCount + glCount) * 144;
+        if (estBytes > this.maxBldgBytes) {
+          entry.abort = null;
+          entry.state = 'oversize';
+          entry.ts = performance.now();
+          return;
+        }
+        const curCrx = Math.floor(this.targetX / 512);
+        const curCrz = Math.floor(this.targetZ / 512);
+        const curDist = Math.max(Math.abs(rx - curCrx), Math.abs(rz - curCrz));
+        const curCamSig = `${curCrx},${curCrz},${this.dist > 1400 ? 2 : 1}`;
+        if (this.bldgBytes + estBytes > this.maxBldgBytes) {
+          const fits = this._evictBldgCache(key, this.maxBldgRegions, Math.max(0, this.maxBldgBytes - estBytes), curDist);
+          if (!fits) {
+            // Closer/equal-distance visible regions already fill the GPU budget; defer without thrashing!
+            entry.abort = null;
+            entry.state = 'budget';
+            entry.budgetCam = curCamSig;
+            entry.ts = performance.now();
+            return;
+          }
+        }
+
         const bx0 = rx * 512;
         const bz0 = rz * 512;
         const op = this._buildBldgVbo(dv, 16, opCount, bx0, bz0);
@@ -819,7 +866,7 @@ export class RailMap3D {
         entry.abort = null;
         entry.state = 'ready';
         entry.ts = performance.now();
-        this._evictBldgCache(key);
+        this._evictBldgCache(key, this.maxBldgRegions, this.maxBldgBytes, -1);
         this.scheduleRender();
       })
       .catch(() => {
@@ -1331,20 +1378,28 @@ export class RailMap3D {
         gl.cullFace(gl.BACK);
         gl.depthMask(true);
       }
+      // Visit nearest regions first so close urban buildings load & claim GPU budget before distant rings
+      const regionCoords = [];
       for (let rx = crx - rad; rx <= crx + rad; rx++) {
         for (let rz = crz - rad; rz <= crz + rad; rz++) {
-          const entry = this._ensureBldgRegion(rx, rz);
-          if (!entry || entry.state !== 'ready') continue;
-          const vbo = glassPass ? entry.glassVbo : entry.opaqueVbo;
-          const verts = glassPass ? entry.glassVerts : entry.opaqueVerts;
-          if (!vbo || verts <= 0) continue;
-          gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-          gl.enableVertexAttribArray(this.railLoc.aPos);
-          gl.enableVertexAttribArray(this.railLoc.aCol);
-          gl.vertexAttribPointer(this.railLoc.aPos, 3, gl.FLOAT, false, 24, 0);
-          gl.vertexAttribPointer(this.railLoc.aCol, 3, gl.FLOAT, false, 24, 12);
-          gl.drawArrays(gl.TRIANGLES, 0, verts);
+          const dx = rx - crx;
+          const dz = rz - crz;
+          regionCoords.push([rx, rz, Math.max(Math.abs(dx), Math.abs(dz)), dx * dx + dz * dz]);
         }
+      }
+      regionCoords.sort((a, b) => a[2] - b[2] || a[3] - b[3]);
+      for (const [rx, rz] of regionCoords) {
+        const entry = this._ensureBldgRegion(rx, rz, rad);
+        if (!entry || entry.state !== 'ready') continue;
+        const vbo = glassPass ? entry.glassVbo : entry.opaqueVbo;
+        const verts = glassPass ? entry.glassVerts : entry.opaqueVerts;
+        if (!vbo || verts <= 0) continue;
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.enableVertexAttribArray(this.railLoc.aPos);
+        gl.enableVertexAttribArray(this.railLoc.aCol);
+        gl.vertexAttribPointer(this.railLoc.aPos, 3, gl.FLOAT, false, 24, 0);
+        gl.vertexAttribPointer(this.railLoc.aCol, 3, gl.FLOAT, false, 24, 12);
+        gl.drawArrays(gl.TRIANGLES, 0, verts);
       }
       gl.depthMask(true);
       gl.disable(gl.CULL_FACE);

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * Encodes .cache/ground_png/r.{rx}.{rz}.png -> dist/ground/{rx}/{rz}.webp (256x256 WebP q80)
- * and updates dist/bldg/index.json generatedAt so clients refresh clean ground textures.
+ * Incrementally encodes .cache/ground_png/r.{rx}.{rz}.png -> dist/ground/{rx}/{rz}.webp (256x256 WebP q80),
+ * prunes stale ground textures no longer referenced in bldg/index.json,
+ * and marks `hasGround: true` in dist/bldg/index.json.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -30,6 +31,7 @@ async function main() {
   const args = parseArgs(process.argv);
   const cacheDir = path.resolve(ROOT, args.cache || './.cache');
   const outDir = path.resolve(ROOT, args.output || './dist');
+  const force = Boolean(args.force);
   const workers = Number(args.workers) > 0 ? Number(args.workers) : Math.max(1, os.cpus().length);
   sharp.concurrency(workers);
 
@@ -37,38 +39,89 @@ async function main() {
   if (!fs.existsSync(idxPath)) return;
   const idx = JSON.parse(fs.readFileSync(idxPath, 'utf8'));
   const regs = Array.isArray(idx.regions) ? idx.regions : [];
+  const activeSet = new Set();
   const srcDir = path.join(cacheDir, 'ground_png');
+  const groundDir = path.join(outDir, 'ground');
+  fs.mkdirSync(groundDir, { recursive: true });
+
   const jobs = [];
+  let skipped = 0;
   for (let i = 0; i < regs.length; i += 2) {
     const rx = regs[i], rz = regs[i + 1];
+    activeSet.add(`${rx},${rz}`);
     const src = path.join(srcDir, `r.${rx}.${rz}.png`);
-    if (fs.existsSync(src)) jobs.push([rx, rz, src]);
+    if (!fs.existsSync(src)) continue;
+    const dst = path.join(groundDir, String(rx), `${rz}.webp`);
+    if (!force && fs.existsSync(dst)) {
+      try {
+        const sst = fs.statSync(src);
+        const dstSt = fs.statSync(dst);
+        if (dstSt.size > 0 && dstSt.mtimeMs >= sst.mtimeMs) {
+          skipped++;
+          continue;
+        }
+      } catch {
+        // Re-encode on stat error
+      }
+    }
+    jobs.push([rx, rz, src, dst]);
+  }
+
+  // Prune stale WebP files for regions no longer in bldg/index.json
+  let pruned = 0;
+  for (const rxEnt of fs.readdirSync(groundDir, { withFileTypes: true })) {
+    if (!rxEnt.isDirectory()) continue;
+    const rxNum = Number(rxEnt.name);
+    if (!Number.isInteger(rxNum)) continue;
+    const rxPath = path.join(groundDir, rxEnt.name);
+    for (const fn of fs.readdirSync(rxPath)) {
+      if (!fn.endsWith('.webp')) continue;
+      const rzNum = Number(fn.slice(0, -5));
+      if (!Number.isInteger(rzNum)) continue;
+      if (!activeSet.has(`${rxNum},${rzNum}`)) {
+        try {
+          fs.unlinkSync(path.join(rxPath, fn));
+          pruned++;
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   const t0 = performance.now();
   let nextIdx = 0;
   let totalBytes = 0;
-  const pool = Array.from({ length: Math.min(workers, jobs.length) }, async () => {
-    while (nextIdx < jobs.length) {
-      const [rx, rz, src] = jobs[nextIdx++];
-      const dst = path.join(outDir, 'ground', String(rx), `${rz}.webp`);
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      const buf = await sharp(src).webp({ quality: 80, alphaQuality: 100, effort: 4 }).toBuffer();
-      const tmp = dst + '.tmp';
-      fs.writeFileSync(tmp, buf);
-      fs.renameSync(tmp, dst);
-      totalBytes += buf.length;
-    }
-  });
-  await Promise.all(pool);
+  if (jobs.length > 0) {
+    const pool = Array.from({ length: Math.min(workers, jobs.length) }, async () => {
+      while (nextIdx < jobs.length) {
+        const [, , src, dst] = jobs[nextIdx++];
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        const buf = await sharp(src).webp({ quality: 80, alphaQuality: 100, effort: 4 }).toBuffer();
+        const tmp = dst + '.tmp';
+        fs.writeFileSync(tmp, buf);
+        fs.renameSync(tmp, dst);
+        totalBytes += buf.length;
+      }
+    });
+    await Promise.all(pool);
+  }
 
-  // Bump bldg/index.json generatedAt so browser fetches fresh /ground/{rx}/{rz}.webp
-  idx.generatedAt = new Date().toISOString();
-  fs.writeFileSync(idxPath + '.tmp', JSON.stringify(idx));
-  fs.renameSync(idxPath + '.tmp', idxPath);
+  // Mark hasGround=true and bump generatedAt only when ground textures actually changed
+  const needIndexWrite = jobs.length > 0 || pruned > 0 || idx.hasGround !== true;
+  if (needIndexWrite) {
+    idx.hasGround = true;
+    if (jobs.length > 0 || pruned > 0) {
+      idx.generatedAt = new Date().toISOString();
+    }
+    fs.writeFileSync(idxPath + '.tmp', JSON.stringify(idx));
+    fs.renameSync(idxPath + '.tmp', idxPath);
+  }
 
   const dt = ((performance.now() - t0) / 1000).toFixed(2);
-  console.log(`[encode_ground_webp] Encoded ${jobs.length} WebP ground textures in ${dt}s (${(totalBytes / 1048576).toFixed(2)} MiB total)`);
+  console.log(
+    `[encode_ground_webp] Done in ${dt}s (encoded=${jobs.length}, skipped=${skipped}, pruned=${pruned}, ${(totalBytes / 1048576).toFixed(2)} MiB)`
+  );
 }
 
 main().catch((err) => { console.error(err); process.exit(1); });

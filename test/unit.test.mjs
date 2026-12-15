@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import sharp from 'sharp';
 
 import {
@@ -15,7 +16,8 @@ import {
   verifySession,
 } from '../worker/src/auth.ts';
 import workerHandler from '../worker/src/index.ts';
-import { validateDistDir } from '../generator/sync_r2.mjs';
+import { checkMissingOptionalLayers, validateDistDir } from '../generator/sync_r2.mjs';
+import { RailMap3D } from '../worker/public/view3d.js';
 import {
   checkSiteMassDelete,
   partitionSiteUploads,
@@ -54,6 +56,7 @@ test('all JS modules pass real Node syntax checks', () => {
     'worker/public/routing/transit.js',
     'worker/public/sdk/live.js',
     'generator/build_tiles.mjs',
+    'generator/encode_ground_webp.mjs',
     'generator/jxl_worker.mjs',
     'generator/live_mtr.mjs',
     'generator/live_server.mjs',
@@ -683,8 +686,199 @@ test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region 
     fs.writeFileSync(path.join(outDir, 'ground/-1/-1.webp'), Buffer.alloc(64));
     assert.ok(validateDistDir(outDir), 'accepts valid bldg + ground layer');
 
+    // 5b. Entire ground/ layer disappearance guard (R-04)
+    fs.writeFileSync(path.join(outDir, 'bldg/index.json'), JSON.stringify({ regions: [-1, -1], hasGround: true }));
+    fs.rmSync(path.join(outDir, 'ground'), { recursive: true, force: true });
+    assert.throws(() => validateDistDir(outDir), /hasGround=true/, 'rejects missing ground/ when bldg/index.json declares hasGround=true');
+    fs.writeFileSync(path.join(outDir, 'bldg/index.json'), JSON.stringify({ regions: [-1, -1] }));
+
+    const prevWithGround = { 'bldg/index.json': { hash: 'a' }, 'ground/-1/-1.webp': { hash: 'b' } };
+    assert.throws(
+      () => checkMissingOptionalLayers(prevWithGround, new Set(['bldg/index.json']), ''),
+      /natural ground texture layer/,
+      'rejects silent disappearance of entire ground/ layer compared to prevScope'
+    );
+    assert.doesNotThrow(
+      () => checkMissingOptionalLayers(prevWithGround, new Set(['bldg/index.json']), '', { allowMassDelete: true }),
+      'allows intentional ground/ disable with --allow-mass-delete'
+    );
+    assert.doesNotThrow(
+      () => checkMissingOptionalLayers(prevWithGround, new Set(['bldg/index.json', 'ground/-1/-1.webp']), ''),
+      'accepts intact ground/ layer'
+    );
+
     fs.unlinkSync(path.join(outDir, 'tiles/0/-1/-1.webp'));
     assert.throws(() => validateDistDir(outDir), /missing or invalid/, 'rejects manifest with missing tile');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('3D building GPU cache budget: nearest-priority eviction, thrash prevention, and full release on close (R-05)', () => {
+  const deleted = [];
+  const mockView = Object.create(RailMap3D.prototype);
+  mockView.gl = { deleteBuffer: (b) => deleted.push(b) };
+  mockView.targetX = 256; // region (0, 0)
+  mockView.targetZ = 256;
+  mockView.maxBldgRegions = 48;
+  mockView.maxBldgBytes = 100; // 100-byte synthetic budget
+  mockView.bldgBytes = 90;
+  mockView._bldgInflight = new Set();
+  mockView.bldgCache = new Map([
+    ['0,0', { state: 'ready', opaqueVbo: 'vbo_center', glassVbo: null, bytes: 50, ts: 10 }],
+    ['1,0', { state: 'ready', opaqueVbo: 'vbo_near', glassVbo: null, bytes: 40, ts: 20 }],
+  ]);
+
+  // Requesting a far region (2,0) needing 30 bytes (targetBytes=70) with minEvictDist=2 MUST NOT evict closer (0,0)/(1,0)
+  const fitsFar = mockView._evictBldgCache('2,0', 48, 70, 2);
+  assert.equal(fitsFar, false, 'must not evict closer visible regions for a farther region');
+  assert.equal(mockView.bldgCache.size, 2);
+  assert.equal(mockView.bldgBytes, 90);
+
+  // Requesting a closer region (0,0) needing 60 bytes (targetBytes=40) with minEvictDist=0 evicts farther (1,0)
+  const fitsNear = mockView._evictBldgCache('0,0', 48, 50, 0);
+  assert.equal(fitsNear, true);
+  assert.equal(mockView.bldgCache.has('1,0'), false);
+  assert.equal(mockView.bldgBytes, 50);
+  assert.deepEqual(deleted, ['vbo_near']);
+
+  // Closing 3D mode releases all remaining VBOs and resets bldgBytes to 0
+  mockView._clearBldgCache();
+  assert.equal(mockView.bldgCache.size, 0);
+  assert.equal(mockView.bldgBytes, 0);
+  assert.deepEqual(deleted, ['vbo_near', 'vbo_center']);
+});
+
+test('Incremental 3D building & natural ground pipeline: skip unchanged, mask/MCA change, missing output recovery, --force, and deletion (R-06)', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rail-map-r06-'));
+  try {
+    const worldDir = path.join(tmpRoot, 'world');
+    const regionDir = path.join(worldDir, 'region');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    const outDir = path.join(tmpRoot, 'dist');
+    fs.mkdirSync(regionDir, { recursive: true });
+    fs.mkdirSync(path.join(outDir, 'data'), { recursive: true });
+
+    // Minimal valid NBT writer for a 1.20.1 chunk with one grass section (Y=3) + one stone_bricks section (Y=4)
+    const nbtStr = (s) => {
+      const b = Buffer.from(s, 'utf8');
+      const h = Buffer.alloc(2);
+      h.writeUInt16BE(b.length, 0);
+      return Buffer.concat([h, b]);
+    };
+    const tag = (id, name, payload) => Buffer.concat([Buffer.from([id]), nbtStr(name), payload]);
+    const tagInt = (name, v) => { const b = Buffer.alloc(4); b.writeInt32BE(v, 0); return tag(3, name, b); };
+    const tagLong = (name, v) => { const b = Buffer.alloc(8); b.writeBigInt64BE(BigInt(v), 0); return tag(4, name, b); };
+    const tagByte = (name, v) => tag(1, name, Buffer.from([v & 0xff]));
+    const tagStr = (name, s) => tag(8, name, nbtStr(s));
+    const tagCompound = (name, parts) => tag(10, name, Buffer.concat([...parts, Buffer.from([0])]));
+    const tagList = (name, elemId, items) => {
+      const h = Buffer.alloc(5);
+      h.writeUInt8(elemId, 0);
+      h.writeInt32BE(items.length, 1);
+      return tag(9, name, Buffer.concat([h, ...items]));
+    };
+
+    const writeSyntheticMca = (rx, rz) => {
+      const cx = rx * 32;
+      const cz = rz * 32;
+      const mkSection = (ySec, blockName) => Buffer.concat([
+        tagByte('Y', ySec),
+        tagCompound('block_states', [
+          tagList('palette', 10, [Buffer.concat([tagStr('Name', blockName), Buffer.from([0])])]),
+        ]),
+        Buffer.from([0]),
+      ]);
+      const chunkNbt = tagCompound('', [
+        tagInt('xPos', cx),
+        tagInt('zPos', cz),
+        tagStr('Status', 'minecraft:full'),
+        tagLong('InhabitedTime', 500),
+        tagList('sections', 10, [mkSection(3, 'minecraft:grass_block'), mkSection(4, 'minecraft:stone_bricks')]),
+      ]);
+      const compressed = zlib.deflateSync(chunkNbt);
+      const header = Buffer.alloc(8192);
+      header.writeUInt32BE((2 << 8) | 1, 0); // chunk (0,0) at sector 2, 1 sector
+      const body = Buffer.alloc(4096);
+      body.writeUInt32BE(compressed.length + 1, 0);
+      body.writeUInt8(2, 4); // zlib
+      compressed.copy(body, 5);
+      fs.writeFileSync(path.join(regionDir, `r.${rx}.${rz}.mca`), Buffer.concat([header, body]));
+    };
+
+    writeSyntheticMca(0, 0);
+    writeSyntheticMca(1, 0);
+    const overlayPath = path.join(outDir, 'data', 'overlay.json');
+    fs.writeFileSync(overlayPath, JSON.stringify({ stations: [], createStations: [], mtrRails: [], createRails: [], routes: [] }));
+
+    const runBldg = (extra = []) => {
+      const r = spawnSync('python3', [
+        path.join(ROOT, 'generator/build_buildings.py'),
+        '--world', worldDir, '--overlay', overlayPath, '--cache', cacheDir, '--output', outDir,
+        '--min-quads', '1', '--workers', '2', ...extra,
+      ], { encoding: 'utf8' });
+      assert.equal(r.status, 0, `build_buildings failed: ${r.stderr}\n${r.stdout}`);
+      return r.stdout;
+    };
+    const runGroundPy = (extra = []) => {
+      const r = spawnSync('python3', [
+        path.join(ROOT, 'generator/build_ground_tex.py'),
+        '--world', worldDir, '--cache', cacheDir, '--output', outDir, '--workers', '2', ...extra,
+      ], { encoding: 'utf8' });
+      assert.equal(r.status, 0, `build_ground_tex failed: ${r.stderr}\n${r.stdout}`);
+      return r.stdout;
+    };
+    const runGroundWebp = (extra = []) => {
+      const r = spawnSync(process.execPath, [
+        path.join(ROOT, 'generator/encode_ground_webp.mjs'),
+        '--cache', cacheDir, '--output', outDir, '--workers', '2', ...extra,
+      ], { encoding: 'utf8' });
+      assert.equal(r.status, 0, `encode_ground_webp failed: ${r.stderr}\n${r.stdout}`);
+      return r.stdout;
+    };
+
+    // 1. Initial full build emits both regions
+    const out1 = runBldg();
+    assert.match(out1, /rebuilt=2, skipped=0/);
+    assert.ok(fs.existsSync(path.join(outDir, 'bldg/0/0.bin')));
+    assert.ok(fs.existsSync(path.join(outDir, 'bldg/1/0.bin')));
+    assert.match(runGroundPy(), /rendered=2, skipped=0/);
+    assert.match(runGroundWebp(), /encoded=2, skipped=0/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(outDir, 'bldg/index.json'), 'utf8')).hasGround, true);
+
+    // 2. Unchanged re-run skips everything across all 3 stages
+    assert.match(runBldg(), /rebuilt=0, skipped=2/);
+    assert.match(runGroundPy(), /rendered=0, skipped=2/);
+    assert.match(runGroundWebp(), /encoded=0, skipped=2/);
+
+    // 3. Overlay station mask change in region (0,0) rebuilds ONLY (0,0)
+    fs.writeFileSync(overlayPath, JSON.stringify({
+      stations: [{ cx: 8, cy: 64, cz: 8 }],
+      createStations: [], mtrRails: [], createRails: [], routes: [],
+    }));
+    assert.match(runBldg(), /rebuilt=1, skipped=1/);
+
+    // 4. Missing output recovery: delete bldg/1/0.bin and ground_png/r.1.0.png -> auto-rebuilt!
+    fs.unlinkSync(path.join(outDir, 'bldg/1/0.bin'));
+    assert.match(runBldg(), /rebuilt=1, skipped=1/);
+    assert.ok(fs.existsSync(path.join(outDir, 'bldg/1/0.bin')));
+    fs.unlinkSync(path.join(cacheDir, 'ground_png/r.1.0.png'));
+    assert.match(runGroundPy(), /rendered=1, skipped=1/);
+
+    // 5. --force rebuilds all regions
+    assert.match(runBldg(['--force']), /rebuilt=2, skipped=0/);
+    assert.match(runGroundPy(['--force']), /rendered=2, skipped=0/);
+    assert.match(runGroundWebp(['--force']), /encoded=2, skipped=0/);
+
+    // 6. Deleted MCA removes region from disk, index, ground_png, and ground/*.webp
+    fs.unlinkSync(path.join(regionDir, 'r.1.0.mca'));
+    assert.match(runBldg(), /removed=1/);
+    assert.equal(fs.existsSync(path.join(outDir, 'bldg/1/0.bin')), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(outDir, 'bldg/index.json'), 'utf8')).regions, [0, 0]);
+    assert.match(runGroundPy(), /removed=1/);
+    assert.equal(fs.existsSync(path.join(cacheDir, 'ground_png/r.1.0.png')), false);
+    assert.match(runGroundWebp(), /pruned=1/);
+    assert.equal(fs.existsSync(path.join(outDir, 'ground/1/0.webp')), false);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

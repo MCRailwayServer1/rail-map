@@ -12,6 +12,7 @@ Strictly READ-ONLY on the Minecraft world directory. Zero external dependencies.
 import argparse
 import glob
 import gzip
+import hashlib
 import json
 import math
 import multiprocessing as mp
@@ -22,6 +23,8 @@ import sys
 import time
 import zlib
 from collections import defaultdict
+
+BLDG_ALGO_VER = 1
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import render_regions as rr  # reuse fast color table
@@ -718,19 +721,74 @@ def build_one_region(job):
     return (rx, rz, total_quads, len(gz_bytes), built_chunks)
 
 
+def _compute_region_mask_hashes(station_chunks, rail_chunks, ftb_chunks):
+    """Bucket interest masks by region (rx, rz) and compute a deterministic hash per touched region."""
+    by_reg = defaultdict(list)
+    all_keys = set(station_chunks.keys()) | set(rail_chunks.keys()) | set(ftb_chunks)
+    for cx, cz in all_keys:
+        rx, rz = cx >> 5, cz >> 5
+        by_reg[(rx, rz)].append((
+            cx - (rx << 5),
+            cz - (rz << 5),
+            station_chunks.get((cx, cz)),
+            rail_chunks.get((cx, cz)),
+            1 if (cx, cz) in ftb_chunks else 0,
+        ))
+    hashes = {}
+    for rk, items in by_reg.items():
+        items.sort()
+        h = hashlib.sha256(json.dumps(items, separators=(",", ":")).encode("ascii")).hexdigest()[:16]
+        hashes[rk] = h
+    return hashes
+
+
+def _region_sig(mca_path, hm_path, mask_hash, min_quads):
+    st = os.stat(mca_path)
+    hm_mtime_ns = 0
+    hm_size = 0
+    try:
+        hst = os.stat(hm_path)
+        hm_mtime_ns = hst.st_mtime_ns
+        hm_size = hst.st_size
+    except OSError:
+        pass
+    return {
+        "v": BLDG_ALGO_VER,
+        "minQuads": min_quads,
+        "mcaMtimeNs": st.st_mtime_ns,
+        "mcaSize": st.st_size,
+        "hmMtimeNs": hm_mtime_ns,
+        "hmSize": hm_size,
+        "maskHash": mask_hash,
+    }
+
+
+def _load_json_safe(p):
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Build 3D greedy-meshed artificial building/viaduct layers")
+    ap = argparse.ArgumentParser(description="Build 3D greedy-meshed artificial building/viaduct layers (incremental)")
     ap.add_argument("--world", required=True)
     ap.add_argument("--overlay", default="")
+    ap.add_argument("--cache", default="", help="Cache directory for incremental state (bldg_state.json)")
     ap.add_argument("--output", required=True)
     ap.add_argument("--box", default="", help="Optional rx0,rx1,rz0,rz1 region filter")
     ap.add_argument("--min-quads", type=int, default=16, help="Minimum quads in a region to emit a mesh file")
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--force", action="store_true", help="Force full rebuild ignoring incremental cache")
     args = ap.parse_args()
 
     t0 = time.monotonic()
     overlay_path = args.overlay or os.path.join(args.output, "data", "overlay.json")
     station_chunks, rail_chunks, ftb_chunks = load_interest_masks(args.world, overlay_path)
+    mask_hashes = _compute_region_mask_hashes(station_chunks, rail_chunks, ftb_chunks)
     print(f"[build_buildings] Interest masks: stations={len(station_chunks)} chunks, rails={len(rail_chunks)} chunks, ftb={len(ftb_chunks)} chunks ({time.monotonic() - t0:.2f}s)")
 
     box = None
@@ -739,42 +797,113 @@ def main():
         if len(parts) == 4:
             box = tuple(parts)
 
+    bldg_dir = os.path.join(args.output, "bldg")
+    os.makedirs(bldg_dir, exist_ok=True)
+    cache_dir = args.cache or os.path.join(os.path.dirname(os.path.abspath(args.output)), ".cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    state_path = os.path.join(cache_dir, "bldg_state.json")
+    prev_raw = _load_json_safe(state_path)
+    prev_regions = prev_raw.get("regions", {}) if isinstance(prev_raw, dict) and prev_raw.get("version") == BLDG_ALGO_VER else {}
+
     region_dir = os.path.join(args.world, "region")
-    jobs = []
+    all_mca_coords = set()
+    pending_jobs = []
+    next_state = dict(prev_regions) if box else {}
+    regions_with_bldg = set()
+    skipped_count = 0
+    tot_quads = 0
+    tot_bytes = 0
+    tot_chunks = 0
+
     for p in sorted(glob.glob(os.path.join(region_dir, "r.*.*.mca"))):
         m = re.match(r"r\.(-?\d+)\.(-?\d+)\.mca$", os.path.basename(p))
         if not m:
             continue
         rx, rz = int(m.group(1)), int(m.group(2))
+        all_mca_coords.add((rx, rz))
         if box and not (box[0] <= rx <= box[1] and box[2] <= rz <= box[3]):
             continue
-        jobs.append((p, rx, rz, args.output))
 
-    print(f"[build_buildings] Scanning {len(jobs)} regions on {args.workers} workers...", flush=True)
-    w_state = {
-        "station_chunks": station_chunks,
-        "rail_chunks": rail_chunks,
-        "ftb_chunks": ftb_chunks,
-        "min_quads": args.min_quads,
-    }
+        rkey = f"{rx},{rz}"
+        hm_p = os.path.join(args.output, "hm", str(rx), f"{rz}.bin")
+        sig = _region_sig(p, hm_p, mask_hashes.get((rx, rz), ""), args.min_quads)
+        dst_p = os.path.join(bldg_dir, str(rx), f"{rz}.bin")
+        prev = prev_regions.get(rkey)
 
-    regions_with_bldg = []
-    tot_quads = 0
-    tot_bytes = 0
-    tot_chunks = 0
-    with mp.Pool(processes=args.workers, initializer=_init_worker, initargs=(w_state,)) as pool:
-        for i, (rx, rz, nq, nb, nc) in enumerate(pool.imap_unordered(build_one_region, jobs, chunksize=2), 1):
-            if nq > 0:
-                regions_with_bldg.append((rx, rz))
-                tot_quads += nq
-                tot_bytes += nb
-                tot_chunks += nc
-            if len(jobs) >= 100 and (i % 200 == 0 or i == len(jobs)):
-                print(f"[build_buildings]   progress: {i}/{len(jobs)} ({time.monotonic() - t0:.1f}s) | emitted={len(regions_with_bldg)} regions, {tot_quads:,} quads, {tot_bytes/1048576:.2f} MiB", flush=True)
+        can_skip = False
+        if not args.force and isinstance(prev, dict) and prev.get("sig") == sig:
+            if prev.get("emitted"):
+                try:
+                    can_skip = os.path.getsize(dst_p) >= 16
+                except OSError:
+                    can_skip = False
+            else:
+                can_skip = not os.path.exists(dst_p)
 
-    # If partial (--box), merge with existing bldg/index.json regions on disk
-    bldg_dir = os.path.join(args.output, "bldg")
-    os.makedirs(bldg_dir, exist_ok=True)
+        if can_skip:
+            skipped_count += 1
+            next_state[rkey] = prev
+            if prev.get("emitted"):
+                regions_with_bldg.add((rx, rz))
+        else:
+            pending_jobs.append((p, rx, rz, args.output, sig))
+
+    # Remove stale .bin files for deleted .mca regions (full run only)
+    removed_count = 0
+    if not box:
+        for rx_d in os.listdir(bldg_dir):
+            rx_p = os.path.join(bldg_dir, rx_d)
+            if not os.path.isdir(rx_p):
+                continue
+            try:
+                rx_i = int(rx_d)
+            except ValueError:
+                continue
+            for fn in os.listdir(rx_p):
+                if not fn.endswith(".bin"):
+                    continue
+                try:
+                    rz_i = int(fn[:-4])
+                except ValueError:
+                    continue
+                if (rx_i, rz_i) not in all_mca_coords:
+                    try:
+                        os.unlink(os.path.join(rx_p, fn))
+                        removed_count += 1
+                    except OSError:
+                        pass
+
+    print(f"[build_buildings] Regions: rebuild={len(pending_jobs)}, skipped={skipped_count}, removed={removed_count} (workers={args.workers})", flush=True)
+
+    if pending_jobs:
+        w_state = {
+            "station_chunks": station_chunks,
+            "rail_chunks": rail_chunks,
+            "ftb_chunks": ftb_chunks,
+            "min_quads": args.min_quads,
+        }
+        sig_by_coord = {(rx, rz): sig for (_, rx, rz, _, sig) in pending_jobs}
+        worker_jobs = [(p, rx, rz, out_d) for (p, rx, rz, out_d, _) in pending_jobs]
+        with mp.Pool(processes=args.workers, initializer=_init_worker, initargs=(w_state,)) as pool:
+            for i, (rx, rz, nq, nb, nc) in enumerate(pool.imap_unordered(build_one_region, worker_jobs, chunksize=2), 1):
+                rkey = f"{rx},{rz}"
+                emitted = nq > 0
+                next_state[rkey] = {
+                    "sig": sig_by_coord[(rx, rz)],
+                    "emitted": emitted,
+                    "quads": nq,
+                    "bytes": nb,
+                    "chunks": nc,
+                }
+                if emitted:
+                    regions_with_bldg.add((rx, rz))
+                    tot_quads += nq
+                    tot_bytes += nb
+                    tot_chunks += nc
+                if len(worker_jobs) >= 100 and (i % 200 == 0 or i == len(worker_jobs)):
+                    print(f"[build_buildings]   progress: {i}/{len(worker_jobs)} ({time.monotonic() - t0:.1f}s) | emitted={len(regions_with_bldg)} regions, {tot_quads:,} quads, {tot_bytes/1048576:.2f} MiB", flush=True)
+
+    # If partial (--box), merge with existing bldg/*.bin regions outside the box
     all_emitted = set(regions_with_bldg)
     if box:
         for rx_d in os.listdir(bldg_dir):
@@ -789,7 +918,8 @@ def main():
                 if fn.endswith(".bin"):
                     try:
                         rz_i = int(fn[:-4])
-                        all_emitted.add((rx_i, rz_i))
+                        if not (box[0] <= rx_i <= box[1] and box[2] <= rz_i <= box[3]):
+                            all_emitted.add((rx_i, rz_i))
                     except ValueError:
                         pass
 
@@ -797,23 +927,40 @@ def main():
     for rx, rz in sorted(all_emitted):
         flat_regions.extend([rx, rz])
 
+    idx_path = os.path.join(bldg_dir, "index.json")
+    prev_idx = _load_json_safe(idx_path) or {}
+    changed = (len(pending_jobs) > 0) or (removed_count > 0) or (prev_idx.get("regions") != flat_regions) or not os.path.isfile(idx_path)
     idx_obj = {
         "version": 1,
-        "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if changed else prev_idx.get("generatedAt", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
         "regions": flat_regions,
         "stats": {
             "regions": len(all_emitted),
+            "rebuiltLastRun": len(pending_jobs),
+            "skippedLastRun": skipped_count,
             "quadsLastRun": tot_quads,
             "bytesLastRun": tot_bytes,
             "chunksLastRun": tot_chunks,
         },
     }
-    idx_path = os.path.join(bldg_dir, "index.json")
+    if "hasGround" in prev_idx:
+        idx_obj["hasGround"] = bool(prev_idx["hasGround"])
+
     with open(idx_path + ".tmp", "w", encoding="utf-8") as f:
         json.dump(idx_obj, f)
     os.replace(idx_path + ".tmp", idx_path)
 
-    print(f"[build_buildings] Done in {time.monotonic() - t0:.2f}s! Emitted {len(regions_with_bldg)}/{len(jobs)} regions ({tot_chunks:,} chunks, {tot_quads:,} quads, {tot_bytes/1048576:.2f} MiB gzipped)")
+    # Save incremental state atomically ONLY after bldg/index.json is committed
+    state_obj = {
+        "version": BLDG_ALGO_VER,
+        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "regions": next_state,
+    }
+    with open(state_path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(state_obj, f)
+    os.replace(state_path + ".tmp", state_path)
+
+    print(f"[build_buildings] Done in {time.monotonic() - t0:.2f}s! Active={len(all_emitted)} regions (rebuilt={len(pending_jobs)}, skipped={skipped_count}, removed={removed_count}, {tot_quads:,} quads, {tot_bytes/1048576:.2f} MiB)")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ import render_regions as rr
 import build_buildings as bb
 
 _GROUND_TEX_CACHE = {}
+GROUND_ALGO_VER = 1
 
 
 def classify_for_ground_tex(name: str):
@@ -242,42 +243,101 @@ def render_ground_one(job):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Render 256x256 natural-ground-only PNGs for regions with 3D buildings")
+    ap = argparse.ArgumentParser(description="Render 256x256 natural-ground-only PNGs for regions with 3D buildings (incremental)")
     ap.add_argument("--world", required=True)
     ap.add_argument("--cache", required=True)
     ap.add_argument("--output", required=True)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--force", action="store_true", help="Force re-render all ground textures ignoring cache")
     args = ap.parse_args()
 
     idx_path = os.path.join(args.output, "bldg", "index.json")
     if not os.path.isfile(idx_path):
         print("[build_ground_tex] No bldg/index.json found; skipping.")
         return
-    idx = json.load(open(idx_path, encoding="utf-8"))
+    with open(idx_path, encoding="utf-8") as f:
+        idx = json.load(f)
     regs = idx.get("regions", [])
     pairs = [(regs[i], regs[i + 1]) for i in range(0, len(regs), 2)]
+    active_set = set(pairs)
 
     out_png_dir = os.path.join(args.cache, "ground_png")
     os.makedirs(out_png_dir, exist_ok=True)
-    region_dir = os.path.join(args.world, "region")
+    state_path = os.path.join(args.cache, "ground_state.json")
+    prev_regions = {}
+    if os.path.isfile(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as f:
+                prev_raw = json.load(f)
+            if isinstance(prev_raw, dict) and prev_raw.get("version") == GROUND_ALGO_VER:
+                prev_regions = prev_raw.get("regions", {})
+        except Exception:
+            prev_regions = {}
 
+    region_dir = os.path.join(args.world, "region")
     jobs = []
+    next_state = {}
+    sig_by_coord = {}
+    skipped = 0
+
     for rx, rz in pairs:
         mca = os.path.join(region_dir, f"r.{rx}.{rz}.mca")
-        if os.path.isfile(mca):
+        if not os.path.isfile(mca):
+            continue
+        st = os.stat(mca)
+        sig = {"v": GROUND_ALGO_VER, "mcaMtimeNs": st.st_mtime_ns, "mcaSize": st.st_size}
+        rkey = f"{rx},{rz}"
+        png_p = os.path.join(out_png_dir, f"r.{rx}.{rz}.png")
+        prev = prev_regions.get(rkey)
+        if not args.force and prev == sig and os.path.isfile(png_p) and os.path.getsize(png_p) > 0:
+            skipped += 1
+            next_state[rkey] = prev
+        else:
+            sig_by_coord[(rx, rz)] = sig
             jobs.append((mca, rx, rz, out_png_dir))
 
-    t0 = time.monotonic()
-    print(f"[build_ground_tex] Rendering {len(jobs)} 256x256 natural-ground textures on {args.workers} workers...", flush=True)
-    done = 0
-    with mp.Pool(processes=args.workers) as pool:
-        for res in pool.imap_unordered(render_ground_one, jobs, chunksize=2):
-            if res:
-                done += 1
-            if len(jobs) >= 100 and (done % 150 == 0 or done == len(jobs)):
-                print(f"[build_ground_tex]   progress: {done}/{len(jobs)} ({time.monotonic() - t0:.1f}s)", flush=True)
+    # Remove stale ground PNGs for regions no longer in bldg/index.json
+    removed = 0
+    for fn in os.listdir(out_png_dir):
+        if not (fn.startswith("r.") and fn.endswith(".png")):
+            continue
+        parts = fn[2:-4].split(".")
+        if len(parts) != 2:
+            continue
+        try:
+            rx_i, rz_i = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if (rx_i, rz_i) not in active_set:
+            try:
+                os.unlink(os.path.join(out_png_dir, fn))
+                removed += 1
+            except OSError:
+                pass
 
-    print(f"[build_ground_tex] Done in {time.monotonic() - t0:.2f}s ({done} PNGs ready).", flush=True)
+    t0 = time.monotonic()
+    print(f"[build_ground_tex] Ground textures: render={len(jobs)}, skipped={skipped}, removed={removed} (workers={args.workers})", flush=True)
+    done = 0
+    if jobs:
+        with mp.Pool(processes=args.workers) as pool:
+            for res in pool.imap_unordered(render_ground_one, jobs, chunksize=2):
+                if res:
+                    done += 1
+                    rx, rz = res
+                    next_state[f"{rx},{rz}"] = sig_by_coord[(rx, rz)]
+                if len(jobs) >= 100 and (done % 150 == 0 or done == len(jobs)):
+                    print(f"[build_ground_tex]   progress: {done}/{len(jobs)} ({time.monotonic() - t0:.1f}s)", flush=True)
+
+    state_obj = {
+        "version": GROUND_ALGO_VER,
+        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "regions": next_state,
+    }
+    with open(state_path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(state_obj, f)
+    os.replace(state_path + ".tmp", state_path)
+
+    print(f"[build_ground_tex] Done in {time.monotonic() - t0:.2f}s (rendered={done}, skipped={skipped}, removed={removed}).", flush=True)
 
 
 if __name__ == "__main__":

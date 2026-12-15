@@ -217,9 +217,45 @@ export function validateDistDir(outDir) {
         `Aborting R2 sync: ${bldgMissing} building/ground files referenced in bldg/index.json are missing or invalid (e.g. ${firstBldgMissing})`
       );
     }
+    if (bidx?.hasGround === true && !hasGroundDir) {
+      throw new Error(
+        `Aborting R2 sync: bldg/index.json declares hasGround=true, but ${groundDir} directory is missing`
+      );
+    }
   }
 
   return manifest;
+}
+
+export function checkMissingOptionalLayers(prevScope, currentKeys, prefix = '', { allowMassDelete = false } = {}) {
+  if (allowMassDelete || !prevScope || typeof prevScope !== 'object') return;
+  const pfx = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  const bldgIdxKey = pfx ? `${pfx}/bldg/index.json` : 'bldg/index.json';
+  const groundPrefix = pfx ? `${pfx}/ground/` : 'ground/';
+
+  if (prevScope[bldgIdxKey] && !currentKeys.has(bldgIdxKey)) {
+    throw new Error(
+      `Aborting R2 sync: previously published buildings layer (${bldgIdxKey}) is missing. ` +
+      'Check if build_buildings.py failed, or re-run with --allow-mass-delete if intentionally disabling.'
+    );
+  }
+
+  const hadGround = Object.keys(prevScope).some((k) => k.startsWith(groundPrefix));
+  if (hadGround) {
+    let hasGroundNow = false;
+    for (const k of currentKeys) {
+      if (k.startsWith(groundPrefix)) {
+        hasGroundNow = true;
+        break;
+      }
+    }
+    if (!hasGroundNow) {
+      throw new Error(
+        `Aborting R2 sync: previously published natural ground texture layer (${groundPrefix}) is missing. ` +
+        'Check if build_ground_tex.py / encode_ground_webp.mjs failed, or re-run with --allow-mass-delete if intentionally disabling.'
+      );
+    }
+  }
 }
 
 async function main() {
@@ -295,13 +331,7 @@ async function main() {
     else phase1.push(item);
   }
 
-  const prevBldgIdxKey = prefix ? `${prefix}/bldg/index.json` : 'bldg/index.json';
-  if (!allowMassDelete && prevScope[prevBldgIdxKey] && !currentKeys.has(prevBldgIdxKey)) {
-    throw new Error(
-      `Aborting R2 sync: previously published buildings layer (${prevBldgIdxKey}) is missing from ${outDir}. ` +
-      'Check if build_buildings.py failed, or re-run with --allow-mass-delete if intentionally disabling.'
-    );
-  }
+  checkMissingOptionalLayers(prevScope, currentKeys, prefix, { allowMassDelete });
 
   const liveKey = prefix ? `${prefix}/live.json` : 'live.json';
   const staleKeys = Object.keys(prevScope).filter((k) => !currentKeys.has(k) && k !== liveKey);

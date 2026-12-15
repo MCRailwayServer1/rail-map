@@ -13,11 +13,15 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
-function run(cmd, args) {
+function run(label, cmd, args) {
+  const t0 = performance.now();
   const res = spawnSync(cmd, args, { stdio: 'inherit', cwd: ROOT });
+  const dt = ((performance.now() - t0) / 1000).toFixed(2);
   if (res.status !== 0) {
+    console.error(`[pipeline] ${label} failed after ${dt}s (exit=${res.status})`);
     process.exit(res.status || 1);
   }
+  console.log(`[pipeline] ${label} finished in ${dt}s`);
 }
 
 function parseArgs(argv) {
@@ -66,9 +70,9 @@ if (box) renderArgs.push(`--box=${box}`);
 if (workers > 0) renderArgs.push('--workers', String(workers));
 if (args.force) renderArgs.push('--force');
 
-run('python3', renderArgs);
+run('render_regions', 'python3', renderArgs);
 
-run('python3', [
+run('extract_overlay', 'python3', [
   path.join(__dirname, 'extract_overlay.py'),
   '--world', worldPath,
   '--cache', cacheDir,
@@ -88,17 +92,19 @@ if (args.zoomMax) tileArgs.push('--zoomMax', String(args.zoomMax));
 if (workers > 0) tileArgs.push('--workers', String(workers));
 if (args.force) tileArgs.push('--force');
 
-run('node', tileArgs);
+run('build_tiles', 'node', tileArgs);
 
 const bldgArgs = [
   path.join(__dirname, 'build_buildings.py'),
   '--world', worldPath,
   '--overlay', path.join(outputDir, 'data', 'overlay.json'),
+  '--cache', cacheDir,
   '--output', outputDir,
 ];
 if (box) bldgArgs.push(`--box=${box}`);
 if (workers > 0) bldgArgs.push('--workers', String(workers));
-run('python3', bldgArgs);
+if (args.force) bldgArgs.push('--force');
+run('build_buildings', 'python3', bldgArgs);
 
 const gndPyArgs = [
   path.join(__dirname, 'build_ground_tex.py'),
@@ -107,7 +113,8 @@ const gndPyArgs = [
   '--output', outputDir,
 ];
 if (workers > 0) gndPyArgs.push('--workers', String(workers));
-run('python3', gndPyArgs);
+if (args.force) gndPyArgs.push('--force');
+run('build_ground_tex', 'python3', gndPyArgs);
 
 const gndWebpArgs = [
   path.join(__dirname, 'encode_ground_webp.mjs'),
@@ -115,4 +122,5 @@ const gndWebpArgs = [
   '--output', outputDir,
 ];
 if (workers > 0) gndWebpArgs.push('--workers', String(workers));
-run('node', gndWebpArgs);
+if (args.force) gndWebpArgs.push('--force');
+run('encode_ground_webp', 'node', gndWebpArgs);
