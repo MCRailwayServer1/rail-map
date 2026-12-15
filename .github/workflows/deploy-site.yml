@@ -1,0 +1,116 @@
+name: Deploy Static Site to rail-map R2
+
+on:
+  workflow_call:
+    inputs:
+      build-command:
+        description: 'Optional shell command to install/build the site inside the caller repo (e.g. "npm ci && npm run build")'
+        type: string
+        default: ''
+      node-version:
+        description: 'Node.js version'
+        type: string
+        default: '22'
+      config-path:
+        description: 'Path to site.config.json inside the caller repository'
+        type: string
+        default: 'site.config.json'
+      company:
+        description: 'Optional company slug override (use "_root" for /sites/ portal root)'
+        type: string
+        default: ''
+      source-dir:
+        description: 'Optional built static directory override relative to caller repo root'
+        type: string
+        default: ''
+      skip-index:
+        description: 'Skip updating sites/index.json portal metadata'
+        type: boolean
+        default: false
+      no-delete:
+        description: 'Do not prune removed remote files'
+        type: boolean
+        default: false
+      allow-mass-delete:
+        description: 'Bypass mass-delete safety threshold when intentionally removing many files'
+        type: boolean
+        default: false
+      allow-no-index:
+        description: 'Allow deploying without a root index.html'
+        type: boolean
+        default: false
+      dry-run:
+        description: 'Preview changes without uploading or deleting in R2'
+        type: boolean
+        default: false
+    secrets:
+      R2_ACCOUNT_ID:
+        required: true
+      R2_BUCKET:
+        required: true
+      R2_ACCESS_KEY_ID:
+        required: true
+      R2_SECRET_ACCESS_KEY:
+        required: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout site repository
+        uses: actions/checkout@v4
+        with:
+          path: site-repo
+
+      - name: Checkout rail-map canonical site sync script
+        uses: actions/checkout@v4
+        with:
+          repository: MCRailwayServer1/rail-map
+          ref: main
+          path: rail-map-tools
+          sparse-checkout: |
+            generator/sync_site_r2.mjs
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install S3 SDK for site sync
+        working-directory: rail-map-tools
+        run: |
+          printf '{"private":true,"type":"module"}\n' > package.json
+          npm install --no-save --no-audit --no-fund @aws-sdk/client-s3@^3.750.0
+
+      - name: Build site
+        if: ${{ inputs.build-command != '' }}
+        working-directory: site-repo
+        run: ${{ inputs.build-command }}
+
+      - name: Sync site to Cloudflare R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          INPUT_CONFIG_PATH: ${{ inputs.config-path }}
+          INPUT_COMPANY: ${{ inputs.company }}
+          INPUT_SOURCE_DIR: ${{ inputs.source-dir }}
+          INPUT_SKIP_INDEX: ${{ inputs.skip-index }}
+          INPUT_NO_DELETE: ${{ inputs.no-delete }}
+          INPUT_ALLOW_MASS_DELETE: ${{ inputs.allow-mass-delete }}
+          INPUT_ALLOW_NO_INDEX: ${{ inputs.allow-no-index }}
+          INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          args=()
+          if [ -n "${INPUT_CONFIG_PATH}" ] && [ -f "site-repo/${INPUT_CONFIG_PATH}" ]; then
+            args+=(--config "site-repo/${INPUT_CONFIG_PATH}")
+          fi
+          if [ -n "${INPUT_COMPANY}" ]; then args+=(--company "${INPUT_COMPANY}"); fi
+          if [ -n "${INPUT_SOURCE_DIR}" ]; then args+=(--dir "site-repo/${INPUT_SOURCE_DIR}"); fi
+          if [ "${INPUT_SKIP_INDEX}" = "true" ]; then args+=(--skip-index); fi
+          if [ "${INPUT_NO_DELETE}" = "true" ]; then args+=(--no-delete); fi
+          if [ "${INPUT_ALLOW_MASS_DELETE}" = "true" ]; then args+=(--allow-mass-delete); fi
+          if [ "${INPUT_ALLOW_NO_INDEX}" = "true" ]; then args+=(--allow-no-index); fi
+          if [ "${INPUT_DRY_RUN}" = "true" ]; then args+=(--dry-run); fi
+          node rail-map-tools/generator/sync_site_r2.mjs "${args[@]}"

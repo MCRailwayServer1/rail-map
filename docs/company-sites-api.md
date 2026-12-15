@@ -126,6 +126,6 @@
 - **信頼モデルと公開権限（運用方針）**:
   - `/sites/<company>/` は地図本体と **同一オリジン・同一認証** で動作するため、会社サイトの JavaScript はログイン済み利用者の権限で `/api/live` や `/data/overlay.json` へアクセスできます。
   - 本構成は **`MCRailwayServer1` 内の信頼済みメンバー／管理者レビューを前提としたプライベートリポジトリのみを公開する運用** を前提としています。独立した信頼境界や不特定多数による公開が必要になった場合は、別オリジン配信と必要最小限の公開 API へ分離してください。
-- **R2 認証情報・デプロイ安全装置**:
-  - デプロイスクリプト（`generator/sync_site_r2.mjs` および各社テンプレートの `scripts/deploy.mjs`）はルート `index.html` 検証・書き込み前の大量削除ガード・アセット先行 2 段階公開・`DeleteObjectsCommand` エラー検知を備えています。
+- **R2 認証情報・デプロイ安全装置・共通ワークフロー**:
+  - 正規デプロイスクリプトは `MCRailwayServer1/rail-map` の `generator/sync_site_r2.mjs` に一元化されており、各社・公式・ポータルサイトのリポジトリからは再利用可能ワークフロー `MCRailwayServer1/rail-map/.github/workflows/deploy-site.yml@main` を呼び出すだけでデプロイできます（ルート `index.html` 検証・書き込み前の大量削除ガード・アセット先行 2 段階公開・`DeleteObjectsCommand` エラー検知・`sites/index.json` 自動登録を内蔵）。
   - 会社サイトは地図用バケット（`MAP_BUCKET` = `rail-map-tiles`）から分離された専用バケット（`SITES_BUCKET` = `rail-map-sites`）と専用 R2 トークンで運用します（地図用・サイト用の両トークンは互いに相手バケットへ `AccessDenied` となる最小権限構成）。

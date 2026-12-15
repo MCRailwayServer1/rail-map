@@ -1,26 +1,27 @@
 #!/usr/bin/env node
 /**
- * Sync a private company static site directory to Cloudflare R2 under `sites/<company>/`
- * so it is served behind rail-map's Discord/password auth at `/sites/<company>/`.
+ * Canonical static site uploader for rail-map (`/sites/<company>/` and `/sites/` portal).
  *
  * Strictly scoped to `<r2Prefix>/sites/<company>/` — NEVER touches map tiles or other companies!
  *
  * Safety guarantees:
  *   - Requires non-empty source directory and root `index.html` (unless `_root` or `--allow-no-index`).
+ *   - Refuses placeholder company `"example-rail"` unless `--dry-run`.
  *   - Mass-delete protection evaluated BEFORE any upload/write (`--allow-mass-delete` to override).
  *   - Streams MD5 hashing & reads file bodies lazily during bounded-concurrency upload.
  *   - Two-phase upload: Phase 1 uploads assets (CSS/JS/images/fonts), Phase 2 uploads HTML/JSON.
  *   - Checks DeleteObjectsCommand per-object Errors and fails loudly if any deletion fails.
+ *   - Optionally updates `sites/index.json` portal metadata when `--config site.config.json` provides title/description.
  *
  * Usage:
- *   node generator/sync_site_r2.mjs --company shinkyu --dir /path/to/shinkyu-site/dist
+ *   node generator/sync_site_r2.mjs --config /path/to/site.config.json [--dry-run] [--no-delete] [--skip-index]
+ *   node generator/sync_site_r2.mjs --company shinkyu --dir /path/to/dist [--dry-run]
  *   node generator/sync_site_r2.mjs --company _root --dir /path/to/portal-files
- *   node generator/sync_site_r2.mjs --company shinkyu --dir ./dist --dry-run
  *
- * Required env vars:
+ * Required env vars (unless `--dry-run` without creds):
  *   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
  * Optional env vars:
- *   R2_BUCKET (overrides config.json r2.bucket), SITES_R2_PREFIX (default "sites")
+ *   R2_BUCKET (default "rail-map-sites"), R2_PREFIX (default ""), SITES_R2_PREFIX (default "sites")
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -28,6 +29,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   S3Client,
+  GetObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   DeleteObjectsCommand,
@@ -114,25 +116,51 @@ export function checkSiteMassDelete(remoteCount, deleteCount, { allowMassDelete 
   }
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const out = {
+    config: '',
     company: '',
     dir: '',
     dryRun: false,
     noDelete: false,
+    skipIndex: false,
     allowMassDelete: false,
     allowNoIndex: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--company' && argv[i + 1]) out.company = argv[++i];
+    if (a === '--config' && argv[i + 1]) out.config = argv[++i];
+    else if (a === '--company' && argv[i + 1]) out.company = argv[++i];
     else if (a === '--dir' && argv[i + 1]) out.dir = argv[++i];
     else if (a === '--dry-run') out.dryRun = true;
     else if (a === '--no-delete') out.noDelete = true;
+    else if (a === '--skip-index') out.skipIndex = true;
     else if (a === '--allow-mass-delete') out.allowMassDelete = true;
     else if (a === '--allow-no-index') out.allowNoIndex = true;
   }
   return out;
+}
+
+export function resolveSiteConfig(args, env = process.env) {
+  let siteCfg = {};
+  let baseDir = process.cwd();
+  if (args.config) {
+    const cfgPath = path.resolve(args.config);
+    if (!fs.existsSync(cfgPath)) {
+      throw new Error(`Site config not found: ${cfgPath}`);
+    }
+    siteCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    baseDir = path.dirname(cfgPath);
+  }
+  const company = String(args.company || env.SITE_COMPANY || siteCfg.company || '').trim();
+  const rawDir = String(args.dir || env.SITE_SOURCE_DIR || siteCfg.sourceDir || '').trim();
+  const srcDir = rawDir ? (args.dir ? path.resolve(rawDir) : path.resolve(baseDir, rawDir)) : '';
+  return {
+    company,
+    srcDir,
+    title: String(siteCfg.title || '').trim(),
+    description: String(siteCfg.description || '').trim(),
+  };
 }
 
 function walkFiles(baseDir, curDir = baseDir, acc = []) {
@@ -182,6 +210,16 @@ async function listAllObjects(s3, bucket, prefix) {
   return map;
 }
 
+async function readJsonFromR2(s3, bucket, key) {
+  try {
+    const res = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    const text = await res.Body.transformToString('utf8');
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+}
+
 async function uploadBatch(s3, bucket, items, concurrency = 12) {
   if (items.length === 0) return;
   let idx = 0;
@@ -222,43 +260,64 @@ async function deleteObjectsStrict(s3, bucket, keys) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const isRootPortal = args.company === '_root';
-  if (!args.company || (!isRootPortal && !SLUG_RE.test(args.company))) {
-    console.error('Usage: node generator/sync_site_r2.mjs --company <slug|_root> --dir <static_dir> [--dry-run] [--no-delete] [--allow-mass-delete] [--allow-no-index]');
+  const resolved = resolveSiteConfig(args);
+  const company = resolved.company;
+  const isRootPortal = company === '_root';
+
+  if (!company || (!isRootPortal && !SLUG_RE.test(company))) {
+    console.error(
+      'Usage: node generator/sync_site_r2.mjs [--config site.config.json] [--company <slug|_root>] [--dir <static_dir>] [--dry-run] [--no-delete] [--skip-index] [--allow-mass-delete] [--allow-no-index]'
+    );
     process.exit(1);
   }
-  if (!args.dir || !fs.existsSync(args.dir) || !fs.statSync(args.dir).isDirectory()) {
-    console.error(`Static site directory not found: ${args.dir}`);
+  if (company === 'example-rail' && !args.dryRun) {
+    console.error('Refusing to deploy placeholder company "example-rail". Edit site.config.json first!');
+    process.exit(1);
+  }
+  if (!resolved.srcDir || !fs.existsSync(resolved.srcDir) || !fs.statSync(resolved.srcDir).isDirectory()) {
+    console.error(`Static site directory not found: ${resolved.srcDir || '(empty)'}`);
     process.exit(1);
   }
 
-  let cfg = {};
-  const cfgPath = path.join(ROOT, 'config.json');
-  if (fs.existsSync(cfgPath)) {
-    cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  let repoCfg = {};
+  const repoCfgPath = path.join(ROOT, 'config.json');
+  if (fs.existsSync(repoCfgPath)) {
+    try {
+      repoCfg = JSON.parse(fs.readFileSync(repoCfgPath, 'utf8'));
+    } catch {
+      repoCfg = {};
+    }
   }
 
-  const accountId = process.env.R2_ACCOUNT_ID || cfg.r2?.accountId;
-  const bucket = process.env.R2_BUCKET || cfg.r2?.bucket;
+  const accountId = process.env.R2_ACCOUNT_ID || repoCfg.r2?.accountId;
+  const bucket = process.env.R2_BUCKET || 'rail-map-sites';
   const accessKeyId = process.env.R2_ACCESS_KEY_ID;
   const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
-  const mapPrefix = (process.env.R2_PREFIX ?? cfg.r2?.prefix ?? '').replace(/^\/+|\/+$/g, '');
+  const mapPrefix = (process.env.R2_PREFIX || '').replace(/^\/+|\/+$/g, '');
   const siteRoot = (process.env.SITES_R2_PREFIX || 'sites').replace(/^\/+|\/+$/g, '');
   const basePrefix = mapPrefix ? `${mapPrefix}/${siteRoot}` : siteRoot;
-  const targetPrefix = isRootPortal ? `${basePrefix}/` : `${basePrefix}/${args.company}/`;
+  const targetPrefix = isRootPortal ? `${basePrefix}/` : `${basePrefix}/${company}/`;
 
-  if (!accountId || !bucket || !accessKeyId || !secretAccessKey) {
-    console.error('Missing R2 credentials. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (and R2_BUCKET).');
-    process.exit(1);
-  }
-
-  const srcDir = path.resolve(args.dir);
+  const srcDir = resolved.srcDir;
   const localFiles = walkFiles(srcDir);
   if (isRootPortal) {
     // Root portal only permits top-level portal files (e.g. index.html, index.json, assets) — never delete company subdirs!
     args.noDelete = true;
   }
   validateSiteDir(srcDir, localFiles, { isRootPortal, allowNoIndex: args.allowNoIndex });
+
+  if (args.dryRun && (!accountId || !accessKeyId || !secretAccessKey)) {
+    console.log(
+      `[sync_site_r2] DRY-RUN (no R2 creds set) | company=${company} | target=${bucket}/${targetPrefix} | files=${localFiles.length}`
+    );
+    for (const f of localFiles.slice(0, 30)) console.log(`  + ${targetPrefix}${f.rel}`);
+    return;
+  }
+
+  if (!accountId || !bucket || !accessKeyId || !secretAccessKey) {
+    console.error('Missing R2 credentials. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (and optionally R2_BUCKET).');
+    process.exit(1);
+  }
 
   const s3 = new S3Client({
     region: 'auto',
@@ -298,8 +357,8 @@ async function main() {
     `[sync_site_r2] Target=${bucket}/${targetPrefix} | local=${localFiles.length} | upload=${toUpload.length} (assets=${assets.length}, docs=${docs.length}) | delete=${toDelete.length}${args.dryRun ? ' (DRY-RUN)' : ''}`
   );
   if (args.dryRun) {
-    for (const u of toUpload.slice(0, 20)) console.log(`  + ${u.key}`);
-    for (const d of toDelete.slice(0, 20)) console.log(`  - ${d}`);
+    for (const u of toUpload.slice(0, 30)) console.log(`  + ${u.key}`);
+    for (const d of toDelete.slice(0, 30)) console.log(`  - ${d}`);
     return;
   }
 
@@ -312,7 +371,29 @@ async function main() {
     await deleteObjectsStrict(s3, bucket, toDelete);
   }
 
-  console.log(`[sync_site_r2] Sync complete -> /sites/${isRootPortal ? '' : `${args.company}/`}`);
+  // Phase 4: Merge portal title & description into sites/index.json when provided via site.config.json
+  if (!isRootPortal && !args.skipIndex && (resolved.title || resolved.description)) {
+    const idxKey = `${basePrefix}/index.json`;
+    const meta = await readJsonFromR2(s3, bucket, idxKey);
+    const nextEntry = {
+      title: resolved.title || company,
+      desc: resolved.description || '',
+    };
+    const prev = meta[company];
+    if (!prev || prev.title !== nextEntry.title || prev.desc !== nextEntry.desc) {
+      meta[company] = nextEntry;
+      await s3.send(new PutObjectCommand({
+        Bucket: bucket,
+        Key: idxKey,
+        Body: Buffer.from(JSON.stringify(meta, null, 2), 'utf8'),
+        ContentType: 'application/json; charset=utf-8',
+        CacheControl: 'private, no-cache',
+      }));
+      console.log(`[sync_site_r2] Updated portal metadata: ${idxKey} (${company})`);
+    }
+  }
+
+  console.log(`[sync_site_r2] Sync complete -> /sites/${isRootPortal ? '' : `${company}/`}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

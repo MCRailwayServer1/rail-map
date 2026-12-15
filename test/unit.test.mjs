@@ -20,7 +20,9 @@ import { checkMissingOptionalLayers, validateDistDir } from '../generator/sync_r
 import { RailMap3D } from '../worker/public/view3d.js';
 import {
   checkSiteMassDelete,
+  parseArgs as parseSiteArgs,
   partitionSiteUploads,
+  resolveSiteConfig,
   validateSiteDir,
 } from '../generator/sync_site_r2.mjs';
 import {
@@ -570,6 +572,28 @@ test('Site deploy safety helpers (sync_site_r2.mjs): index.html check, mass-dele
   ]);
   assert.deepEqual(assets.map((x) => x.rel), ['assets/app.js', 'assets/style.css']);
   assert.deepEqual(docs.map((x) => x.rel), ['index.html', 'data/meta.json', 'about/index.htm']);
+
+  // 4. --config site.config.json resolution & dry-run CLI check
+  const tmpSite = fs.mkdtempSync(path.join(os.tmpdir(), 'rail-map-site-cfg-'));
+  try {
+    fs.mkdirSync(path.join(tmpSite, 'site'), { recursive: true });
+    fs.writeFileSync(path.join(tmpSite, 'site/index.html'), '<h1>Test</h1>');
+    const cfgFile = path.join(tmpSite, 'site.config.json');
+    fs.writeFileSync(cfgFile, JSON.stringify({ company: 'test-rail', title: 'テスト鉄道', description: '説明', sourceDir: 'site' }));
+    const resolved = resolveSiteConfig(parseSiteArgs(['--config', cfgFile]), {});
+    assert.equal(resolved.company, 'test-rail');
+    assert.equal(resolved.title, 'テスト鉄道');
+    assert.equal(resolved.srcDir, path.join(tmpSite, 'site'));
+
+    const dry = spawnSync(process.execPath, [path.join(ROOT, 'generator/sync_site_r2.mjs'), '--config', cfgFile, '--dry-run'], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH || '' },
+    });
+    assert.equal(dry.status, 0, `sync_site_r2 --dry-run failed: ${dry.stderr}\n${dry.stdout}`);
+    assert.match(dry.stdout, /DRY-RUN.*company=test-rail/);
+  } finally {
+    fs.rmSync(tmpSite, { recursive: true, force: true });
+  }
 });
 
 test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region cleanup', async () => {
