@@ -1,0 +1,371 @@
+# Phase 6 横断結合検証記録（MTR Utilities External API v1 → 2D/3D 地図）
+
+## 1. 対象・実行環境・変更範囲
+
+| 項目 | 値 |
+| --- | --- |
+| 実行日時 | 2026-12-16 03:00〜03:15 JST（読み取り調査・ビルド・mock/ローカル結合・計測） |
+| rail-map 実行コード SHA | `dbc03156a3c13446bad228fa24b3c7a915e7efdf`（`feature/vehicle-live-api`。文書のみの追加コミットは別管理） |
+| mtr-utilities 実行コード SHA | `9ccd7c4ffba5fe99527ee220bf13fd181ccf3594`（`feature/external-api-v1`。文書のみの追加コミットは別管理） |
+| 変更前基準 SHA | rail-map `86c73a5269f8c671ed91342acf689e9d14bf4815` / mtr-utilities `a5a6b72e2d1c0fad9aef040ea4c1a3e584851a02` |
+| OS / CPU / RAM | Debian GNU/Linux 13 (trixie) / Linux 6.12.121+deb13-amd64 / 8 CPU / 31 GiB |
+| Node / npm | Node.js `v26.15.0` / npm `11.21.3` |
+| JDK（MOD ビルド・自己テスト） | Eclipse Temurin `17.0.21.1+2`（Linux x64、作業環境 `/tmp/opencode/jdk17`） |
+| MOD JAR | `mtr_utilities-0.3.0.jar` SHA-256 `f919f7b6cfa69703865635f321862a0c0bed7800c6a8d065f4e1e99ad3df5a68` |
+| 実稼働環境 | `~/minecraft/rail`: rootless Podman + Quadlet + user systemd `minecraft-rail.service` active、コンテナ `minecraft-rail`（`eclipse-temurin:21-jdk-noble`、Java 21）、Minecraft 1.20.1 / Forge `47.4.23`、MTR `4.0.5`、JourneyMap `5.10.3`。MOD は `mtr_utilities-0.2.1.jar`（SHA-256 `5ed5c354a09a62e8d57bbdb23c286aeb9e9c5a08f0a5802fafe1d4f94ad54a14`） |
+| 実稼働 External API | 未導入・無効（0.2.1 JAR には External API 未搭載、`world/serverconfig/mtr_utilities-server.toml` に `[externalApi]` なし） |
+| 実稼働 Node origin / Tunnel | `rail-map-live.service`（`127.0.0.1:8789`）active、`rail-map-tunnel.service` active。秘密値・環境変数一覧・認証 Cookie は記録していません |
+| 稼働インスタンス状態（読み取りのみ） | `mcww version`: `592558b`。`mcww -s rail status --json`: runtime running / minecraft running / SLP reachable / online 0 / autostop idle_in_progress。稼働環境への変更は行っていません |
+| ワールド / バックアップ | `~/minecraft/rail/world` 約 5.5 GiB、`~/minecraft/rail/backups` に約 3.9 GiB の FTB Backups が存在。コピー・復元・変更は未実施 |
+| ツール | 実サーバー操作は `mcww`（README: `~/src/mcww/README.md`）を使用する前提。今回は読み取り `status` / `version` のみ実行 |
+
+### 変更内容（両リポジトリ独立コミット）
+
+- **mtr-utilities**（`9ccd7c4`）:
+  - M-R01: `VehicleSnapshotJsonWorker` の待機マップを `LinkedHashMap` の挿入順処理に変更。既存待機 dimension の更新は順序を維持し、各 dimension 最新 1 件を維持。
+  - M-R02: `BoundedFailureLogger` を追加し、スケジューラーのタイムアウト/発行失敗/収集失敗と JSON 生成失敗を初回即時・状態変化即時・同一障害 60 秒レート制限＋抑制件数集約・復旧即時記録に変更。固定メッセージと例外クラス名のみで秘密・車両データを出さない。
+  - M-R03: 2 worker・キュー 16・backlog 16 と JDK HttpServer の制約記述を再確認（コード変更なし）。
+  - M-R04: セッション分離自己テストと子 JVM `stop-requested` 自然終了試験を追加。既存の起動停止競合・ポート競合・デーモンスレッド検査を維持。
+  - Forge パケット・プロトコル・既存 DTO・MTR 内部呼び出しは変更なし。
+- **rail-map**（`dbc0315`）:
+  - V-R08: `generator/live_vehicles.mjs` で公開判定の有効性を取得開始・車両取得完了・キャッシュ公開・各応答確定時に再検証。メタデータ更新成功ごとに epoch を進め、期限切れ・更新失敗・更新中・allowlist/設定変更時の旧 in-flight を 200 にしない。`all`/`public` キャッシュを分離。
+  - V-R09: `vehicle-sync.js` に診断オーバーレイ有効性判定を追加し、`app.js` / `view3d.js` で失効・401・disabled・セッション変更・タブ非表示/復帰時に現在のゴースト・比較線・候補を消去。過去統計は保持し、毎フレーム再計算しない。
+  - 契約修正: MOD 本番シリアライザーが出力する `deviationMillis: null` / `realTimeSchedule: null` を Node/ブラウザ検証で許容（`0`/`false` に変換しない）。
+  - テスト・fixture 追加: `test/vehicle-integration.test.mjs`、本番シリアライザー生成の合成 fixture `test/fixtures/vehicles/mod-serializer-{complete,partial}.json`（実 API 録画ではない）。
+
+---
+
+## 2. 受け入れ試験結果（P6-01〜P6-19）
+
+状態は `PASS` / `FAIL` / `NOT_RUN` / `N/A`。mock/自動のみの PASS は実機条件の PASS ではありません。条件が複数ある行は根拠ごとに分けます。
+
+### P6-01 両リポジトリの既存テストと新規回帰テスト
+- **状態**: PASS（自動・mock）
+- **実行日時**: 2026-12-16 03:07〜03:12 JST
+- **SHA / 環境**: rail-map `dbc0315`（Node 26.15.0）、mtr-utilities `9ccd7c4`（JDK 17.0.21.1、JAR SHA 上記）
+- **試験種別**: 自動（本番環境なし）
+- **手順・条件**: 修正前ベースライン実行後、`npm test`・`npm run typecheck`、`JAVA_HOME=/tmp/opencode/jdk17 ./gradlew build --console=plain`
+- **期待値**: 既存回帰と新規 V-R08/V-R09/M-R01/02/04 試験が全成功
+- **実測値**: rail-map ベースライン 92/92 → 最終 **100/100 pass・typecheck 成功**。mtr-utilities build 成功、`apiSelfTest` 17 グループ PASS + 子 JVM 4 モード自然終了（ベースライン 14 グループ + 子 JVM 3 モードから追加）
+- **根拠**: 実行ログ、`build/libs/mtr_utilities-0.3.0.jar`、各テストファイル
+- **制約・未確認**: 実機・実ブラウザは未実行
+- **次の対応**: なし（追加承認不要）
+- **承認の要否**: 不要
+
+### P6-02 V-R08 期限切れ公開判定を配信しない
+- **状態**: PASS（mock・偽単調時計）
+- **実行日時**: 2026-12-16 03:11 JST
+- **SHA / 環境**: rail-map `dbc0315` / Node 26.15.0
+- **試験種別**: mock（`createLiveVehiclesClient` + 偽時計・mock fetch）
+- **手順・条件**: TTL 直前に車両取得を開始し、TTL 経過後に完了させる。メタデータ更新失敗、更新成功（同一内容・変更あり）、並行リクエスト、TTL 境界（999ms/1000ms）、空 allowlist、`all`→`public` 切替を検証。
+- **期待値**: 期限切れ旧 allowlist による 200 が発生しない。エラーは既存の固定コード 503。空 allowlist は正常 200 空配列。`all` キャッシュを `public` に流用しない。
+- **実測値**: `test/live-vehicles.test.mjs` の V-R08 3 テスト全成功。旧 in-flight は `VEHICLES_VISIBILITY_CHANGED` 503、更新失敗は `VEHICLES_VISIBILITY_UNAVAILABLE` 503、失敗後のバックオフ中もキャッシュ 200 なし、復旧後 200。TTL 境界で再取得、並行 fetch 集約、`all`→`public` で public 1 台のみ。
+- **根拠**: `generator/live_vehicles.mjs`、`test/live-vehicles.test.mjs`
+- **制約・未確認**: mock 時計による検証。実 MTR メタデータの更新タイミング・実運用の TTL 回収は未検証
+- **次の対応**: 実 MOD/MTR 導入後に実環境で公開設定変更を評価（承認後）
+- **承認の要否**: 実機確認は承認必要
+
+### P6-03 V-R09 失効診断が現在値として残らない
+- **状態**: 自動・状態論理 PASS / 実ブラウザ 2D/3D 確認 NOT_RUN
+- **実行日時**: 2026-12-16 03:11 JST
+- **SHA / 環境**: rail-map `dbc0315` / Node 26.15.0
+- **試験種別**: 自動（Node import + ソース配線検査）、実ブラウザ未実施
+- **手順・条件**: 鮮度内失敗、2 秒超過、復旧、セッション変更、0 本、partial、タブ復帰相当の履歴リセット、401、disabled を `VehicleSyncState` で再現。`app.js`/`view3d.js` のガードと `frame()` に診断再計算がないことを検査。
+- **期待値**: 鮮度内のみ現在値として有効。失効・401・disabled・セッション変更・タブ復帰で旧オーバーレイ/候補を消去し、過去統計は保持。毎フレーム再計算なし。復旧後は新 `capturedAt` で再評価。
+- **実測値**: `test/vehicle-sync.test.mjs` の V-R09 2 テスト成功。状態理由 `stale`/`auth_expired`/`disabled`/`no_snapshot`/`current` を確認。2D 描画ガード、3D provider の `diagnostic` null 切替、visibilitychange/auth の消去配線を確認。
+- **根拠**: `test/vehicle-sync.test.mjs`、`worker/public/app.js`、`worker/public/view3d.js`、`worker/public/routing/vehicle-sync.js`
+- **制約・未確認**: 実ブラウザでの見た目・操作確認は未実施
+- **次の対応**: 承認後にローカル/隔離ブラウザで `?vehicleDiag=1` の 2D/3D 手動確認
+- **承認の要否**: 実ブラウザ確認・実機接続は承認必要
+
+### P6-04 M-R01/02 の公平性・障害ログ制限
+- **状態**: PASS（自動・コード根拠）
+- **実行日時**: 2026-12-16 03:11 JST
+- **SHA / 環境**: mtr-utilities `9ccd7c4` / JDK 17.0.21.1
+- **試験種別**: 自動（`apiSelfTest`）
+- **手順・条件**: 2 dimension で片方を連続更新し、他 dimension の待機データが新しい更新より先に処理されることを確認。偽時計で初回・同一障害抑制・抑制件数集約・60 秒相当の再ログ・状態変化即時・復旧記録を確認。
+- **期待値**: 飢餓なし、各 dimension 最新 1 件維持、ログ有界、秘密/車両大量データなし。
+- **実測値**: `json-worker-fairness` PASS、`bounded-failure-logger` PASS。実装は `LinkedHashMap` 挿入順 + `BoundedFailureLogger`（60 秒、固定メッセージ・例外クラス名のみ）。
+- **根拠**: `VehicleSnapshotJsonWorker.java`、`VehicleSnapshotScheduler.java`、`BoundedFailureLogger.java`、`ApiSelfTest.java`
+- **制約・未確認**: 実 Mod 環境での高負荷継続試験は未実施
+- **次の対応**: 実機ログでレート制限動作を確認（承認後）
+- **承認の要否**: 実機確認は承認必要
+
+### P6-05 実 MOD と rail-map の API 契約一致
+- **状態**: 本番シリアライザー合成 fixture + mock 結合 PASS / 実 MOD 実応答・実データ由来 fixture NOT_RUN
+- **実行日時**: 2026-12-16 03:12 JST
+- **SHA / 環境**: mtr-utilities `9ccd7c4` の本番 `ApiJsonSerializer` で合成 JSON 生成、rail-map `dbc0315` / Node 26.15.0
+- **試験種別**: 合成 fixture（実 MOD 本番シリアライザー実行）+ mock HTTP origin → Node `live_server` → Worker handler → `VehicleSyncState`
+- **手順・条件**: 合成 `VehicleSnapshot3D` から `ApiJsonSerializer.serializeVehicles` で `mod-serializer-{complete,partial}.json` を生成。mock upstream が MTR metadata + 車両 API を返し、Node origin の `public` フィルタ、Worker 認証/年齢ヘッダー/本文転送、ブラウザ状態適用まで通す。
+- **期待値**: schemaVersion 1、signed 64-bit ID 文字列保持、routeId 先頭ゼロ保持、号車 index 欠番保持、XYZ/Y 有限値、partial 維持、`deviationMillis`/`realTimeSchedule` の null を 0/false に変換しない、秘密・非公開車両が本文に出ない。
+- **実測値**: ベースライン契約検証で `deviationMillis: null` / `realTimeSchedule: null` が失敗する契約不一致を発見・修正。修正後 `test/vehicle-integration.test.mjs` 3/3 PASS。Node origin HTTP 本文に hidden/null-route 車両なし、Worker 応答は 200 / `application/json; charset=utf-8` / `private, no-store` / 年齢ヘッダー、状態適用で ID・2 号車（index 0,2）・Y=67.5・partial が保持された。
+- **根拠**: `test/vehicle-integration.test.mjs`、`test/fixtures/vehicles/mod-serializer-*.json`、`test/fixtures/vehicles/README.md`、`ApiJsonSerializer.java`
+- **制約・未確認**: 実 MOD 実レスポンスからの fixture は未取得。実機の ID 形式・nullable・号車数・座標・路線メタデータの実データ照合は未実施
+- **次の対応**: 承認後に MOD を導入し、匿名化・縮約した実データ由来 fixture を追加
+- **承認の要否**: 実機取得・本番操作は承認必要
+
+### P6-06 実 MTR の公開判定を検証し、非公開対象を配信しない
+- **状態**: MTR 4.0.5 JAR 契約確認 + mock HTTP 本文非漏洩 PASS / 実 MTR 実レスポンス確認 NOT_RUN
+- **実行日時**: 2026-12-16 03:08〜03:13 JST
+- **SHA / 環境**: 実稼働 `~/minecraft/rail/mods/MTR-forge-4.0.5+1.20.1.jar` / JDK 17.0.21.1 `javap`、rail-map `dbc0315`
+- **試験種別**: 実 JAR バイトコード調査（実レスポンスではない） + mock HTTP
+- **手順・条件**: `org.mtr.core.map.Route` / `org.mtr.core.generated.map.RouteSchema` の `hidden` 型・シリアライズを確認。`parsePublicRouteAllowlist` に hidden true/false/省略/null/文字列を入力。Node `live_server` public モードの HTTP 本文に hidden・null route・未知 ID が含まれないことを確認。`all` モードは既存 mock テストで上流対象全件を返すことを確認。
+- **期待値**: `hidden` の契約と厳密 `hidden === false` が一致し、非公開対象を Node HTTP 本文から除外。`all` は明示設定時のみ上流対象を返す。
+- **実測値**: JAR の `RouteSchema.hidden` は primitive `boolean`、`Route(data.Route)` が `getHidden()` を渡し、`serializeData` が常に `writeBoolean("hidden", ...)` を実行。rail-map テストは `hidden === false` のみ allowlist 化し省略/null/文字列/重複 ID を除外。mock `public` の Node HTTP 本文非漏洩テスト成功。`all` テスト成功。
+- **根拠**: `javap -p -c` 実行結果、`generator/live_mtr.mjs`、`test/live-vehicles.test.mjs`、`test/vehicle-integration.test.mjs`
+- **制約・未確認**: 実稼働 MTR 標準 Map API の実レスポンス直接取得は未実施（実機 MOD 導入・承認前）。`all` の隔離実機試験は未実施
+- **次の対応**: 実機導入後、標準 Map API 実レスポンスと Node 本文を匿名化して照合
+- **承認の要否**: 実機確認は承認必要
+
+### P6-07 旧クライアント接続・JourneyMap 互換
+- **状態**: NOT_RUN
+- **実行日時**: 未実施（2026-12-16 調査時点）
+- **SHA / 環境**: mtr-utilities `9ccd7c4`（Forge 通信・パケット・既存 DTO 未変更のコード差分のみ）
+- **試験種別**: 実機（Forge/MTR クライアント）が必要
+- **手順・条件**: 旧 v0.2.1 クライアント → 新サーバー、MOD なしクライアント、新クライアント → 旧サーバー/ mtr-utilities なし、JourneyMap 車両/駅/信号回帰
+- **期待値**: 既存通信・接続許容条件・JourneyMap 機能に回帰なし
+- **実測値**: 未実施。コード差分上 `mtr/network`・パケット・既存 DTO は変更なし
+- **根拠**: `git diff a5a6b72..9ccd7c4`（API パッケージと自己テストのみ）
+- **制約・未確認**: 実クライアント・実サーバー操作が必要
+- **次の対応**: 承認後に隔離サーバー/クライアントで確認
+- **承認の要否**: 実機操作・クライアント接続は承認必要
+
+### P6-08 MOD 無効/ポート競合時に既存機能へ影響なし
+- **状態**: 自動・プロセス内 mock PASS / 実 Minecraft 確認 NOT_RUN
+- **実行日時**: 2026-12-16 03:11 JST
+- **SHA / 環境**: mtr-utilities `9ccd7c4` / JDK 17.0.21.1
+- **試験種別**: 自動（`apiSelfTest`）+ 実機未実施
+- **手順・条件**: 設定 disabled / invalid、ポート競合、起動失敗、停止中起動、旧セッション分離、デーモンスレッド属性、子 JVM 自然終了
+- **期待値**: API 失敗で Minecraft 本体や既存機能を妨げない。失敗後自動再起動しない。
+- **実測値**: `lifecycle-port-conflict`（BindException が FAILED として報告され `isActive=false`）、`lifecycle-session-isolation`、`thread-daemon-inspection` PASS。子 JVM `api-running`/`http-handler-blocked`/`json-worker-blocked`/`stop-requested` が自然終了。
+- **根拠**: `ApiSelfTest.java`、`ApiLifecycleChildMain.java`
+- **制約・未確認**: 実稼働 Forge プロセスでの動作確認は未実施
+- **次の対応**: 承認後に実機で設定 disabled/ポート競合を確認
+- **承認の要否**: 実機変更は承認必要
+
+### P6-09 正常停止・子 JVM 自然終了・旧応答破棄
+- **状態**: 自動・子 JVM PASS / 実 Minecraft 停止確認 NOT_RUN
+- **実行日時**: 2026-12-16 03:11 JST
+- **SHA / 環境**: mtr-utilities `9ccd7c4` / JDK 17.0.21.1
+- **試験種別**: 自動（子 JVM 4 モード）+ 実機未実施
+- **手順・条件**: 起動中 main return、HTTP ハンドラー/JSON Worker 意図的ブロック、起動直後 stop-requested、旧セッション停止後の cache/worker 呼び出し。タイムアウト強制終了は PASS 条件にしない。
+- **期待値**: `System.exit()`/強制終了なしで 5 秒以内に終了コード 0。停止後 publish/submit 拒否。ポート解放。
+- **実測値**: 4 子 JVM モードすべてタイムアウトなしで自然終了、`lifecycle-stop-during-start`・`lifecycle-post-stop-publish`・`lifecycle-session-isolation` PASS。実稼働サーバーの停止/再起動は未実施。
+- **根拠**: `ApiSelfTest.java`、`ApiLifecycleChildMain.java`
+- **制約・未確認**: 実 Minecraft 停止イベント・再起動は未実施。実サーバー停止は承認必要（`mcww -s rail stop` を使用）
+- **次の対応**: 承認済みメンテナンス時間に `mcww -s rail stop` → 完全終了確認 → 変更 → `mcww -s rail start` で確認
+- **承認の要否**: 要
+
+### P6-10 実車両の座標・ID・速度・寸法・欠損の整合性
+- **状態**: NOT_RUN
+- **実行日時**: 未実施
+- **SHA / 環境**: 実機未導入（0.3.0 JAR 未配置、実稼働 0.2.1）
+- **試験種別**: 実機（Minecraft / MTR ワールド）
+- **手順・条件**: 実列車で ID・座標・速度・路線 ID・複数両・勾配・高架/地下・停止/信号待ち・折返し・入出庫を確認
+- **期待値**: API 契約と実データが一致、非対象車両を欠陥と断定しない
+- **実測値**: 未実施（合成 fixture のみ）
+- **根拠**: External API 仕様・MTR JAR 確認のみ
+- **制約・未確認**: 本番 MOD 差し替え・設定追加・再起動が承認待ち
+- **次の対応**: 承認後に隔離または保守時間で実施
+- **承認の要否**: 要
+
+### P6-11 TPS に応じた取得周期・キュー有界性
+- **状態**: NOT_RUN（実機計測未実施）
+- **実行日時**: 未実施
+- **SHA / 環境**: mtr-utilities `9ccd7c4`（コード確認のみ）
+- **試験種別**: 実機（Minecraft TPS/MSPT 計測）
+- **手順・条件**: 隔離環境で 5〜10Hz 読み取り・重複 sequence 除外・低 TPS・停止・起動直後を計測
+- **期待値**: 公称 4Hz、各 dimension 1 in-flight、キュー上限有界、追い付き再発行なし
+- **実測値**: 実測なし。コード上は `vehicleRefreshIntervalTicks`・1 in-flight・2 worker/キュー16/backlog16・タイムアウト後再発行なしを確認
+- **根拠**: `VehicleSnapshotScheduler.java`、`ApiHttpServer.java`、`docs/external-api.md`
+- **制約・未確認**: 実機負荷・TPS 低下の意図的再現は承認必要
+- **次の対応**: 承認後に隔離実機で計測
+- **承認の要否**: 要
+
+### P6-12 Podman / Node origin / Tunnel / Worker の接続
+- **状態**: ローカル mock 経路 PASS / 実 Tunnel・Worker 経路 NOT_RUN
+- **実行日時**: 2026-12-16 03:12 JST（local mock）、実経路は未実施
+- **SHA / 環境**: rail-map `dbc0315` / Node 26.15.0、mock upstream・Node origin・Worker handler をループバック一時ポートで使用
+- **試験種別**: mock / ローカル結合（実 Tunnel/Worker デプロイなし）
+- **手順・条件**: mock MOD HTTP origin → Node `live_server`（`public`）→ Worker handler（認証セッション）→ `VehicleSyncState`。実稼働の `rail-map-live.service`（8789）と `rail-map-tunnel.service` は読み取り状態のみ確認。
+- **期待値**: 認証・公開フィルタ・年齢加算・本文/ヘッダー非漏洩。実経路では RTT/公開境界/エラーを確認。
+- **実測値**: ローカル結合テスト 3/3 PASS。実 Tunnel/Worker への車両 API 配線は未確認（`wrangler.toml` に `LIVE_VEHICLES_UPSTREAM_URL` なし、本番デプロイ未実施）。Worker デプロイ・Tunnel 設定変更は行っていません。
+- **根拠**: `test/vehicle-integration.test.mjs`、`test/vehicle-worker.test.mjs`、`test/live-vehicles.test.mjs`
+- **制約・未確認**: 実ネットワーク経路・Cloudflare Worker 本番設定・実 Tunnel RTT は未計測
+- **次の対応**: 承認後に試験用 Tunnel/Worker（本番と分離）で接続確認
+- **承認の要否**: 要（Worker デプロイ・Tunnel/ポート公開変更）
+
+### P6-13 認証・エラー・鮮度・公開範囲の一貫性
+- **状態**: mock/自動 PASS / 実機境界確認 NOT_RUN
+- **実行日時**: 2026-12-16 03:11 JST
+- **SHA / 環境**: rail-map `dbc0315`、mtr-utilities `9ccd7c4`
+- **試験種別**: mock / 自動
+- **手順・条件**: MOD 自己テスト（401/エラー/ヘッダー/鮮度）、Node（single-flight・年齢・バックオフ・公開判定）、Worker（認証・405・502/503/504・4096 バイト有界読取）、ブラウザ（401/403/404/503 区別・2 秒上限・公開範囲）
+- **期待値**: 各層で固定コード・年齢上限 2000ms・認証境界・本文非漏洩が一貫
+- **実測値**: rail-map 既存 V-R01〜V-R07 + V-R08/V-R09 追加を含む 100/100 PASS、`npm run typecheck` 成功。mtr-utilities `http-api`/`http-auth`/V-R03 等 PASS。401 は認証迂回せず、origin 401/403 は Worker で 502、明示 `VEHICLES_DISABLED` のみ永久無効を確認。
+- **根拠**: 各テストファイル・自己テスト
+- **制約・未確認**: 実機の実際の 401/503 応答・実 MTR/Forge 認証境界は未確認
+- **次の対応**: 実機導入後に確認
+- **承認の要否**: 実機確認は要
+
+### P6-14 2D/3D・選択・追尾・詳細表示の整合性
+- **状態**: NOT_RUN
+- **実行日時**: 未実施
+- **SHA / 環境**: rail-map `dbc0315`
+- **試験種別**: 実ブラウザ手動
+- **手順・条件**: 実車両同一データで 2D/3D 一致、選択・追尾・詳細・急曲線・勾配・立体交差・停車・折返しを確認
+- **期待値**: 2D/3D 描画一致、飛び・消失なし、実座標と推定の排他切替
+- **実測値**: 未実施。自動テストで State/補間/ソース選択/診断配線は確認済み
+- **根拠**: 自動テストのみ
+- **制約・未確認**: 実ブラウザ操作・実車両データが必要
+- **次の対応**: 承認後に隔離環境でブラウザ手動試験
+- **承認の要否**: 要（実機・ブラウザ環境接続）
+
+### P6-15 障害・再起動・0本・partial・fallback
+- **状態**: mock/自動 PASS / 実機確認 NOT_RUN
+- **実行日時**: 2026-12-16 03:11〜03:12 JST
+- **SHA / 環境**: rail-map `dbc0315`、mtr-utilities `9ccd7c4`
+- **試験種別**: mock / 自動（実機未実施）
+- **手順・条件**: 0 本・partial・通信断・期限切れ・再起動（session 変更）・401/disabled・公開変更・Worker エラーをシミュレート
+- **期待値**: 0 本で推定列車を出さない、partial を推定で埋めない、期限切れで全体単位に推定へ、旧 session 混在なし、旧応答破棄
+- **実測値**: 既存・新規テスト成功。統合テストで partial 維持、公開フィルタで非公開除外、Node 本文非漏洩を確認。mtr 自己テストで旧 session publish/submit 拒否を確認。
+- **根拠**: `test/vehicle-sync.test.mjs`、`test/live-vehicles.test.mjs`、`test/vehicle-worker.test.mjs`、`test/vehicle-integration.test.mjs`、`ApiSelfTest.java`
+- **制約・未確認**: 実機の通信断・再起動・実障害は未実施
+- **次の対応**: 承認後に隔離実機で確認
+- **承認の要否**: 要
+
+### P6-16 発車標・SDK・経路探索・推定等の回帰なし
+- **状態**: 自動回帰 PASS / 実ブラウザ確認 NOT_RUN
+- **実行日時**: 2026-12-16 03:12 JST
+- **SHA / 環境**: rail-map `dbc0315` / Node 26.15.0
+- **試験種別**: 自動（既存回帰テスト）
+- **手順・条件**: `npm test` 全 100 件、`npm run typecheck`
+- **期待値**: `/api/live`、SDK、経路探索、発車標、`network.json`、Phase 1〜4、L-01〜11、B-01〜08、到着補正に回帰なし
+- **実測値**: 100/100 pass、typecheck 成功（既存 92 件維持 + 追加 8 件）
+- **根拠**: 実行ログ、`test/*.test.mjs`
+- **制約・未確認**: 実ブラウザ操作は未確認
+- **次の対応**: 実ブラウザ手動回帰（承認後）
+- **承認の要否**: 実ブラウザ確認は要
+
+### P6-17 同時刻の診断比較が測定に使用可能
+- **状態**: 自動ロジック PASS / 実測サンプル NOT_RUN
+- **実行日時**: 2026-12-16 03:11 JST（ロジック）、実測未実施
+- **SHA / 環境**: rail-map `dbc0315`
+- **試験種別**: 自動（Phase 5 の V-R02 回帰）+ 実測未実施
+- **手順・条件**: 最新 raw snapshot と同一 `capturedAt` 推定を比較。partial/曖昧 UID/重複対応/範囲外/無効座標/編成不一致を除外理由別集計。実測は手動対応 + 真値サンプルが必要。
+- **期待値**: 統計が再現可能、補間描画座標を統計に不使用、実測ではサンプル数・中央値/p95/最大・除外理由を記録
+- **実測値**: ロジックは V-R02 自動テスト成功。実車両サンプル・列車種別/状態別誤差は未取得（実機 MOD 未導入）
+- **根拠**: `test/vehicle-sync.test.mjs` の V-R02 テスト、`docs/vehicle-live-api.md`
+- **制約・未確認**: 実機データ・手動対応作業が必要
+- **次の対応**: 承認後に `?vehicleDiag=1` で実測し、匿名化集計を追記
+- **承認の要否**: 要
+
+### P6-18 性能・通信量・長時間稼働を評価し許容範囲を確認
+- **状態**: 合成ベンチ・理論値記録 / 実機・実ブラウザ・長時間・許容範囲判断 NOT_RUN
+- **実行日時**: 2026-12-16 03:11 JST（Node 合成ベンチ・環境調査）
+- **SHA / 環境**: rail-map `dbc0315` / Node 26.15.0、8 CPU / 31 GiB
+- **試験種別**: 合成マイクロベンチ（Node）・机上計算。実機負荷・本番相当負荷は未実施
+- **手順・条件**: `node --expose-gc generator/bench_vehicles.mjs`（120km/h 直線・6 両・50/100/300 編成、9 トライアル）、理論通信量計算。
+- **期待値**: ボトルネックと通信量の根拠を提示。実機での CPU/MSPT/heap/GC/通信量/フレーム時間/補間クランプ率を取得。
+- **実測値**:
+  - Node 合成マイクロベンチ: 50×6 median 0.299ms / p95 1.010ms / heap +0.33MiB、100×6 median 0.836ms / p95 1.195ms / heap +0.66MiB、300×6 median 3.824ms / p95 10.176ms / heap +2.09MiB（Node 上の参考値、実行間ノイズあり）
+  - 理論通信量（既存設定: 1Hz、応答 100KiB 仮定、10人・4時間 = 144,000 req/日 ≒ 13.73 GiB/日、無圧縮）は机上計算。実応答サイズ・圧縮率・Cloudflare 料金は未確認
+  - Minecraft TPS/MSPT/GC/CPU/RSS、MOD 取得世代間隔、Node RSS/CPU/RTT、Worker/Tunnel 実通信量、ブラウザ 2D/3D フレーム時間/FPS/GC/クランプ率はすべて **N/A（未計測）**
+- **根拠**: `generator/bench_vehicles.mjs` 実行結果、`docs/vehicle-live-api-verification.md` 8.3
+- **制約・未確認**: 実機アクセス・本番相当負荷には承認が必要。長時間安定性未確認
+- **次の対応**: 承認後に隔離実機で条件 A〜E とブラウザ計測を実施し、運用者と許容値を決定
+- **承認の要否**: 要
+
+### P6-19 ロールバック手順を確認
+- **状態**: 手順書・無効化コード経路の自動試験 PASS / 実稼働ロールバック NOT_RUN
+- **実行日時**: 2026-12-16 調査・自動試験時点
+- **SHA / 環境**: 稼働環境は未変更
+- **試験種別**: 文書確認・mock/自動（disabled 404・旧 session 拒否）、実操作なし
+- **手順・条件**: 既存の [vehicle-live-api.md](./vehicle-live-api.md#7-ロールバック) と [external-api.md] の設定無効化・旧 JAR 復元方針を確認。自動テストで `VEHICLES_DISABLED` 404 と旧セッション拒否を確認。
+- **期待値**: 設定解除・旧 JAR/設定復元で既存 `/api/live`・静的機能・認証を維持。ワールドは上書きしない。
+- **実測値**: 稼働環境への変更なし。復元対象は JAR `mtr_utilities-0.2.1.jar`（SHA-256 `5ed5c354a09a62e8d57bbdb23c286aeb9e9c5a08f0a5802fafe1d4f94ad54a14`）と現行 `world/serverconfig/mtr_utilities-server.toml`（`[externalApi]` なし）・Quadlet `~/.config/containers/systemd/minecraft-rail.container`。復元手順は未実行。
+- **根拠**: ファイル読み取り、`test/live-vehicles.test.mjs`、`ApiSelfTest.java`
+- **制約・未確認**: 実機変更後の実ロールバックは未実施
+- **次の対応**: 変更承認時にバックアップ取得・復元手順を確定し、隔離環境または非破壊確認を実施
+- **承認の要否**: 要（実変更・復元）
+
+---
+
+## 3. 総合判定・残課題
+
+### リリース判定
+
+- **候補ビルド可**: 満たす。残存必須指摘 V-R08/V-R09/M-R01/M-R02 の修正、M-R04 ライフサイクル確認、両リポジトリの自動回帰（rail-map 100/100・型検査、mtr-utilities build・自己テスト 17 グループ + 子 JVM 4 モード）、本番シリアライザー合成 fixture を使った mock 結合が成功。
+- **実機試験合格**: 満たさない。実 Minecraft/MTR への MOD 導入・実車両座標確認、旧クライアント/JourneyMap 互換、実 Node/Tunnel/Worker 接続、実ブラウザ 2D/3D 操作、実機性能・長時間稼働が未実施。必須ケースに NOT_RUN が残るため。
+- **本番反映可**: 満たさない。上記に加え、変更計画・バックアップ・ロールバック・運用者承認が未取得。main マージ・タグ・正式リリースは未実施。
+
+### 新規発見事項
+
+1. **契約不一致（修正済み・重大度: 高〜中）**: MOD 本番シリアライザーは時刻表なしで `deviationMillis: null` / `realTimeSchedule: null` を出力するが、rail-map の Node/ブラウザ検証が null を拒否し、実機では該当車両を含む snapshot 全体が拒否される可能性があった。修正・回帰テスト追加済み。
+2. **公開判定の境界（修正済み・重大度: 中〜高）**: 修正前はメタデータ TTL 経過中/更新中に開始済みの車両取得が 200 で完了し得た。また `all` キャッシュが `public` に流用され得た。V-R08 修正で fail-closed 化・キャッシュ分離済み。
+3. **診断オーバーレイ（修正済み・重大度: 中）**: 修正前は失効・401・disabled・タブ復帰で旧診断ゴースト/比較線/候補が残り得た。V-R09 修正で現在値のみ表示・復旧時再評価に変更済み。
+4. **実機未確認（残課題・重大度: リリース判定ブロッカー）**: 実 MOD の External API 有効化・実車両取得・Forge/JourneyMap クライアント互換・実ブラウザ 2D/3D・実 Tunnel/Worker 経路・実機性能/長時間稼働。
+
+### 計測結果サマリ（実測と机上の区別）
+
+| 指標 | 結果 | 種別 |
+| --- | --- | --- |
+| rail-map ベンチ 50×6 | median 0.299ms / p95 1.010ms / heap +0.33MiB | Node 合成、実ブラウザ/Minecraft 代替なし |
+| rail-map ベンチ 100×6 | median 0.836ms / p95 1.195ms / heap +0.66MiB | 同上 |
+| rail-map ベンチ 300×6 | median 3.824ms / p95 10.176ms / heap +2.09MiB | 同上 |
+| 理論配信量（100KiB・1Hz・10人・4h） | 約 13.73 GiB/日（無圧縮） | 机上計算、実測・プラン料金未確認 |
+| Minecraft TPS/MSPT/heap/RSS/GC/CPU | N/A | 実機未実施 |
+| MOD HTTP 世代数/遅い接続/キュー | N/A（コード上限のみ確認） | 実機未実施 |
+| Node RTT/RSS/CPU/実取得数/キャッシュ | N/A（ローカル mock 結合のみ） | 実機未実施 |
+| Worker/Tunnel 実通信・RTT・エラー率 | N/A | 実機未実施 |
+| ブラウザ 2D/3D フレーム/FPS/heap/GC/クランプ率 | N/A | 実機未実施 |
+| 位置精度の同時刻比較（実測） | N/A（ロジック自動テストのみ） | 実機未実施 |
+
+---
+
+## 4. 運用者への承認依頼（未実行・実行計画）
+
+本書作成時点で稼働環境への変更は一切行っていません。以下は承認後に実施する具体的な変更計画です（秘密値は記載しません）。
+
+### 4.1 実機 MOD 単体・E2E 検証のための承認
+
+1. **バックアップ**
+   - 対象: `~/minecraft/rail/mods/mtr_utilities-0.2.1.jar`（SHA-256 上記）、`~/minecraft/rail/world/serverconfig/mtr_utilities-server.toml`、`~/.config/containers/systemd/minecraft-rail.container`。秘密を含む `server.properties` 等はコピー対象に含めず、変更もしない。
+   - 保存先例: `~/minecraft/rail/backups/phase6-2026-12-16/`（ファイル名・SHA-256 を記録）。ワールドデータのコピー・変更は行わない。
+2. **MOD 差し替えと設定追加（承認ゲート）**
+   - 新 JAR: `mtr_utilities-0.3.0.jar`（SHA-256 `f919f7b6cfa69703865635f321862a0c0bed7800c6a8d065f4e1e99ad3df5a68`）を `~/minecraft/rail/mods/` へ配置し、旧 `mtr_utilities-0.2.1.jar` は `mods/` 外のバックアップへ移動（併用しない）。
+   - `~/minecraft/rail/world/serverconfig/mtr_utilities-server.toml` に `[externalApi]` を追加（現行 `[trackSpawnProtection]` は維持）:
+     ```toml
+     [externalApi]
+     enabled = true
+     bindAddress = "0.0.0.0"
+     port = 8890
+     dimensions = ["minecraft:overworld"]
+     vehicleRefreshIntervalTicks = 5
+     snapshotMaxAgeMillis = 2000
+     ```
+     コンテナ内 `127.0.0.1` はホストと別のため、コンテナ内では非ループバック待受が必要。その場合 `MTR_UTILITIES_API_TOKEN` が必須（現行安全な方法で環境変数注入。秘密値はログ・Git・チャットに記録しない）。
+   - Quadlet `~/.config/containers/systemd/minecraft-rail.container` の変更案: コンテナ公開ポートをホストループバック限定で追加 `PublishPort=127.0.0.1:8890:8890`。既存 25565/25575 と `Pull=never`・bind mount・network 等は維持。承認後に `systemctl --user daemon-reload` → 確認。
+   - 代替案（承認判断用）: 公開ポートを増やさず、Node origin をコンテナと同一ネットワーク/別経路にする案は現行構成（ホスト systemd 上 Node、Pasta）では追加設計が必要なため、上記ループバック限定公開を推奨。
+3. **Minecraft 停止・起動（`mcww` 使用）**
+   - 停止: `mcww -s rail stop`（mcwarden 経由で通常停止。RCON `stop` 相当）。停止完了・world 保存・`minecraft-rail.service` inactive を確認。
+   - 起動: `mcww -s rail start` → `~/minecraft/rail/logs/latest.log` の `Done (...)` と `healthz`/`info`/`vehicles` を確認。
+   - 復旧条件/手順: 起動失敗・既存機能異常時は JAR を 0.2.1 へ戻し、`[externalApi]` を削除（または `enabled=false`）、Quadlet の追加 PublishPort を戻して `mcww -s rail stop` → `mcww -s rail start`。秘密トークンは必要に応じてローテーション。
+4. **Node origin / Tunnel / Worker**
+   - Node origin（`rail-map-live.service`）: `MTR_UTILITIES_API_URL=http://127.0.0.1:8890`、`MTR_API_URL=<ホストから到達可能な MTR 標準 Map API>`、必要なら `MTR_UTILITIES_API_TOKEN`、`LIVE_VEHICLES_VISIBILITY=public`（既定）、既存 `LIVE_UPSTREAM_SECRET` を安全な注入方法で設定して再起動。
+   - 実 Tunnel/Worker 試験は本番と分離した試験用設定・ポートで行い、既存 `LIVE_UPSTREAM_URL` 経路や R2 を試験データで上書きしない。Worker の `LIVE_VEHICLES_UPSTREAM_URL` 設定・デプロイは別途承認。
+5. **実行する実機試験**
+   - MOD 単体: `/healthz`、`/api/v1/info`、`/api/v1/vehicles?dimension=minecraft%3Aoverworld`、認証 401、起動直後 `NOT_READY`、正常 0 本/取得、低 TPS・停止・期限切れ・再起動、`X-Server-Time` と `capturedAt`、隔離環境で 5〜10Hz 短時間読み取りによる世代間隔（重複 sequence 除外）。
+   - クライアント互換・JourneyMap、実ブラウザ 2D/3D 手動、診断 `?vehicleDiag=1`（匿名化した集計のみ）、性能（可能なら同一条件で条件 A〜E・ブラウザ計測）・長時間稼働。
+
+### 4.2 秘密・公開設定・リリースに関する承認
+
+- `MTR_UTILITIES_API_TOKEN` の新規設定と保管方法、非ループバックバインド + ホストループバック限定公開、`LIVE_VEHICLES_VISIBILITY=all` を実機で使う場合は別途明示承認（本計画は既定 `public`）。
+- Worker デプロイ・Tunnel 変更・ポート公開変更は別途承認。
+- main へのマージ・タグ・正式リリースは、実機試験合格後に別途承認。
+
+### 4.3 復元手順（要約）
+
+1. 車両 API 障害時: Worker の `LIVE_VEHICLES_UPSTREAM_URL` を無効化（または設定解除）→ Node origin の `MTR_UTILITIES_API_URL` を外して再起動。既存 `/api/live`・R2・静的機能は維持。
+2. MOD 障害時: `mcww -s rail stop` → バックアップから `mtr_utilities-0.2.1.jar` と元の `mtr_utilities-server.toml`・Quadlet を復元 → `systemctl --user daemon-reload` → `mcww -s rail start`。ワールドデータは上書きしない。
+3. 復元後に Minecraft 起動・`Done`・標準 Map API・`/api/live`・静的マップ・認証を確認。

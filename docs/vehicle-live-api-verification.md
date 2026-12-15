@@ -118,3 +118,60 @@ node --expose-gc generator/bench_vehicles.mjs
 - 公開設定変更はメタデータ TTL 60 秒・配信済みブラウザの鮮度上限 2 秒・MTR 標準 API キャッシュのため即時回収を保証しません。機密性が高い場合は変更前に車両配信を停止する運用が必要です。
 - 補間の飛び越え/急 turn/同一点/寸法変更スナップ閾値は暫定値です。3 世代でも任意の通信ジッターに対する完全な連続性は保証できず、クランプ回数を診断で計測します。
 - 実機の RTT・低 TPS・高負荷での配信パラメータ調整、`LIVE_VEHICLES_VISIBILITY=all` の公開範囲承認、Cloudflare プラン・有料リソース・本番デプロイ・秘密変更・実サーバ再起動は行っていません。
+
+## 8. Phase 6 追加修正・再検証（2026-12-16）
+
+### 8.1 環境・SHA
+
+| 項目 | 値 |
+| --- | --- |
+| rail-map 実行コード SHA | `dbc03156a3c13446bad228fa24b3c7a915e7efdf`（`feature/vehicle-live-api`、文書追加前） |
+| mtr-utilities 対応 SHA | `9ccd7c4ffba5fe99527ee220bf13fd181ccf3594`（`feature/external-api-v1`、文書追加前） |
+| 変更前基準 SHA | rail-map `86c73a5269f8c671ed91342acf689e9d14bf4815` / mtr-utilities `a5a6b72e2d1c0fad9aef040ea4c1a3e584851a02` |
+| OS / CPU / RAM | Debian GNU/Linux 13 (trixie) / Linux 6.12.121+deb13-amd64 / 8 CPU / 31 GiB |
+| Node / npm | Node.js `v26.15.0` / npm `11.21.3` |
+| JDK（MOD ビルド） | Eclipse Temurin `17.0.21.1+2`（ローカル展開先 `/tmp/opencode/jdk17`） |
+| MOD ビルド成果物 | `mtr_utilities-0.3.0.jar` SHA-256 `f919f7b6cfa69703865635f321862a0c0bed7800c6a8d065f4e1e99ad3df5a68` |
+| 実稼働環境（読み取り調査のみ） | Minecraft 1.20.1 / Forge `47.4.23` / Java 21 コンテナ（rootless Podman + Quadlet）/ MTR `4.0.5` / JourneyMap `5.10.3` / 導入済み MOD は `mtr_utilities-0.2.1.jar`（SHA-256 `5ed5c354a09a62e8d57bbdb23c286aeb9e9c5a08f0a5802fafe1d4f94ad54a14`） |
+| 実稼働 External API 状態 | 未導入・無効（0.2.1 JAR に External API なし、`world/serverconfig/mtr_utilities-server.toml` に `[externalApi]` なし） |
+| 実稼働 Node origin / Tunnel | `rail-map-live.service`（127.0.0.1:8789）および `rail-map-tunnel.service` が active。秘密・接続先の秘密値は未記録 |
+| 実稼働ワールド / バックアップ | `~/minecraft/rail/world`（約 5.5 GiB）、FTB Backups 約 3.9 GiB が `~/minecraft/rail/backups` に存在 |
+
+### 8.2 修正内容
+
+- **V-R08（公開判定の有効期限）**: `generator/live_vehicles.mjs` で公開判定メタデータの有効性を取得開始時だけでなく、車両取得完了・キャッシュ公開・キャッシュヒット・上流応答確定時に再検証するようにしました。メタデータ更新成功ごとに内部 epoch を進め、期限切れ・更新失敗・更新中・allowlist 変更・設定変更（`public`/`all`、`MTR_API_URL`、dimension）で開始済み in-flight を 200 にしません。同一内容の更新でも旧 in-flight は 503 `VEHICLES_VISIBILITY_CHANGED` として失敗し、次のリクエストが新 epoch で再取得します（無制限再試行なし）。`all` キャッシュに `visibilityMode` を持たせ、`public` へ流用しません。
+- **V-R09（診断オーバーレイの鮮度）**: `evaluateDiagnosticOverlayAvailability` を `vehicle-sync.js` に追加し、`app.js` の 2D 描画・3D provider・比較再計算・タブ visibilitychange・401/disabled で最新実座標が現在値でない場合はオーバーレイの実座標/推定ゴースト、比較線、現在の対応候補を消去し、状態を明示します。過去の統計・JSON 出力は保持し、復旧時は新 snapshot の `capturedAt` で再評価します。毎フレームの再計算は行いません。
+- **契約不一致の修正（実データ由来ではないが本番シリアライザーで発見）**: MOD の `ApiJsonSerializer` は時刻表なしで `deviationMillis: null` / `realTimeSchedule: null` を出力しますが、rail-map の Node/ブラウザ検証が boolean/finite のみを許可していました。`null` を契約どおり許容し `0`/`false` に変換しないよう両検証関数を修正し、`null` 許容・不正型拒否のテストを追加しました（`routeColor` は MOD 側 record が非 null の整数を出力するため、既存の合成 fixture にある null も互換のため維持）。
+- **MTR 4.0.5 公開判定の根拠**: 実 JAR `MTR-forge-4.0.5+1.20.1.jar` の `org.mtr.core.map.Route` / `RouteSchema` を `javap` で確認し、`hidden` は primitive `boolean` で `Route#getHidden()` から構築され、`serializeData` が常に `writeBoolean("hidden", ...)` を出力することを確認しました。現行の厳密な `hidden === false` と一致します（省略・null・非 boolean は fail-closed を維持）。
+
+### 8.3 追加・実行した自動試験
+
+- `test/live-vehicles.test.mjs`: V-R08 の偽時計テスト 3 件（期限切れ中の取得完了 × メタデータ更新失敗/更新成功（同一内容・変更あり）/並行リクエスト、TTL 境界、空 allowlist、`all`→`public` キャッシュ非流用）。既存の V-R01〜V-R07 回帰を維持。
+- `test/vehicle-sync.test.mjs`: V-R09 の状態遷移テスト（鮮度内失敗・2 秒超過・復旧・セッション変更・0 本・partial・タブ復帰相当の reset・401・disabled）と 2D/3D 配線ガードの検査。`null` スケジュールフィールドの検証テスト。
+- `test/vehicle-integration.test.mjs`: MOD 本番 `ApiJsonSerializer.serializeVehicles` で生成した合成 fixture `test/fixtures/vehicles/mod-serializer-{complete,partial}.json`（生成元 SHA・合成データであることを fixture README に明記）を、mock HTTP origin → Node `live_server`（`public` フィルタ）→ Worker handler → `VehicleSyncState` まで結合。実機録画ではなく、実機条件の PASS ではない。
+- `test/worker_and_pipeline.test.mjs` ほか既存回帰、`unit.test.mjs` の構文検査も継続実行。
+
+実行結果（2026-12-16 JST）:
+
+```sh
+cd ~/src/rail-map
+npm test
+npm run typecheck
+node --expose-gc generator/bench_vehicles.mjs
+```
+
+- `npm test`: **100 tests / 100 pass / 0 fail**（修正前ベースライン 92/92 を維持し、V-R08/V-R09/統合の 8 件を追加）
+- `npm run typecheck`: 成功
+- `node --expose-gc generator/bench_vehicles.mjs`（Node 合成データ、Node v26.15.0、各 9 トライアル、`--expose-gc`）:
+  - 50 編成 × 6 両: median 0.299 ms / p95 1.010 ms / heap 増減 0.33 MiB
+  - 100 編成 × 6 両: median 0.836 ms / p95 1.195 ms / heap 増減 0.66 MiB
+  - 300 編成 × 6 両: median 3.824 ms / p95 10.176 ms / heap 増減 2.09 MiB
+  - Node 上の合成マイクロベンチであり、実ブラウザ 2D/3D・Minecraft MSPT の測定値ではありません（実行間ノイズを含む）。
+
+### 8.4 未実施・制約
+
+- 実 MOD からの実レスポンス取得・実データ由来 fixture は未実施（本番サーバーへの JAR 導入・設定追加・再起動は運用者承認待ち）。
+- 実ブラウザ 2D/3D の手動確認（V-R09 の見た目・操作、P6-14）、実 Forge/MTR クライアント互換、実 Tunnel/Worker 経由の通信、実 Minecraft の TPS/MSPT/GC/CPU 計測、長時間稼働は未実施です。
+- 公開設定・既存 `/api/live`・R2・Forge 通信・SDK・発車標・経路探索・Phase 1〜4 の契約は変更していません。
+
+詳細な試験条件・結果・承認待ち項目は [phase6-integration-verification.md](./phase6-integration-verification.md) を参照してください。

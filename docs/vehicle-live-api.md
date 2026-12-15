@@ -44,7 +44,7 @@ Minecraft / MTR / TSC
 | `LIVE_VEHICLES_DIMENSION` | `minecraft:overworld` | 対象ディメンション。現行地図と一致する値を設定 |
 | `LIVE_VEHICLES_MAX_AGE_MS` | `2000` | 表示可能な最大スナップショット年齢（ms）。超過時は 503 `VEHICLES_STALE`。2000 ms 上限を緩和できず、小さい値へのみ変更可能 |
 | `LIVE_VEHICLES_VISIBILITY` | `public` | 公開範囲。`public`: MTR 標準 Map API の検証済み公開路線のみ配信。`all`: 上流対象車両を全配信。それ以外は 503 `VEHICLES_CONFIG_ERROR`（`all` へフォールバックしない）。origin 再起動で反映 |
-| `LIVE_VEHICLES_VISIBILITY_TTL_MS` | `60000` | 公開判定メタデータの TTL（ms、60000 が上限）。単調時計で判定し、期限切れ時は再取得成功まで公開データを返さない |
+| `LIVE_VEHICLES_VISIBILITY_TTL_MS` | `60000` | 公開判定メタデータの TTL（ms、60000 が上限）。単調時計で判定し、期限切れ時は再取得成功まで公開データを返さない。車両取得完了・キャッシュ公開・各応答確定時にも妥当性を再検証する |
 | `MTR_API_URL` | 未設定 | `public` モードの公開判定に使う MTR 標準 Map API の基底 URL。`/api/live` とは独立して直接 HTTP 取得（Podman exec 不使用） |
 | `LIVE_VEHICLES_MAX_BYTES` | `4194304` | 最大 JSON サイズ（4 MiB、ストリーム実測と Content-Length の両方で検査） |
 | `LIVE_UPSTREAM_SECRET` | 必須 | `/api/live` と共有する中継シークレット（`X-Live-Secret`） |
@@ -126,7 +126,7 @@ Authorization: Bearer <token>
 | `VEHICLES_UPSTREAM_SEQUENCE_REGRESSION` | 同一セッションで小さい `sequence` |
 | `VEHICLES_UPSTREAM_INCONSISTENT` | 同一セッション・同一 `sequence` で `capturedAt` または元データが異なる |
 | `VEHICLES_VISIBILITY_UNAVAILABLE` | `public` の公開判定メタデータ取得・検証不可（503、fail-closed） |
-| `VEHICLES_VISIBILITY_CHANGED` | 公開判定変更後、同じ上流 `sequence` のため新 `sequence` まで待機中（503） |
+| `VEHICLES_VISIBILITY_CHANGED` | 公開判定の変更・期限切れ・メタデータ更新・設定変更（`public`/`all` 切替や `MTR_API_URL` 変更を含む）で in-flight または応答確定時の文脈が無効（503）。同じ上流 `sequence` で新ポリシーへの切替待ちの場合も同コード |
 
 年齢計算（保守的）:
 
@@ -164,6 +164,8 @@ single-flight とバックオフ:
   - 上流スナップショット全体を先に検証してからフィルタし、フィルタ済み本文のみをキャッシュ・応答する。`partial` は上流値を維持し、意図的フィルタで `true` にしない。
   - allowlist が正常に空、または全車両除外の場合は正常な空配列（`partial` は上流どおり）。メタデータ取得・応答形式・`routes` 配列検証に失敗した場合は正常 0 本とせず 503 `VEHICLES_VISIBILITY_UNAVAILABLE`（fail-closed）。
   - メタデータは単調時計 TTL（最大 60 秒）、single-flight、タイムアウト、サイズ上限、失敗時バックオフ。期限切れ時は再取得成功まで車両キャッシュも使わず公開データを返さない。
+  - 公開判定の有効性は取得開始時だけでなく、車両取得完了・キャッシュ公開・キャッシュヒット・上流応答確定の各境界で再確認する。メタデータ更新の成功ごとに内部 epoch を進め、期限切れの旧 allowlist で開始した in-flight 応答を 200 にしない（更新失敗・更新中も同様に 503）。更新後に同一内容の allowlist が取得できた場合も旧 in-flight は失敗し、次のリクエストが新 epoch で再取得する（無制限再試行はしない）。内容が変わった場合は generation も進める。
+  - 現在の環境設定（`public`/`all`、`MTR_API_URL`、対象 dimension）が in-flight 開始時と一致しない場合は 503 とする。`all` のキャッシュを `public` に流用せず、モードが変わったキャッシュは破棄する。
   - allowlist 変更時は配信キャッシュを無効化し公開判定世代を進める。変更前 in-flight の結果はキャッシュ・応答に使わない。同じ上流 `sessionId`/`sequence` に異なるフィルタ結果を 200 で返さないよう、新 `sequence` が来るまで 503 `VEHICLES_VISIBILITY_CHANGED` で待つ（`sessionId`/`sequence` は捏造しない）。
 - `LIVE_VEHICLES_VISIBILITY=all`: 追加のメタデータ取得を行わず、External API v1 の対象車両（非公開、未知、`routeId=null` を含む）を配信。Worker / origin 認証は常に必須で、無認証公開を意味しない。上流の `TRAIN && getIsOnRoute()` 対象外（車庫留置等）は従来どおり含まれない。`all` でも `/api/live` の非公開路線除外は変わらないため、推定フォールバック時に非公開車両が表示されない場合がある。
 - 公開設定は origin の環境変数でのみ変更でき、クライアントのクエリ・Cookie・ヘッダー・URL パラメータでは変更できない。誤値は 503 `VEHICLES_CONFIG_ERROR` で `all` にフォールバックしない。
@@ -176,7 +178,7 @@ single-flight とバックオフ:
 ### 4.1 検証と世代管理
 
 - `vehicle-sync.js` は DOM 非依存。Node から直接 import 可能。
-- `validateVehicleSnapshot` / `parseVehicleSnapshotText`: schemaVersion、sessionId、安全整数 `sequence`/`capturedAt`、対象 dimension、有限 XYZ、正の length/width、非負速度、整数 index、重複 ID / index、4 MiB 上限を検証。無効応答は全体拒否。
+- `validateVehicleSnapshot` / `parseVehicleSnapshotText`: schemaVersion、sessionId、安全整数 `sequence`/`capturedAt`、対象 dimension、有限 XYZ、正の length/width、非負速度、整数 index、重複 ID / index、4 MiB 上限を検証。`deviationMillis` と `realTimeSchedule` は時刻表なしを表す `null` を許容し、`0`/`false` へ変換しない（MOD の `ApiJsonSerializer` 出力と契約一致）。無効応答は全体拒否。
 - 履歴は最大 **3 世代**。同一セッションの小さい `sequence` は無視、同一 `sequence` の再送は鮮度・補間アンカーをリセットしない（欠番は許容）。旧セッション ID を覚え、新しいセッション後の遅延応答で巻き戻さない。リクエスト世代も併用し、停止・再開時の古い応答を破棄。
 - `capturedAt` 逆行・同値・過大間隔（暫定 5000 ms 超）では補間履歴をリセットし、リセット後は 1 世代から開始。
 - 受信時の年齢は `X-Vehicle-Age-Ms + RTT` を加算し、以後 `performance.now()` の差分のみ加算。`X-Server-Time` を Worker 現在時刻の代わりには使わない。
@@ -271,8 +273,9 @@ node --expose-gc generator/bench_vehicles.mjs
 
 - `test/live-vehicles.test.mjs`: 上流検証、fixture、single-flight/キャッシュ/年齢/バックオフ/タイムアウト/サイズ超過/シークレット非漏洩、mock HTTP origin を使った `live_server` 統合。
 - `test/vehicle-worker.test.mjs`: Worker 認証・405・無効時 404・ストリーム転送・中継経過加算・ヘッダー除去・固定エラー。
-- `test/vehicle-sync.test.mjs`: ブラウザ状態の検証/世代/鮮度/補間/形状/ソース選択/ポーリング/診断上限。
-- V-R01〜V-R05 の自動テスト（3 世代区間選択・連続性、raw/同時刻診断と除外、Worker/Node/browser の鮮度検証、`public`/`all` 公開制御と HTTP 本文非漏洩、Worker の 4096 バイト有界エラー読取とコード許可リスト）を含みます。
+- `test/vehicle-sync.test.mjs`: ブラウザ状態の検証/世代/鮮度/補間/形状/ソース選択/ポーリング/診断上限。V-R08 の偽時計・期限切れ境界・並行取得・`all`/`public` キャッシュ分離、V-R09 の鮮度/失敗/復旧/セッション/認証/無効時オーバーレイ制御も含みます。
+- `test/vehicle-integration.test.mjs`: MOD の本番シリアライザー `ApiJsonSerializer.serializeVehicles` で生成した合成 fixture（`mod-serializer-*.json`、実 API 録画ではない）を、mock HTTP origin → Node `live_server`（`public` フィルタ）→ Worker handler → `VehicleSyncState` まで結合し、ID 文字列・号車 index 欠番・Y 座標・partial・HTTP 本文非漏洩を検証します。MTR 4.0.5 の `RouteSchema.hidden` 契約も確認します。
+- V-R01〜V-R08 の自動テスト（3 世代区間選択・連続性、raw/同時刻診断と除外、Worker/Node/browser の鮮度検証、`public`/`all` 公開制御と HTTP 本文非漏洩、Worker の 4096 バイト有界エラー読取とコード許可リスト、公開判定境界の再検証）を含みます。2026-12-16 時点で 100/100 成功・型検査成功。
 - 既存テスト（`/api/live`、SDK、経路検索、L-01〜L-11、B-01〜B-08 等）も継続実行。
 - `generator/bench_vehicles.mjs` は Node 上の合成データによる補間/モデル生成のマイクロベンチです（ブラウザ 2D/3D や実機 MSPT の代替ではありません）。
 
