@@ -11,10 +11,12 @@
  *   LIVE_UPSTREAM_SECRET (required: must match Worker secret LIVE_UPSTREAM_SECRET)
  *   LIVE_SERVER_CACHE_MS (default: 5000)
  *   MTR_API_URL / MTR_CONTAINER / MTR_PORT (see live_mtr.mjs)
+ *   MTR_UTILITIES_API_URL / MTR_UTILITIES_API_TOKEN / LIVE_VEHICLES_* (see live_vehicles.mjs)
  */
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { getLiveMtrSnapshot } from './live_mtr.mjs';
+import { getLiveVehiclesResponse } from './live_vehicles.mjs';
 
 const HOST = process.env.LIVE_HOST || '127.0.0.1';
 const PORT = Number(process.env.LIVE_PORT || 8789);
@@ -47,6 +49,43 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/api/vehicles') {
+    if (req.method !== 'GET') {
+      res.writeHead(405, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+        Allow: 'GET',
+      });
+      res.end('{"ok":false,"error":"Method Not Allowed"}');
+      return;
+    }
+    if (!verifySecret(req.headers['x-live-secret'], SECRET)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end('{"error":"Forbidden"}');
+      return;
+    }
+    try {
+      const result = await getLiveVehiclesResponse();
+      const headers = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+      };
+      if (result.ok) {
+        headers['X-Vehicle-Age-Ms'] = String(Math.max(0, Math.round(result.ageMs)));
+        res.writeHead(200, headers);
+        res.end(JSON.stringify(result.snapshot));
+      } else {
+        const status = result.status || 503;
+        res.writeHead(status, headers);
+        res.end(JSON.stringify({ ok: false, error: result.error || 'VEHICLES_UPSTREAM_ERROR' }));
+      }
+    } catch {
+      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'private, no-store' });
+      res.end('{"ok":false,"error":"VEHICLES_UPSTREAM_ERROR"}');
+    }
+    return;
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/live') {
     if (!verifySecret(req.headers['x-live-secret'], SECRET)) {
       res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -73,5 +112,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`[live_server] Listening on http://${HOST}:${PORT}/api/live (secret=${SECRET ? 'enabled' : 'INSECURE'})`);
+  console.log(`[live_server] Listening on http://${HOST}:${PORT}/api/live,/api/vehicles (secret=${SECRET ? 'enabled' : 'INSECURE'})`);
 });

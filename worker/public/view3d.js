@@ -1599,7 +1599,14 @@ export class RailMap3D {
     let boxCount = 0;
     for (let i = 0; i < trains.length; i++) {
       const tr = trains[i];
-      boxCount += (this.showTrainCars && tr.carSegs && tr.carSegs.length > 0) ? tr.carSegs.length : 1;
+      if (this.showTrainCars && tr.carSegs && tr.carSegs.length > 0) {
+        for (const seg of tr.carSegs) {
+          if (tr.source === 'vehicle' && seg.directionUnknown) continue;
+          boxCount++;
+        }
+      } else if (!(tr.source === 'vehicle' && tr.directionUnknown)) {
+        boxCount++;
+      }
     }
     const needFloats = boxCount * 30 * 6;
     if (this.trainBuf.length < needFloats) {
@@ -1658,15 +1665,22 @@ export class RailMap3D {
       const rgb = isSel ? [0.99, 0.88, 0.28] : this._hexToRgb(tr.color);
       const wScale = isSel ? 1.25 : 1.0;
       const hScale = isSel ? 1.25 : 1.0;
+      const isActualVehicle = tr.source === 'vehicle';
       if (this.showTrainCars && tr.carSegs && tr.carSegs.length > 0) {
         for (let ci = 0; ci < tr.carSegs.length; ci++) {
           const s = tr.carSegs[ci];
-          pushBox(s.x1, s.y1, s.z1, s.x2, s.y2, s.z2, 1.75 * wScale, carH * hScale, rgb, ci === 0);
+          if (isActualVehicle && s.directionUnknown) continue;
+          const halfW = isActualVehicle && Number.isFinite(s.width)
+            ? Math.max(0.4, s.width * 0.5 * wScale)
+            : 1.75 * wScale;
+          // Real-coordinate mode never asserts which car end is the lead/headlight face.
+          pushBox(s.x1, s.y1, s.z1, s.x2, s.y2, s.z2, halfW, carH * hScale, rgb, isActualVehicle ? false : ci === 0);
         }
-      } else {
+      } else if (!(isActualVehicle && tr.directionUnknown)) {
         const ca = Math.cos(tr.angle || 0), sa = Math.sin(tr.angle || 0);
-        const hl = 4.5;
-        pushBox(tr.x + ca * hl, tr.y ?? 70, tr.z + sa * hl, tr.x - ca * hl, tr.y ?? 70, tr.z - sa * hl, 2.4 * wScale, carH * 1.25 * hScale, rgb, true);
+        const hl = isActualVehicle && Number.isFinite(tr.totalLength) ? Math.max(2, tr.totalLength * 0.5) : 4.5;
+        const halfW = isActualVehicle && Number.isFinite(tr.width) ? Math.max(0.4, tr.width * 0.5 * wScale) : 2.4 * wScale;
+        pushBox(tr.x + ca * hl, tr.y ?? 70, tr.z + sa * hl, tr.x - ca * hl, tr.y ?? 70, tr.z - sa * hl, halfW, carH * (isActualVehicle ? hScale : 1.25 * hScale), rgb, !isActualVehicle);
       }
     }
 
@@ -1713,7 +1727,7 @@ export class RailMap3D {
         c.strokeStyle = '#fde047';
         c.stroke();
 
-        const tag = `🚆 ${tr.name}`;
+        const tag = `🚆 ${tr.name}${tr.source === 'vehicle' ? (tr.partial ? ' [実座標・一部欠損]' : ' [実座標]') : ' [推定]'}`;
         c.font = 'bold 11px system-ui, sans-serif';
         const lw = Math.ceil(c.measureText(tag).width) + 10;
         const lx = p.sx + 13, ly = p.sy - 9;
@@ -1724,6 +1738,49 @@ export class RailMap3D {
         c.strokeRect(lx, ly, lw, 18);
         c.fillStyle = '#fef08a';
         c.fillText(tag, lx + 5, ly + 13);
+      }
+    }
+
+    // Development-only diagnostic overlay: real vs estimate markers and manual pair links
+    if (live.diagnostic) {
+      const drawDiagMarker = (tr, color, dashed) => {
+        const p = project(tr.x, (tr.y ?? 70) + 2.5, tr.z);
+        if (!p) return null;
+        c.save();
+        c.setLineDash(dashed ? [4, 3] : []);
+        c.beginPath();
+        c.arc(p.sx, p.sy, 8, 0, Math.PI * 2);
+        c.strokeStyle = color;
+        c.lineWidth = 1.8;
+        c.stroke();
+        c.restore();
+        return p;
+      };
+      const estPos = new Map();
+      for (const tr of (live.diagnostic.estimateTrains || [])) {
+        const p = drawDiagMarker(tr, '#f59e0b', true);
+        if (p) estPos.set(tr.uid, p);
+      }
+      const realPos = new Map();
+      for (const tr of (live.diagnostic.realTrains || [])) {
+        const p = drawDiagMarker(tr, '#22d3ee', false);
+        if (p) realPos.set(tr.uid, p);
+      }
+      if (live.diagnostic.manualPairs) {
+        c.save();
+        c.setLineDash([4, 3]);
+        c.strokeStyle = 'rgba(250, 204, 21, 0.7)';
+        c.lineWidth = 1.3;
+        for (const [realUid, estUid] of live.diagnostic.manualPairs) {
+          const a = realPos.get(realUid);
+          const b = estPos.get(estUid);
+          if (!a || !b) continue;
+          c.beginPath();
+          c.moveTo(a.sx, a.sy);
+          c.lineTo(b.sx, b.sy);
+          c.stroke();
+        }
+        c.restore();
       }
     }
 

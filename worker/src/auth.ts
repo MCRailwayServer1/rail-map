@@ -174,6 +174,7 @@ export async function requireAuth(request: Request, env: AuthEnv): Promise<Respo
     url.pathname.startsWith('/hm/') ||
     url.pathname.startsWith('/data/') ||
     url.pathname === '/api/live' ||
+    url.pathname === '/api/vehicles' ||
     url.pathname === '/manifest.json'
   ) {
     return new Response(JSON.stringify({ error: 'Unauthorized' }), {

@@ -10,6 +10,7 @@ export interface Env extends AuthEnv {
   LIVE_UPSTREAM_URL?: string;    // Optional Cloudflare Tunnel URL serving /api/live
   LIVE_UPSTREAM_SECRET?: string; // Optional shared header secret for tunnel origin
   LIVE_CACHE_SECONDS?: string;   // Edge cache TTL for /api/live (default 10s)
+  LIVE_VEHICLES_UPSTREAM_URL?: string; // Optional Tunnel URL serving Node origin /api/vehicles
 }
 
 const TILE_RE = /^\/tiles\/(\d+)\/(-?\d+)\/(-?\d+)\.(jxl|webp|auto)$/;
@@ -316,6 +317,88 @@ async function serveFromR2(
   return new Response(obj.body, { status: 200, headers });
 }
 
+async function handleVehiclesRoute(request: Request, env: Env): Promise<Response> {
+  const jsonHeaders = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'private, no-store',
+  };
+  if (request.method !== 'GET') {
+    return new Response(JSON.stringify({ ok: false, error: 'METHOD_NOT_ALLOWED' }), {
+      status: 405,
+      headers: { ...jsonHeaders, Allow: 'GET' },
+    });
+  }
+  const vehiclesUpstreamUrl = (env.LIVE_VEHICLES_UPSTREAM_URL || '').trim();
+  if (!vehiclesUpstreamUrl) {
+    return new Response(JSON.stringify({ ok: false, error: 'VEHICLES_DISABLED' }), {
+      status: 404,
+      headers: jsonHeaders,
+    });
+  }
+
+  const start = performance.now();
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (env.LIVE_UPSTREAM_SECRET) headers['X-Live-Secret'] = env.LIVE_UPSTREAM_SECRET;
+
+  let upRes: Response;
+  try {
+    upRes = await fetch(vehiclesUpstreamUrl, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(2000),
+    });
+  } catch (err) {
+    const timedOut = (err as { name?: string })?.name === 'TimeoutError'
+      || (err as { name?: string })?.name === 'AbortError';
+    return new Response(
+      JSON.stringify({ ok: false, error: timedOut ? 'VEHICLES_TIMEOUT' : 'VEHICLES_UPSTREAM_ERROR' }),
+      { status: timedOut ? 504 : 502, headers: jsonHeaders }
+    );
+  }
+
+  if (upRes.redirected || (upRes.status >= 300 && upRes.status < 400)) {
+    try { await upRes.body?.cancel(); } catch { /* ignore */ }
+    return new Response(JSON.stringify({ ok: false, error: 'VEHICLES_UPSTREAM_REDIRECT' }), {
+      status: 502,
+      headers: jsonHeaders,
+    });
+  }
+
+  if (!upRes.ok) {
+    let code = 'VEHICLES_UPSTREAM_ERROR';
+    try {
+      const text = await upRes.text();
+      if (text.length <= 4096) {
+        const parsed = JSON.parse(text) as { error?: unknown };
+        if (typeof parsed?.error === 'string' && /^[A-Z0-9_]{1,64}$/.test(parsed.error)) {
+          code = parsed.error;
+        }
+      }
+    } catch {
+      // Never forward upstream error bodies or parse details to clients.
+    }
+    const status = upRes.status >= 400 && upRes.status < 600 ? upRes.status : 502;
+    return new Response(JSON.stringify({ ok: false, error: code }), { status, headers: jsonHeaders });
+  }
+
+  const ageRaw = upRes.headers.get('X-Vehicle-Age-Ms');
+  let upstreamAgeMs = ageRaw === null || ageRaw.trim() === '' ? 0 : Number(ageRaw);
+  if (!Number.isFinite(upstreamAgeMs) || upstreamAgeMs < 0) upstreamAgeMs = 0;
+  // Relay elapsed time is added conservatively; snapshot timestamps inside the JSON body are untouched.
+  const relayElapsedMs = Math.max(0, performance.now() - start);
+  const clientAgeMs = Math.max(0, Math.round(upstreamAgeMs + relayElapsedMs));
+
+  return new Response(upRes.body, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'private, no-store',
+      'X-Vehicle-Age-Ms': String(clientAgeMs),
+    },
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -336,6 +419,10 @@ export default {
     }
 
     const tileCache = Number(env.TILE_CACHE_SECONDS || 3600);
+
+    if (url.pathname === '/api/vehicles') {
+      return handleVehiclesRoute(request, env);
+    }
 
     if (url.pathname === '/api/live') {
       const liveCacheSec = Math.max(3, Number(env.LIVE_CACHE_SECONDS || 10));

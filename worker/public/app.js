@@ -23,7 +23,15 @@ import {
   sampleTrainOnNetworkTrack,
   validateOverlayNetworkRouteAlignment,
 } from './routing/network-track.js?v=2';
-import { RailMap3D } from './view3d.js?v=38';
+import { RailMap3D } from './view3d.js?v=39';
+import {
+  VEHICLE_BADGE_LABELS,
+  VEHICLE_MAX_JSON_BYTES,
+  VehicleDiagnostics,
+  VehiclePoller,
+  VehicleSyncState,
+  normalizeRouteId,
+} from './routing/vehicle-sync.js?v=1';
 import {
   prepareLiveSchedules,
   getRouteTiming as getRouteTimingCore,
@@ -66,6 +74,11 @@ const ctxDelPinBtn = document.getElementById('ctx-del-pin');
 const ctxCopyCoordBtn = document.getElementById('ctx-copy-coord');
 const ctxCopyTpBtn = document.getElementById('ctx-copy-tp');
 const ctxShareSpotBtn = document.getElementById('ctx-share-spot');
+const vehicleDiagPanelEl = document.getElementById('vehicle-diag-panel');
+const vehicleDiagMetricsEl = document.getElementById('vd-metrics');
+const vehicleDiagPairsEl = document.getElementById('vd-pairs');
+const vehicleDiagExportBtn = document.getElementById('vd-export');
+const vehicleDiagCloseBtn = document.getElementById('vd-close');
 
 const sidePanel = document.getElementById('side-panel');
 const tabInfo = document.getElementById('tab-info');
@@ -140,6 +153,9 @@ const stationByKey = new Map();
 const mtrAdj = new Map();    // id -> [[neighborId, dist], ...]
 const createAdj = new Map(); // id -> [[neighborId, dist], ...]
 const routeById = new Map(); // routeIdHex -> route object (with precomputed _hopArcs)
+const routeByIdNormalized = new Map(); // case-normalized 16-hex route id -> route object
+const routeIdxById = new Map(); // routeIdHex -> overlay.routes index
+const routeIdCollisions = new Set();
 const throughOutByRouteIdx = new Map(); // fromRIdx -> [{ toRIdx, stationId, dwellMs }]
 const throughInByRouteIdx = new Map();  // toRIdx -> [{ fromRIdx, stationId, dwellMs }]
 
@@ -154,6 +170,31 @@ let livePlayersCache = [];   // pre-measured players { name, x, z, labelW, route
 let liveMarkedStale = false; // tracks transition from fresh LIVE -> stale offline state
 let liveAnimTimer = 0;
 let liveFreshTimer = 0;
+
+// Phase 5 real vehicle coordinates state (independent of /api/live and network.json)
+// Display labels from vehicle-sync.js: 実座標 / 実座標（一部欠損） / 推定 / 取得停止
+const vehicleState = new VehicleSyncState();
+let vehiclePoller = null;
+let activeRenderSource = 'none';
+let activeRenderSourceStatus = 'none';
+let activeRenderSourceBadge = VEHICLE_BADGE_LABELS.none;
+let activeVehicleSessionEpoch = -1;
+let renderModelCache = { nowPerf: NaN, source: 'none', status: 'none', trains: [] };
+let vehiclePollAttempted = false;
+let onRenderSourceChangedHook = null;
+
+// Explicit development-only vehicle/estimate diagnostic mode (off by default; ?vehicleDiag=1)
+let vehicleDiagEnabled = false;
+let vehicleDiagnostics = null;
+let vehicleDiagManualPairs = new Map();
+let vehicleDiagRealTrains = [];
+let vehicleDiagEstimateTrains = [];
+let vehicleDiagLastAccepted = null;
+let vehicleDiagLastSeqKey = null;
+let vehicleDiagLastUiPerf = 0;
+let vehicleDiagLastResourcePerf = 0;
+let vehicleDiagLastResourceRenderMs = null;
+let vehicleDiagPairSignature = '';
 let selectedTrainUid = null; // currently inspected live train in JR East view
 let followTrainUid = null;   // camera auto-follow target train uid
 let lastFollowPerf = 0;      // previous frame timestamp for smooth 60-120fps follow damping
@@ -362,6 +403,15 @@ function syncMeasureLiveToggleUi() {
   if (btnSchedRefresh) {
     btnSchedRefresh.classList.toggle('hidden', !usingLive);
   }
+}
+
+function getVehicleRouteInfo(routeIdRaw) {
+  const norm = normalizeRouteId(routeIdRaw);
+  if (!norm || routeIdCollisions.has(norm)) return { route: null, rIdx: -1 };
+  const rt = routeByIdNormalized.get(norm) || null;
+  if (!rt) return { route: null, rIdx: -1 };
+  const rIdx = routeIdxById.get(norm) ?? routeIdxById.get(`#norm:${norm}`) ?? overlay?.routes?.indexOf(rt) ?? -1;
+  return { route: rt, rIdx };
 }
 
 function getRouteTiming(rt) {
@@ -644,6 +694,9 @@ function buildSpatialIndexes() {
   // Physical train paths are loaded asynchronously from `/data/network.json` via `applyNetworkPayload()`
   // so initial static map rendering is never blocked and raw Network JSON is never retained in memory.
   routeById.clear();
+  routeByIdNormalized.clear();
+  routeIdxById.clear();
+  routeIdCollisions.clear();
   for (const rt of (overlay.routes || [])) {
     if (!rt.id) continue;
     const stops = rt.stops || [];
@@ -719,14 +772,26 @@ function buildSpatialIndexes() {
     rt._pathSource = 'overlay';
     rt._title = routeTitleAndSub(rt).title;
     routeById.set(rt.id, rt);
+    const normId = normalizeRouteId(rt.id);
+    if (normId) {
+      if (routeByIdNormalized.has(normId) && routeByIdNormalized.get(normId) !== rt) {
+        routeIdCollisions.add(normId);
+        console.warn(`[rail-map] Route ID normalization collision: ${normId}`);
+      } else {
+        routeByIdNormalized.set(normId, rt);
+      }
+    }
   }
 
   // Build same-train through-service / service-type change (種別変更) lookup maps
   throughOutByRouteIdx.clear();
   throughInByRouteIdx.clear();
-  const routeIdxById = new Map();
   (overlay.routes || []).forEach((rt, idx) => {
-    if (rt.id) routeIdxById.set(rt.id, idx);
+    if (rt.id) {
+      routeIdxById.set(rt.id, idx);
+      const normId = normalizeRouteId(rt.id);
+      if (normId && !routeIdxById.has(`#norm:${normId}`)) routeIdxById.set(`#norm:${normId}`, idx);
+    }
   });
   for (const link of (overlay.throughLinks || [])) {
     const fromRIdx = routeIdxById.get(link.fromId);
@@ -958,20 +1023,25 @@ function precomputeLiveSchedule(snapshot) {
   }
 }
 
-function computeLiveTrains(nowPerf = performance.now()) {
+function computeLiveTrains(nowPerf = performance.now(), opts = {}) {
+  const skipSmoother = Boolean(opts.skipSmoother);
+  const skipFollow = Boolean(opts.skipFollow);
+  const serverTimeMs = Number.isFinite(opts.serverTimeMs) ? Number(opts.serverTimeMs) : null;
   if (!isLiveFresh(nowPerf) || !liveSnapshot.routes) {
-    trainVisualSmoother.clear();
+    if (!skipSmoother) trainVisualSmoother.clear();
     return [];
   }
-  // Never draw trains while Network is still loading, errored, or invalid (L-02 & L-09)
+  // Never draw estimated trains while Network is still loading, errored, or invalid (L-02 & L-09)
   if (networkLoadState !== 'ready' && networkLoadState !== 'unavailable_legacy') {
-    trainVisualSmoother.clear();
+    if (!skipSmoother) trainVisualSmoother.clear();
     return [];
   }
 
-  const dtSinceFetch = liveBaseOffsetMs + Math.max(0, nowPerf - liveFetchedPerf);
+  const dtSinceFetch = serverTimeMs !== null
+    ? (serverTimeMs - liveSnapshot.serverTime)
+    : (liveBaseOffsetMs + Math.max(0, nowPerf - liveFetchedPerf));
   const staged = [];
-  trainVisualSmoother.beginFrame();
+  if (!skipSmoother) trainVisualSmoother.beginFrame();
 
   for (const [rid, rLive] of Object.entries(liveSnapshot.routes)) {
     if (rLive._incompatible) continue;
@@ -1127,8 +1197,8 @@ function computeLiveTrains(nowPerf = performance.now()) {
 
       if (skipUnresolvedHop) continue;
 
-      const renderedDist = standaloneStopIdx >= 0
-        ? 0
+      const renderedDist = standaloneStopIdx >= 0 || skipSmoother
+        ? rawCenterDist
         : trainVisualSmoother.step(uid, rawCenterDist, nowPerf, runMax, {
             runId,
             disableSmoothing: uidAmbiguous,
@@ -1163,7 +1233,9 @@ function computeLiveTrains(nowPerf = performance.now()) {
   }
 
   // L-07: Prevent smoothing from inverting train order within the same (routeId, runId)
-  trainVisualSmoother.enforceSameRouteOrdering(staged.filter((s) => s.standaloneStopIdx < 0));
+  if (!skipSmoother) {
+    trainVisualSmoother.enforceSameRouteOrdering(staged.filter((s) => s.standaloneStopIdx < 0));
+  }
 
   const out = [];
   for (let i = 0; i < staged.length; i++) {
@@ -1203,6 +1275,7 @@ function computeLiveTrains(nowPerf = performance.now()) {
         });
 
     out.push({
+      source: 'estimate',
       uid: s.uid,
       uidAmbiguous: s.uidAmbiguous,
       uidSource: s.uidSource,
@@ -1232,15 +1305,96 @@ function computeLiveTrains(nowPerf = performance.now()) {
   }
 
   // Release camera follow safely if the followed train became an ambiguous duplicate (L-06)
-  if (followTrainUid) {
+  if (!skipFollow && !skipSmoother && followTrainUid) {
     const followed = out.find((t) => t.uid === followTrainUid);
     if (followed && followed.uidAmbiguous) {
       setFollowTrain(null);
     }
   }
 
-  trainVisualSmoother.endFrame();
+  if (!skipSmoother) trainVisualSmoother.endFrame();
   return out;
+}
+
+function enrichVehicleTrain(v) {
+  const { route, rIdx } = getVehicleRouteInfo(v.routeId);
+  const routeTitle = route ? (route._title || routeTitleAndSub(route).title) : null;
+  const name = v.routeName || routeTitle || '列車';
+  const color = v.color || route?.color || '#38bdf8';
+  return {
+    ...v,
+    route,
+    routeIdx: rIdx,
+    routeTitle,
+    name,
+    color,
+    destName: v.destName || '',
+  };
+}
+
+function currentSourceInfo(nowPerf = performance.now()) {
+  return vehicleState.getSource(nowPerf, {
+    liveAvailable: Boolean(liveSnapshot?.ok),
+    liveFresh: isLiveFresh(nowPerf),
+  });
+}
+
+function handleRenderSourceTransition(info, nowPerf) {
+  const sessionEpoch = vehicleState.getSessionEpoch();
+  const sourceChanged = info.source !== activeRenderSource;
+  const statusChanged = info.status !== activeRenderSourceStatus;
+  const sessionChanged = info.source === 'vehicle' && activeVehicleSessionEpoch !== -1 && activeVehicleSessionEpoch !== sessionEpoch;
+  if (!sourceChanged && !statusChanged && !sessionChanged) {
+    activeRenderSourceBadge = info.badgeLabel;
+    return false;
+  }
+  if (sourceChanged || sessionChanged) {
+    // Never mix source models or carry selection/follow/UIDs across a source or session change.
+    // A partial→complete badge change within the same vehicle source keeps selection/follow.
+    if (sourceChanged) trainVisualSmoother.clear();
+    selectedTrainUid = null;
+    followTrainUid = null;
+    lastFollowPerf = 0;
+    updateFollowBanner(null);
+    _last3dHlSig = '';
+    if (view3d) sync3dHighlight(true);
+  }
+  activeRenderSource = info.source;
+  activeRenderSourceStatus = info.status;
+  activeRenderSourceBadge = info.badgeLabel;
+  if (info.source === 'vehicle') activeVehicleSessionEpoch = sessionEpoch;
+  if (typeof onRenderSourceChangedHook === 'function') onRenderSourceChangedHook(info, nowPerf);
+  return sourceChanged || statusChanged || sessionChanged;
+}
+
+/**
+ * Unified render model provider used by 2D frame, 3D provider, hit testing, follow, tab and search.
+ * Real coordinates are the sole source when a fresh vehicle snapshot exists (including 0 vehicles
+ * and partial snapshots); otherwise falls back as one whole unit to estimate-only or none.
+ */
+function getRenderableTrains(nowPerf = performance.now()) {
+  if (Number.isFinite(nowPerf) && renderModelCache.nowPerf === nowPerf) {
+    return renderModelCache.trains;
+  }
+  const info = currentSourceInfo(nowPerf);
+  const transitioned = handleRenderSourceTransition(info, nowPerf);
+  let trains = [];
+  if (info.source === 'vehicle') {
+    trains = vehicleState.getRenderableVehicles(nowPerf).map(enrichVehicleTrain);
+  } else if (info.source === 'estimate') {
+    trains = computeLiveTrains(nowPerf);
+  } else {
+    trains = [];
+  }
+  renderModelCache = {
+    nowPerf,
+    source: info.source,
+    status: info.status,
+    badgeLabel: info.badgeLabel,
+    trains,
+  };
+  if (transitioned) updateLiveBadge(nowPerf, trains);
+  return trains;
 }
 
 function getStationLiveArrivals(stationId, limit = 6) {
@@ -1332,26 +1486,10 @@ async function pollLiveMtr() {
         }))
       : [];
 
-    if (liveBadge) {
-      if (fresh) {
-        liveMarkedStale = false;
-        const trs = computeLiveTrains(nowPerf);
-        liveTrainsCache = trs;
-        liveBadge.textContent = `● LIVE 列車:${trs.length} 人:${livePlayersCache.length}`;
-        liveBadge.classList.remove('hidden', 'stale');
-      } else if (data.ok) {
-        liveMarkedStale = true;
-        liveTrainsCache = [];
-        liveBadge.textContent = '○ LIVE 停止中';
-        liveBadge.classList.remove('hidden');
-        liveBadge.classList.add('stale');
-      } else {
-        liveMarkedStale = false;
-        liveTrainsCache = [];
-        liveBadge.classList.add('hidden');
-        liveBadge.classList.remove('stale');
-      }
-    }
+    liveMarkedStale = Boolean(data.ok) && !fresh;
+    const renderNow = performance.now();
+    liveTrainsCache = getRenderableTrains(renderNow);
+    updateLiveBadge(renderNow, liveTrainsCache);
     if (!hadTimings && data.timings) {
       renderRouteList();
     }
@@ -1369,37 +1507,390 @@ async function pollLiveMtr() {
   }
 }
 
-function checkLiveFreshness() {
-  if (!liveSnapshot?.ok || liveMarkedStale) return;
-  if (!isLiveFresh()) {
-    liveMarkedStale = true;
-    liveTrainsCache = [];
-    livePlayersCache = [];
-    syncMeasureLiveToggleUi();
-    if (liveBadge) {
-      liveBadge.textContent = '○ LIVE 停止中';
-      liveBadge.classList.remove('hidden');
-      liveBadge.classList.add('stale');
-    }
-    if (selectedStation && !sidePanel.classList.contains('hidden') && !tabInfo.classList.contains('hidden')) {
-      renderStationInfo(selectedStation);
-    }
-    scheduleRender();
+function updateLiveBadge(nowPerf = performance.now(), trains = null) {
+  if (!liveBadge) return;
+  const info = currentSourceInfo(nowPerf);
+  const trs = trains || liveTrainsCache;
+  if (info.source === 'vehicle') {
+    liveBadge.textContent = `● ${info.badgeLabel} 列車:${trs.length}`;
+    liveBadge.classList.remove('hidden', 'stale');
+    return;
   }
+  if (info.source === 'estimate') {
+    liveBadge.textContent = `● ${info.badgeLabel} 列車:${trs.length} 人:${livePlayersCache.length}`;
+    liveBadge.classList.remove('hidden', 'stale');
+    return;
+  }
+  if (vehiclePollAttempted || liveSnapshot || vehicleState.getEntries().length > 0) {
+    liveBadge.textContent = `○ ${info.badgeLabel}`;
+    liveBadge.classList.remove('hidden');
+    liveBadge.classList.add('stale');
+  } else {
+    liveBadge.classList.add('hidden');
+    liveBadge.classList.remove('stale');
+  }
+}
+
+function hasRenderableLiveMotion(nowPerf = performance.now()) {
+  if (!layers.trains) return false;
+  const info = currentSourceInfo(nowPerf);
+  if (info.source === 'vehicle') {
+    return vehicleState.isFresh(nowPerf) && liveTrainsCache.length > 0;
+  }
+  if (info.source === 'estimate') {
+    return isLiveFresh(nowPerf) && Object.keys(liveSnapshot?.routes || {}).length > 0;
+  }
+  return false;
+}
+
+function checkLiveFreshness() {
+  const nowPerf = performance.now();
+  const info = currentSourceInfo(nowPerf);
+  const sessionEpoch = vehicleState.getSessionEpoch();
+  const sourceChanged = info.source !== activeRenderSource
+    || info.status !== activeRenderSourceStatus
+    || (info.source === 'vehicle' && vehicleState.isFresh(nowPerf) && activeVehicleSessionEpoch !== -1 && activeVehicleSessionEpoch !== sessionEpoch);
+  if (!sourceChanged) {
+    if (activeRenderSource !== 'estimate' && info.source === 'none' && !liveMarkedStale && liveSnapshot?.ok && !isLiveFresh(nowPerf)) {
+      liveMarkedStale = true;
+      livePlayersCache = [];
+    }
+    return;
+  }
+  liveTrainsCache = getRenderableTrains(nowPerf);
+  if (!isLiveFresh(nowPerf)) livePlayersCache = [];
+  if (info.source === 'none' && liveSnapshot?.ok) liveMarkedStale = true;
+  syncMeasureLiveToggleUi();
+  updateLiveBadge(nowPerf, liveTrainsCache);
+  if (selectedStation && !sidePanel.classList.contains('hidden') && !tabInfo.classList.contains('hidden')) {
+    renderStationInfo(selectedStation);
+  }
+  if (sidePanel && !sidePanel.classList.contains('hidden') && tabTrains && !tabTrains.classList.contains('hidden')) {
+    renderTrainTab();
+  }
+  scheduleRender();
 }
 
 function ensureLiveAnimLoop() {
   if (!liveFreshTimer) {
     // Independent 2D/3D freshness watchdog (works even with 0 trains or while in 3D view!)
-    liveFreshTimer = setInterval(checkLiveFreshness, 2000);
+    liveFreshTimer = setInterval(checkLiveFreshness, 500);
   }
   if (liveAnimTimer) return;
   liveAnimTimer = setInterval(() => {
     if (document.hidden || (view3d && view3d.active)) return;
-    if (isLiveFresh() && layers.trains && Object.keys(liveSnapshot?.routes || {}).length > 0) {
+    if (hasRenderableLiveMotion(performance.now())) {
       scheduleRender();
     }
   }, 50); // smooth 20fps live train motion only when fresh trains are active!
+}
+
+function isVehiclePollingActive() {
+  if (typeof document !== 'undefined' && document.hidden) return false;
+  if (vehicleDiagEnabled) return true;
+  if (layers.trains) return true;
+  if (followTrainUid || selectedTrainUid) return true;
+  if (sidePanel && !sidePanel.classList.contains('hidden') && tabTrains && !tabTrains.classList.contains('hidden')) return true;
+  return false;
+}
+
+function syncVehiclePollingActivity() {
+  if (!vehiclePoller) return;
+  vehiclePoller.setActive(isVehiclePollingActive());
+}
+
+function onVehicleSnapshot(result) {
+  vehiclePollAttempted = true;
+  if (vehicleDiagEnabled && vehicleDiagnostics && result?.accepted && result.sessionId) {
+    const prev = vehicleDiagLastAccepted;
+    let sequenceDelta = null;
+    let capturedAtDeltaMs = null;
+    let sequenceGap = null;
+    if (prev && prev.sessionId === result.sessionId) {
+      sequenceDelta = result.sequence - prev.sequence;
+      capturedAtDeltaMs = result.capturedAt - prev.capturedAt;
+      sequenceGap = sequenceDelta > 1 ? sequenceDelta - 1 : 0;
+    }
+    vehicleDiagnostics.recordAcquisition({
+      sequence: result.sequence,
+      capturedAt: result.capturedAt,
+      sequenceDelta,
+      capturedAtDeltaMs,
+      sequenceGap,
+      ageHeaderMs: result.ageHeaderMs,
+      rttMs: result.rttMs,
+      payloadBytes: result.payloadBytes,
+      requestCount: result.requestCount,
+    });
+    vehicleDiagLastAccepted = {
+      sessionId: result.sessionId,
+      sequence: result.sequence,
+      capturedAt: result.capturedAt,
+    };
+  }
+  const nowPerf = performance.now();
+  liveTrainsCache = getRenderableTrains(nowPerf);
+  updateLiveBadge(nowPerf, liveTrainsCache);
+  if (sidePanel && !sidePanel.classList.contains('hidden') && tabTrains && !tabTrains.classList.contains('hidden')) {
+    if (document.activeElement?.id !== 'train-filter') renderTrainTab();
+  }
+  if (vehicleDiagEnabled) {
+    updateVehicleDiagnosticsData(nowPerf);
+    renderVehicleDiagnosticsUi(false);
+  }
+  scheduleRender();
+  ensureLiveAnimLoop();
+}
+
+function onVehiclePollError() {
+  vehiclePollAttempted = true;
+  const nowPerf = performance.now();
+  updateLiveBadge(nowPerf, liveTrainsCache);
+  if (vehicleDiagEnabled) renderVehicleDiagnosticsUi(false);
+  // Keep previous fresh real coordinates until the 2 s freshness ceiling; never synthesize empty data.
+  checkLiveFreshness();
+}
+
+function onVehiclesDisabled() {
+  vehiclePollAttempted = true;
+  const nowPerf = performance.now();
+  liveTrainsCache = getRenderableTrains(nowPerf);
+  updateLiveBadge(nowPerf, liveTrainsCache);
+  if (sidePanel && !sidePanel.classList.contains('hidden') && tabTrains && !tabTrains.classList.contains('hidden')) {
+    renderTrainTab();
+  }
+  scheduleRender();
+  ensureLiveAnimLoop();
+}
+
+function onVehiclesAuthExpired() {
+  vehiclePollAttempted = true;
+  selectedTrainUid = null;
+  followTrainUid = null;
+  lastFollowPerf = 0;
+  updateFollowBanner(null);
+  liveTrainsCache = [];
+  renderModelCache = { nowPerf: NaN, source: 'none', status: 'auth_expired', trains: [] };
+  updateLiveBadge(performance.now(), []);
+  scheduleRender();
+  if (typeof location !== 'undefined') location.href = '/auth/login';
+}
+
+function startVehiclePolling() {
+  if (vehiclePoller) return;
+  vehiclePoller = new VehiclePoller({
+    state: vehicleState,
+    url: '/api/vehicles',
+    maxBytes: VEHICLE_MAX_JSON_BYTES,
+    onSnapshot: onVehicleSnapshot,
+    onError: onVehiclePollError,
+    onDisabled: onVehiclesDisabled,
+    onAuthExpired: onVehiclesAuthExpired,
+  });
+  vehiclePoller.start(false);
+  syncVehiclePollingActivity();
+}
+
+function initVehicleDiagnostics() {
+  if (!vehicleDiagEnabled || !vehicleDiagPanelEl) return;
+  vehicleDiagnostics = new VehicleDiagnostics({ enabled: true, maxSamples: 256 });
+  vehicleDiagPanelEl.classList.remove('hidden');
+  if (vehicleDiagExportBtn) {
+    vehicleDiagExportBtn.onclick = () => {
+      if (!vehicleDiagnostics) return;
+      const blob = new Blob([vehicleDiagnostics.exportJson()], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `vehicle-diagnostics-${Date.now()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+  }
+  if (vehicleDiagCloseBtn) {
+    vehicleDiagCloseBtn.onclick = () => {
+      vehicleDiagEnabled = false;
+      vehicleDiagnostics?.setEnabled(false);
+      vehicleDiagPanelEl.classList.add('hidden');
+      scheduleRender();
+      syncVehiclePollingActivity();
+    };
+  }
+}
+
+function updateVehicleDiagnosticsData(nowPerf = performance.now()) {
+  if (!vehicleDiagEnabled || !vehicleDiagnostics) return;
+  const latestEntry = vehicleState.getLatestEntry();
+  const capturedAt = latestEntry?.capturedAt ?? null;
+  vehicleDiagRealTrains = vehicleState.isFresh(nowPerf)
+    ? vehicleState.getRenderableVehicles(nowPerf).map(enrichVehicleTrain)
+    : [];
+  vehicleDiagEstimateTrains = [];
+  if (Number.isFinite(capturedAt) && liveSnapshot?.ok && isLiveFresh(nowPerf)) {
+    try {
+      // Re-evaluate estimate kinematics at the exact same upstream capturedAt time, without touching smoother state.
+      vehicleDiagEstimateTrains = computeLiveTrains(nowPerf, {
+        serverTimeMs: capturedAt,
+        skipSmoother: true,
+        skipFollow: true,
+      });
+    } catch {
+      vehicleDiagEstimateTrains = [];
+    }
+  }
+
+  if (latestEntry) {
+    const seqKey = `${latestEntry.sessionId}:${latestEntry.sequence}`;
+    const realByUid = new Map(vehicleDiagRealTrains.map((t) => [t.uid, t]));
+    const estByUid = new Map(vehicleDiagEstimateTrains.map((t) => [t.uid, t]));
+    let matchedReal = 0;
+    for (const [realUid, estUid] of vehicleDiagManualPairs) {
+      const rv = realByUid.get(realUid);
+      if (!rv) continue;
+      const ev = estByUid.get(estUid);
+      if (!ev) continue;
+      matchedReal++;
+      vehicleDiagnostics.recordComparison({
+        key: `${seqKey}:${realUid}:${estUid}:${capturedAt}`,
+        correspondence: 'manual',
+        capturedAt,
+        vehicleUid: realUid,
+        estimateUid: estUid,
+        vehiclePosition: { x: rv.x, y: rv.y, z: rv.z },
+        estimatePosition: { x: ev.x, y: ev.y, z: ev.z },
+        vehicleSpeedKmh: rv.speedKmh,
+        estimateSpeedKmh: ev.speedKmh,
+        timestampPerf: nowPerf,
+      });
+    }
+    if (seqKey !== vehicleDiagLastSeqKey) {
+      vehicleDiagLastSeqKey = seqKey;
+      const unmatched = Math.max(0, vehicleDiagRealTrains.length - matchedReal);
+      if (unmatched > 0) vehicleDiagnostics.recordUnmatched(unmatched);
+    }
+  }
+
+  if (nowPerf - vehicleDiagLastResourcePerf >= 1000) {
+    vehicleDiagLastResourcePerf = nowPerf;
+    const metrics = vehicleState.getMetrics();
+    vehicleDiagnostics.recordResource({
+      renderMs: vehicleDiagLastResourceRenderMs,
+      heapBytes: (typeof performance !== 'undefined' && performance.memory?.usedJSHeapSize) || null,
+      requests: vehiclePoller?.requestCount ?? 0,
+      payloadBytes: metrics.payloadBytes,
+      timestampPerf: nowPerf,
+    });
+  }
+  if (nowPerf - vehicleDiagLastUiPerf >= 500) {
+    vehicleDiagLastUiPerf = nowPerf;
+    renderVehicleDiagnosticsUi(false);
+  }
+}
+
+function fmtDiagStat(stat, unit = '') {
+  if (!stat || !stat.count) return 'n=0';
+  const fmt = (v) => (Number.isFinite(v) ? `${v.toFixed(2)}${unit}` : '—');
+  return `n=${stat.count} 中央値=${fmt(stat.median)} p95=${fmt(stat.p95)} 最大=${fmt(stat.max)}`;
+}
+
+function renderVehicleDiagnosticsUi(force = false) {
+  if (!vehicleDiagEnabled || !vehicleDiagnostics) return;
+  const nowPerf = performance.now();
+  const stats = vehicleDiagnostics.getStats();
+  const metrics = vehicleState.getMetrics();
+  const ageMs = vehicleState.getAgeMs(nowPerf);
+  const latest = vehicleState.getLatestEntry();
+  const interp = vehicleState.getInterpolationState(nowPerf);
+  const renderDelayMs = latest && interp.renderTimeMs !== null ? latest.capturedAt - interp.renderTimeMs : null;
+  const acq = stats.acquisition.latest;
+  const res = stats.resource.latest;
+  const srcInfo = currentSourceInfo(nowPerf);
+  if (vehicleDiagMetricsEl) {
+    vehicleDiagMetricsEl.innerHTML = `
+      <div><b>表示ソース</b>: ${escHtml(srcInfo.badgeLabel)} / fetch=${escHtml(String(metrics.fetchState))} / error=${escHtml(metrics.lastError?.code || 'なし')}</div>
+      <div><b>セッション</b>: ${escHtml(String(metrics.sessionId || 'なし'))} / seq=${metrics.sequence ?? '—'} / partial=${metrics.partial ?? '—'} / entries=${metrics.entries}</div>
+      <div><b>実測取得間隔</b>: seqΔ=${acq?.sequenceDelta ?? '—'} 欠番=${acq?.sequenceGap ?? '—'} capturedΔ=${acq?.capturedAtDeltaMs ?? '—'}ms</div>
+      <div><b>上流鮮度・RTT</b>: ageHeader=${metrics.ageHeaderMs ?? '—'}ms / 現在年齢=${Number.isFinite(ageMs) ? Math.round(ageMs) : '—'}ms / RTT=${metrics.rttMs != null ? Math.round(metrics.rttMs) : '—'}ms</div>
+      <div><b>描画遅延</b>: ${renderDelayMs != null ? `${Math.round(renderDelayMs)}ms（補間遅延 ${vehicleState.interpolationDelayMs}ms）` : '—'} / alpha=${interp.alpha.toFixed(3)} / ${interp.reason}</div>
+      <div><b>3D距離差</b>: ${fmtDiagStat(stats.comparison.distance3d, 'm')}</div>
+      <div><b>水平距離差</b>: ${fmtDiagStat(stats.comparison.horizontalDistance, 'm')}</div>
+      <div><b>Y差 (推定−実測)</b>: ${fmtDiagStat(stats.comparison.yDiff, 'm')}</div>
+      <div><b>速度差 (実測−推定)</b>: ${fmtDiagStat(stats.comparison.speedDiffKmh, 'km/h')}</div>
+      <div><b>対応サンプル</b>: 手動=${stats.comparison.manualCount} 自動=0 未対応=${stats.comparison.unmatched} (上限 ${stats.sampleCap})</div>
+      <div><b>リソース</b>: 描画=${res?.renderMs != null ? `${res.renderMs.toFixed(2)}ms` : '—'} CPU(描画処理)=${res?.cpuMs != null ? `${res.cpuMs.toFixed(2)}ms` : 'N/A'} ヒープ=${res?.heapBytes ? `${Math.round(res.heapBytes / 1048576)}MiB` : 'N/A'} 要求=${res?.requests ?? 0} payload=${res?.payloadBytes ?? '—'}B 上流MSPT/GC=N/A (API v1)</div>
+      <div class="vd-note">推定 UID はダイヤ由来で実車両 ID を含みません。最近傍による自動対応は行わず、手動対応のみ同時刻 (capturedAt) で定量比較します。通常表示には診断負荷を追加しません。</div>
+    `;
+  }
+  if (!vehicleDiagPairsEl) return;
+  const sig = vehicleDiagRealTrains.map((t) => `${t.uid}:${t.name}:${t.destName}`).join('|')
+    + '::'
+    + vehicleDiagEstimateTrains.map((t) => `${t.uid}:${t.name}`).join('|');
+  if (!force && sig === vehicleDiagPairSignature) return;
+  vehicleDiagPairSignature = sig;
+  const realUids = new Set(vehicleDiagRealTrains.map((t) => t.uid));
+  for (const uid of Array.from(vehicleDiagManualPairs.keys())) {
+    if (!realUids.has(uid)) vehicleDiagManualPairs.delete(uid);
+  }
+  if (vehicleDiagRealTrains.length === 0) {
+    vehicleDiagPairsEl.innerHTML = '<div class="vd-empty">有効な実座標車両がありません。</div>';
+    return;
+  }
+  vehicleDiagPairsEl.innerHTML = vehicleDiagRealTrains.map((rv) => {
+    const selected = vehicleDiagManualPairs.get(rv.uid) || '';
+    const opts = ['<option value="">未対応</option>'].concat(
+      vehicleDiagEstimateTrains.map((ev) => `<option value="${escHtml(ev.uid)}" ${ev.uid === selected ? 'selected' : ''}>${escHtml(ev.name)} (${escHtml(ev.uid)})</option>`)
+    ).join('');
+    return `<div class="vd-pair-row"><span>${escHtml(rv.name)} (${escHtml(rv.uid)})</span><select data-vuid="${escHtml(rv.uid)}">${opts}</select></div>`;
+  }).join('');
+  vehicleDiagPairsEl.querySelectorAll('select[data-vuid]').forEach((sel) => {
+    sel.onchange = () => {
+      const vuid = sel.dataset.vuid;
+      if (sel.value) vehicleDiagManualPairs.set(vuid, sel.value);
+      else vehicleDiagManualPairs.delete(vuid);
+      updateVehicleDiagnosticsData(performance.now());
+      renderVehicleDiagnosticsUi(false);
+    };
+  });
+}
+
+function drawVehicleDiagnosticOverlay() {
+  const drawGhost = (tr, color, dashed) => {
+    const sx = w2sX(tr.x), sy = w2sZ(tr.z);
+    ctx.save();
+    ctx.setLineDash(dashed ? [5, 4] : []);
+    ctx.beginPath();
+    ctx.arc(sx, sy, 9, 0, Math.PI * 2);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(sx - 3, sy); ctx.lineTo(sx + 3, sy);
+    ctx.moveTo(sx, sy - 3); ctx.lineTo(sx, sy + 3);
+    ctx.stroke();
+    ctx.restore();
+  };
+  for (const tr of vehicleDiagEstimateTrains) drawGhost(tr, '#f59e0b', true);
+  if (activeRenderSource !== 'vehicle') {
+    for (const tr of vehicleDiagRealTrains) drawGhost(tr, '#22d3ee', false);
+  }
+  const realByUid = new Map(vehicleDiagRealTrains.map((t) => [t.uid, t]));
+  const estByUid = new Map(vehicleDiagEstimateTrains.map((t) => [t.uid, t]));
+  ctx.save();
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = 'rgba(250, 204, 21, 0.75)';
+  ctx.lineWidth = 1.4;
+  for (const [realUid, estUid] of vehicleDiagManualPairs) {
+    const rv = realByUid.get(realUid);
+    const ev = estByUid.get(estUid);
+    if (!rv || !ev) continue;
+    ctx.beginPath();
+    ctx.moveTo(w2sX(rv.x), w2sZ(rv.z));
+    ctx.lineTo(w2sX(ev.x), w2sZ(ev.z));
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 function pointToSegDist(px, py, ax, ay, bx, by) {
@@ -1770,9 +2261,11 @@ function frame() {
   if (view3d && view3d.active) return;
 
   const nowPerf = performance.now();
-  // Compute live trains & smoothly track follow target BEFORE drawing terrain/rails (0-frame lag!)
-  if (layers.trains && liveSnapshot?.ok) {
-    liveTrainsCache = computeLiveTrains(nowPerf);
+  // Compute the unified live train model (vehicle or estimate) & follow target BEFORE drawing (0-frame lag!)
+  if (layers.trains) {
+    const renderStart = vehicleDiagEnabled ? performance.now() : 0;
+    liveTrainsCache = getRenderableTrains(nowPerf);
+    if (vehicleDiagEnabled) vehicleDiagLastResourceRenderMs = performance.now() - renderStart;
     if (followTrainUid) {
       const ftr = liveTrainsCache.find((t) => t.uid === followTrainUid);
       if (ftr) {
@@ -1789,7 +2282,9 @@ function frame() {
         }
         updateFollowBanner(ftr);
       } else {
-        setFollowTrain(null);
+        followTrainUid = null;
+        lastFollowPerf = 0;
+        updateFollowBanner(null);
       }
     } else {
       lastFollowPerf = 0;
@@ -1800,6 +2295,7 @@ function frame() {
     lastFollowPerf = 0;
     if (_lastFollowBannerSig) updateFollowBanner(null);
   }
+  if (vehicleDiagEnabled) updateVehicleDiagnosticsData(nowPerf);
 
   updateScaleBar(scale, false);
   updateCompass(0, false);
@@ -2138,38 +2634,52 @@ function frame() {
       const isSelTr = selectedTrainUid && tr.uid === selectedTrainUid;
 
       const totalPx = tr.cars * tr.carLen * scale;
+      const isActualVehicle = tr.source === 'vehicle';
       if (layers.trainCars && tr.carSegs && tr.carSegs.length > 0 && totalPx >= 7) {
-        // Draw each individual articulated car along the exact curved track!
+        // Draw each individual articulated car (per-car width/length; no fake lead-car headlight in real-coordinate mode)
         ctx.save();
         ctx.lineCap = 'butt';
         for (let ci = 0; ci < tr.carSegs.length; ci++) {
           const seg = tr.carSegs[ci];
           const sx1 = w2sX(seg.x1), sy1 = w2sZ(seg.z1);
           const sx2 = w2sX(seg.x2), sy2 = w2sZ(seg.z2);
+          const segWidth = isActualVehicle && Number.isFinite(seg.width)
+            ? Math.max(3.8, Math.min(18, seg.width * scale * 1.2))
+            : carBodyW;
+          if (isActualVehicle && seg.directionUnknown) {
+            ctx.beginPath();
+            ctx.arc(sx1, sy1, Math.max(3.2, segWidth * 0.6), 0, Math.PI * 2);
+            ctx.fillStyle = isSelTr ? '#fde047' : tr.color;
+            ctx.fill();
+            ctx.lineWidth = 1.6;
+            ctx.strokeStyle = '#0f172a';
+            ctx.stroke();
+            continue;
+          }
           ctx.beginPath();
           ctx.moveTo(sx1, sy1);
           ctx.lineTo(sx2, sy2);
           if (isSelTr) {
             ctx.strokeStyle = 'rgba(250, 204, 21, 0.55)';
-            ctx.lineWidth = carBodyW + 7.5;
+            ctx.lineWidth = segWidth + 7.5;
             ctx.stroke();
           }
           ctx.strokeStyle = isSelTr ? '#fde047' : '#0f172a';
-          ctx.lineWidth = carBodyW + 2.4;
+          ctx.lineWidth = segWidth + 2.4;
           ctx.stroke();
           ctx.strokeStyle = tr.color;
-          ctx.lineWidth = carBodyW;
+          ctx.lineWidth = segWidth;
           ctx.stroke();
           // Subtle inner window stripe on zoomed-in cars
-          if (carBodyW >= 5.5) {
+          if (segWidth >= 5.5) {
             ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
-            ctx.lineWidth = Math.max(1, carBodyW * 0.28);
+            ctx.lineWidth = Math.max(1, segWidth * 0.28);
             ctx.stroke();
           }
-          if (ci === 0) {
-            // Crisp white headlight on lead car nose (sx1, sy1)
+          if (ci === 0 && !isActualVehicle) {
+            // Crisp white headlight on estimated lead car nose (not asserted for real-coordinate cars)
             ctx.beginPath();
-            ctx.arc(sx1, sy1, Math.max(1.4, carBodyW * 0.34), 0, Math.PI * 2);
+            ctx.arc(sx1, sy1, Math.max(1.4, segWidth * 0.34), 0, Math.PI * 2);
             ctx.fillStyle = '#ffffff';
             ctx.fill();
             ctx.lineWidth = 0.9;
@@ -2178,8 +2688,28 @@ function frame() {
           }
         }
         ctx.restore();
+      } else if (isActualVehicle) {
+        // Symmetric marker for real-coordinate vehicles (no directional arrow/lead assertion)
+        const sx = w2sX(tr.x), sy = w2sZ(tr.z);
+        const r = Math.max(4.5, Math.min(9, (tr.width || 2.8) * scale * 0.8));
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fillStyle = tr.color;
+        ctx.fill();
+        ctx.lineWidth = isSelTr ? 2.4 : 1.6;
+        ctx.strokeStyle = isSelTr ? '#fde047' : '#0f172a';
+        ctx.stroke();
+        if (isSelTr || tr.stopped) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, r + 4, 0, Math.PI * 2);
+          ctx.strokeStyle = isSelTr ? 'rgba(250, 204, 21, 0.75)' : 'rgba(255, 255, 255, 0.35)';
+          ctx.lineWidth = isSelTr ? 2 : 1.3;
+          ctx.stroke();
+        }
+        ctx.restore();
       } else {
-        // Compact directional capsule (scaled gently by car count when trainCars is ON!)
+        // Compact directional capsule for estimate mode (scaled gently by car count when trainCars is ON!)
         const lenMul = layers.trainCars ? Math.max(0.85, Math.min(2.2, 0.65 + tr.cars * 0.14)) : 1.0;
         const cL = capLen * lenMul;
         const sx = w2sX(tr.x), sy = w2sZ(tr.z);
@@ -2222,6 +2752,9 @@ function frame() {
   } else {
     liveTrainsCache = [];
   }
+
+  // 10b. Development-only vehicle/estimate comparison overlay (explicitly enabled via ?vehicleDiag=1)
+  if (vehicleDiagEnabled) drawVehicleDiagnosticOverlay();
 
   // 11. Online Players (pre-measured label widths — zero measureText in frame!)
   if (layers.players && livePlayersCache.length > 0) {
@@ -2363,6 +2896,7 @@ function openPanel(tabName) {
     renderTrainTab();
     ensureTrainUiTimer();
   }
+  syncVehiclePollingActivity();
 }
 
 function selectLiveTrain(tr, panTo = false) {
@@ -2387,13 +2921,135 @@ function ensureTrainUiTimer() {
   }, 500);
 }
 
+function trainSourceBadgeText(tr) {
+  if (tr.source === 'vehicle') {
+    return tr.partial ? VEHICLE_BADGE_LABELS.vehiclePartial : VEHICLE_BADGE_LABELS.vehicle;
+  }
+  return VEHICLE_BADGE_LABELS.estimate;
+}
+
+function trainCarsLabel(tr) {
+  if (tr.source === 'vehicle' && tr.partial) return `取得 ${tr.cars} 両`;
+  return `${tr.cars}両`;
+}
+
+function formatActualSpeed(kmh) {
+  const n = Number(kmh);
+  if (!Number.isFinite(n)) return '不明';
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
+
+function trainHoverStateText(tr) {
+  if (tr.source === 'vehicle') {
+    const speed = tr.stopped ? '停止中' : `実測 ${formatActualSpeed(tr.speedKmh)} km/h`;
+    const next = tr.nextStation ? ` 次駅:${tr.nextStation}` : '';
+    return `${speed}${next}`;
+  }
+  const phaseJa = tr.phase === 'accel' ? '加速' : ((tr.phase === 'brake' || tr.phase === 'decel') ? '減速' : '巡航');
+  return tr.stopped
+    ? `${tr.atStopName} 停車中 (発車まで${tr.etaSec}秒)`
+    : `${tr.speedKmh}km/h(${phaseJa}) 次:${tr.nextStopName} (あと${tr.etaSec}秒)`;
+}
+
 function renderTrainTab() {
   if (!trainViewEl) return;
-  const trains = liveSnapshot?.ok ? computeLiveTrains(performance.now()) : [];
+  const nowPerf = performance.now();
+  const trains = getRenderableTrains(nowPerf);
   liveTrainsCache = trains;
+  updateLiveBadge(nowPerf, trains);
 
   if (selectedTrainUid) {
     const tr = trains.find((t) => t.uid === selectedTrainUid);
+    if (tr && tr.source === 'vehicle') {
+      const rt = tr.route;
+      const isFollowing = followTrainUid === tr.uid;
+      const sourceLabel = trainSourceBadgeText(tr);
+      const svc = rt ? inferTrainServiceType(rt) : { label: tr.routeName || '列車', bg: tr.color };
+      const routeAvailable = Boolean(rt && tr.routeIdx >= 0);
+      const destTxt = tr.destName || '不明';
+      const sortedSegs = (tr.carSegs || []).slice().sort((a, b) => a.index - b.index);
+      const carsHtml = sortedSegs.map((seg) => {
+        const cls = seg.directionUnknown ? 'unknown' : '';
+        return `<div class="jr-car ${cls}" style="--car-col:${tr.color}"><span>${seg.index + 1}</span></div>`;
+      }).join('');
+      const speedLine = tr.stopped
+        ? '停止中（駅停車を保証しません）'
+        : `実測速度 ${formatActualSpeed(tr.speedKmh)} km/h`;
+      const apiRouteNumber = tr.routeNumber ?? (routeAvailable ? rt.number : null);
+      const routeSub = routeAvailable
+        ? `${escHtml(tr.routeName || tr.routeTitle || tr.name)}${apiRouteNumber ? ` / ${escHtml(String(apiRouteNumber))}` : ''}`
+        : `${escHtml(tr.routeName || tr.name)}${tr.routeId ? ` / Route ${escHtml(String(tr.routeId))}` : ' / 路線情報なし'}`;
+      const partialBlock = tr.partial
+        ? `<div class="jr-route-sub" style="color:#fbbf24">部分取得: 取得 ${tr.cars} 両（欠落車両は描画していません）</div>`
+        : '';
+      const timelineBlock = '<div class="sp-sec-h">路線タイムライン</div><div class="sp-empty">実座標 API v1 には停車駅・次駅ID・ETA・発車時刻が含まれないため、タイムラインは推定しません。</div>';
+
+      trainViewEl.innerHTML = `
+        <div class="jr-top-bar">
+          <button class="icon-btn" id="btn-back-trains">← 列車一覧 (${trains.length})</button>
+          <button class="icon-btn ${isFollowing ? 'primary' : ''}" id="btn-follow-train">${isFollowing ? '📍 追尾中' : '📍 追尾'}</button>
+        </div>
+        <div class="jr-card">
+          <div class="jr-card-band" style="background:${tr.color}"></div>
+          <div class="jr-card-head">
+            <div class="jr-badges">
+              <span class="jr-type" style="background:${svc.bg}">${escHtml(svc.label)}</span>
+              <span class="jr-source-badge actual ${tr.partial ? 'partial' : ''}">${escHtml(sourceLabel)}</span>
+              <span class="jr-delay source-note" title="deviationMillis の符号・意味は実機確認まで断定しません">遅延判定 未確認</span>
+              <span class="dist-val">${escHtml(trainCarsLabel(tr))}</span>
+            </div>
+            <div class="jr-dest-row">
+              <div class="jr-dest">${escHtml(destTxt)}<small>行き</small></div>
+            </div>
+            <div class="jr-route-sub">${routeSub}</div>
+            ${partialBlock}
+          </div>
+          <div class="jr-consist-box">
+            <div class="jr-consist-meta">
+              <span class="jr-speed ${tr.stopped ? 'stopped' : ''}">${escHtml(speedLine)}</span>
+              <span>次駅: ${escHtml(tr.nextStation || '不明')}</span>
+            </div>
+            <div class="jr-cars-strip">${carsHtml}</div>
+            <div class="jr-dir-hint"><span>号車番号は API index（先頭方向・進行方向は不明）</span></div>
+          </div>
+          <div class="jr-actions">
+            <button class="icon-btn" id="btn-center-train">地図中央へ</button>
+            <button class="icon-btn" id="btn-open-rt" data-ridx="${tr.routeIdx}" ${routeAvailable ? '' : 'disabled title="路線情報なし"'}>路線詳細を見る →</button>
+          </div>
+        </div>
+        ${timelineBlock}
+      `;
+
+      document.getElementById('btn-back-trains').onclick = () => {
+        selectedTrainUid = null;
+        followTrainUid = null;
+        lastFollowPerf = 0;
+        updateFollowBanner(null);
+        highlightedRoute = null;
+        renderTrainTab();
+        scheduleRender();
+      };
+      document.getElementById('btn-follow-train').onclick = () => {
+        if (followTrainUid === tr.uid) {
+          setFollowTrain(null);
+        } else {
+          setFollowTrain(tr.uid, tr);
+          focusWorld(tr.x, tr.z, { y: tr.y, minScale: 1.05, dist3d: 200 });
+        }
+        renderTrainTab();
+        scheduleRender();
+      };
+      document.getElementById('btn-center-train').onclick = () => {
+        focusWorld(tr.x, tr.z, { y: tr.y, minScale: 1.05, dist3d: 200 });
+        scheduleRender();
+      };
+      const btnOpenRt = document.getElementById('btn-open-rt');
+      if (btnOpenRt && routeAvailable) {
+        btnOpenRt.onclick = () => { setFollowTrain(null); showRouteDetail(Number(btnOpenRt.dataset.ridx)); };
+      }
+      return;
+    }
+
     if (tr) {
       const rt = tr.route;
       const { title, sub } = routeTitleAndSub(rt);
@@ -2464,6 +3120,7 @@ function renderTrainTab() {
           <div class="jr-card-head">
             <div class="jr-badges">
               <span class="jr-type" style="background:${svc.bg}">${escHtml(svc.label)}</span>
+              <span class="jr-source-badge estimate">${escHtml(VEHICLE_BADGE_LABELS.estimate)}</span>
               <span class="jr-delay ${delayCls}">${delayTxt}</span>
               <span class="dist-val">${tr.cars}両編成 (${Math.round(tr.cars * tr.carLen)}m)</span>
             </div>
@@ -2521,28 +3178,38 @@ function renderTrainTab() {
       });
       return;
     } else {
-      // Train reached terminus
+      // Train reached terminus / disappeared
       selectedTrainUid = null;
-      setFollowTrain(null);
+      followTrainUid = null;
+      lastFollowPerf = 0;
+      updateFollowBanner(null);
     }
   }
 
-  // Running trains list view (preserve #train-filter focus while typing!)
+  // Trains list view (preserve #train-filter focus while typing!)
   const q = trainFilterText.trim().toLowerCase();
   const filtered = trains.filter((t) => !q || t.name.toLowerCase().includes(q) || t.destName.toLowerCase().includes(q));
+  const emptyMsg = activeRenderSource === 'vehicle'
+    ? '該当する対象車両がありません。'
+    : (isLiveFresh() && Boolean(liveSnapshot?.ok) ? '該当する運行中列車がありません。' : 'リアルタイム列車データ未接続です。');
   const listHtml = filtered.length === 0
-    ? `<div class="sp-empty">${liveSnapshot?.ok ? '該当する運行中列車がありません。' : 'リアルタイム列車データ未接続です。'}</div>`
+    ? `<div class="sp-empty">${emptyMsg}</div>`
     : filtered
       .map((t) => {
-        const status = t.stopped
-          ? `${t.atStopName} 停車中`
-          : `${t.speedKmh}km/h → ${t.nextStopName}`;
+        const isActual = t.source === 'vehicle';
+        const status = isActual
+          ? (t.stopped ? '停止中' : `実測 ${formatActualSpeed(t.speedKmh)} km/h${t.nextStation ? ` 次駅:${t.nextStation}` : ''}`)
+          : (t.stopped ? `${t.atStopName} 停車中` : `${t.speedKmh}km/h → ${t.nextStopName}`);
+        const rightTxt = isActual
+          ? (t.stopped ? '停止中' : `${formatActualSpeed(t.speedKmh)} km/h`)
+          : (t.stopped ? `発${t.etaSec}s` : `着${t.etaSec}s`);
+        const badge = `<span class="jr-source-badge ${isActual ? 'actual' : 'estimate'}${isActual && t.partial ? ' partial' : ''}">${escHtml(trainSourceBadgeText(t))}</span>`;
         return `<div class="jr-list-card" style="border-left-color:${t.color}" data-tuid="${escHtml(t.uid)}">
           <div class="route-main">
-            <div class="route-name">${escHtml(t.name)} <span style="color:#9ca3af;font-weight:500">→ ${escHtml(t.destName)}行</span></div>
-            <div class="route-sub">${t.cars}両 · ${escHtml(status)}</div>
+            <div class="route-name">${badge} ${escHtml(t.name)} <span style="color:#9ca3af;font-weight:500">→ ${escHtml(t.destName || '不明')}${t.destName ? '行' : ''}</span></div>
+            <div class="route-sub">${escHtml(trainCarsLabel(t))} · ${escHtml(status)}</div>
           </div>
-          <span class="dist-val">${t.stopped ? `発${t.etaSec}s` : `着${t.etaSec}s`}</span>
+          <span class="dist-val">${escHtml(rightTxt)}</span>
         </div>`;
       })
       .join('');
@@ -2550,7 +3217,7 @@ function renderTrainTab() {
   let listBody = document.getElementById('train-list-body');
   if (!listBody) {
     trainViewEl.innerHTML = `
-      <input id="train-filter" type="search" class="sp-input" value="${escHtml(trainFilterText)}" placeholder="運行中列車 (${trains.length}本) を絞り込み...">
+      <input id="train-filter" type="search" class="sp-input" value="${escHtml(trainFilterText)}" placeholder="表示中の列車 (${trains.length}本) を絞り込み...">
       <div id="train-list-body" style="margin-top:8px"></div>
     `;
     listBody = document.getElementById('train-list-body');
@@ -2563,7 +3230,7 @@ function renderTrainTab() {
     }
   } else {
     const tf = document.getElementById('train-filter');
-    if (tf) tf.placeholder = `運行中列車 (${trains.length}本) を絞り込み...`;
+    if (tf) tf.placeholder = `表示中の列車 (${trains.length}本) を絞り込み...`;
   }
   listBody.innerHTML = listHtml;
   listBody.querySelectorAll('[data-tuid]').forEach((el) => {
@@ -3780,10 +4447,11 @@ function updateFollowBanner(tr) {
     return;
   }
   const destPart = tr.destName ? `${tr.destName}行き` : '';
-  const statePart = tr.stopped
-    ? `${tr.atStopName || ''}停車中`
-    : `${tr.speedKmh}km/h`;
-  const detail = [destPart, statePart].filter(Boolean).join('・');
+  const statePart = tr.source === 'vehicle'
+    ? (tr.stopped ? '停止中' : `実測 ${formatActualSpeed(tr.speedKmh)}km/h`)
+    : (tr.stopped ? `${tr.atStopName || ''}停車中` : `${tr.speedKmh}km/h`);
+  const srcPart = tr.source === 'vehicle' ? trainSourceBadgeText(tr) : VEHICLE_BADGE_LABELS.estimate;
+  const detail = [destPart, statePart, srcPart].filter(Boolean).join('・');
   const txt = `追尾中: 🚆 ${tr.name}${detail ? `（${detail}）` : ''}`;
   if (txt !== _lastFollowBannerSig) {
     _lastFollowBannerSig = txt;
@@ -3807,6 +4475,7 @@ function setFollowTrain(uid, trObj = null, notify = false) {
       renderTrainTab();
     }
   }
+  syncVehiclePollingActivity();
 }
 
 function totalPinDist() {
@@ -4160,12 +4829,13 @@ canvas.addEventListener('pointermove', (e) => {
   if (st) {
     near = ` | [${st.kind.toUpperCase()}] ${st.name} (${mapPickTarget ? 'クリックで選択' : 'クリックで詳細・乗換'})`;
   } else if (tr) {
-    const phaseJa = tr.phase === 'accel' ? '加速' : (tr.phase === 'brake' ? '減速' : '巡航');
-    const stateTxt = tr.stopped
-      ? `${tr.atStopName} 停車中 (発車まで${tr.etaSec}秒)`
-      : `${tr.speedKmh}km/h(${phaseJa}) 次:${tr.nextStopName} (あと${tr.etaSec}秒)`;
-    const devTxt = tr.devSec > 1 ? ` / +${tr.devSec}秒` : '';
-    near = ` | 🚆 ${tr.name} (${tr.cars}両・${Math.round(tr.cars * tr.carLen)}m) | ${stateTxt}${devTxt}`;
+    const stateTxt = trainHoverStateText(tr);
+    if (tr.source === 'vehicle') {
+      near = ` | 🚆 ${tr.name} (${trainCarsLabel(tr)}・${trainSourceBadgeText(tr)}) | ${stateTxt}`;
+    } else {
+      const devTxt = tr.devSec > 1 ? ` / +${tr.devSec}秒` : '';
+      near = ` | 🚆 ${tr.name} (${tr.cars}両・${Math.round(tr.cars * tr.carLen)}m) | ${stateTxt}${devTxt}`;
+    }
   }
   canvas.style.cursor = (st || tr) ? 'pointer' : (mapPickTarget ? 'crosshair' : 'grab');
   hudCoords.textContent = `X=${bx}, Z=${bz} (r.${bx >> 9}.${bz >> 9}, z${pickZoomLevel()})${near}`;
@@ -4263,7 +4933,7 @@ function ensureView3d() {
   if (view3d) return view3d;
   try {
     view3d = new RailMap3D(document.getElementById('view3d-overlay'), {
-      hasLiveMotion: () => isLiveFresh() && layers.trains && Object.keys(liveSnapshot?.routes || {}).length > 0,
+      hasLiveMotion: () => hasRenderableLiveMotion(performance.now()),
       onCameraChange: ({ yaw, pxPerBlock }) => {
         updateCompass(yaw, true);
         updateScaleBar(pxPerBlock, true);
@@ -4290,11 +4960,8 @@ function ensureView3d() {
         if (st) {
           hudCoords.textContent = `[${st.kind.toUpperCase()}] ${st.name} (X=${st.cx}, Y=${st.cy ?? '?'}, Z=${st.cz}) | ${mapPickTarget ? 'クリックで選択' : 'クリックで詳細・乗換'}`;
         } else if (tr) {
-          const phaseJa = tr.phase === 'accel' ? '加速' : (tr.phase === 'brake' ? '減速' : '巡航');
-          const stateTxt = tr.stopped
-            ? `${tr.atStopName} 停車中 (発車まで${tr.etaSec}秒)`
-            : `${tr.speedKmh}km/h(${phaseJa}) 次:${tr.nextStopName} (あと${tr.etaSec}秒)`;
-          hudCoords.textContent = `🚆 ${tr.name} (${tr.cars}両) | ${stateTxt}`;
+          const stateTxt = trainHoverStateText(tr);
+          hudCoords.textContent = `🚆 ${tr.name} (${trainCarsLabel(tr)}・${trainSourceBadgeText(tr)}) | ${stateTxt}`;
         } else {
           hudCoords.textContent = HUD_3D_HINT;
         }
@@ -4304,21 +4971,35 @@ function ensureView3d() {
       view3d.setData(manifest, overlay, mtrStations, createStations, tileExt);
     }
     view3d.setLiveProvider(() => {
-      const fresh = isLiveFresh(performance.now());
-      const trains = (layers.trains && fresh) ? computeLiveTrains(performance.now()) : [];
-      liveTrainsCache = trains;
+      const nowPerf = performance.now();
+      const trains = layers.trains ? getRenderableTrains(nowPerf) : [];
+      if (layers.trains) {
+        liveTrainsCache = trains;
+        updateLiveBadge(nowPerf, trains);
+      }
+      const fresh = isLiveFresh(nowPerf);
       const followTrain = followTrainUid ? (trains.find((t) => t.uid === followTrainUid) || null) : null;
       if (followTrainUid) {
         if (followTrain) updateFollowBanner(followTrain);
-        else setFollowTrain(null);
+        else {
+          followTrainUid = null;
+          lastFollowPerf = 0;
+          updateFollowBanner(null);
+        }
       } else if (_lastFollowBannerSig) {
         updateFollowBanner(null);
       }
+      if (vehicleDiagEnabled) updateVehicleDiagnosticsData(nowPerf);
       return {
         trains,
         players: (layers.players && fresh) ? livePlayersCache : [],
         followTrain,
         coordPins,
+        diagnostic: vehicleDiagEnabled ? {
+          estimateTrains: vehicleDiagEstimateTrains,
+          realTrains: vehicleDiagRealTrains,
+          manualPairs: vehicleDiagManualPairs,
+        } : null,
       };
     });
     view3d.setLayers(layers);
@@ -4458,10 +5139,12 @@ document.getElementById('btn-panel').onclick = () => {
   if (sidePanel.classList.contains('hidden')) openPanel(selectedStation ? 'info' : 'measure');
   else sidePanel.classList.add('hidden');
   if (layers.grid) scheduleRender();
+  syncVehiclePollingActivity();
 };
 document.getElementById('btn-close-panel').onclick = () => {
   sidePanel.classList.add('hidden');
   if (layers.grid) scheduleRender();
+  syncVehiclePollingActivity();
 };
 if (btnUnfollow) {
   btnUnfollow.onclick = () => {
@@ -4645,6 +5328,17 @@ for (const [id, key] of [
     } else {
       scheduleRender();
     }
+    if (key === 'trains') syncVehiclePollingActivity();
+  });
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    syncVehiclePollingActivity();
+    if (!document.hidden) {
+      scheduleRender();
+      ensureLiveAnimLoop();
+    }
   });
 }
 
@@ -4777,23 +5471,26 @@ function updateSearchDropdown() {
     sections.push({ title: `駅 (${stationHits.length})`, html: rows.join('') });
   }
 
-  // 4. Live Running Trains
-  const activeTrains = (liveSnapshot?.ok ? computeLiveTrains(performance.now()) : []);
+  // 4. Unified live trains (real vehicle coordinates or estimate-only fallback)
+  const activeTrains = getRenderableTrains(performance.now());
   const trainHits = activeTrains
     .filter((t) =>
       q === '列車' || q === '電車' || q === '運行' ||
-      t.name.toLowerCase().includes(q) ||
-      t.destName.toLowerCase().includes(q) ||
+      (t.name || '').toLowerCase().includes(q) ||
+      (t.destName || '').toLowerCase().includes(q) ||
       (t.atStopName || '').toLowerCase().includes(q) ||
-      (t.nextStopName || '').toLowerCase().includes(q)
+      (t.nextStopName || '').toLowerCase().includes(q) ||
+      (t.nextStation || '').toLowerCase().includes(q)
     )
     .slice(0, 6);
   if (trainHits.length > 0) {
     const rows = trainHits.map((tr) => {
       const idx = actions.length;
       actions.push(() => selectLiveTrain(tr, true));
-      const stTxt = tr.stopped ? `${tr.atStopName}停` : `${tr.speedKmh}km/h`;
-      return `<div class="dd-item" data-sidx="${idx}"><span class="dd-left"><span class="tag-train" style="border-left:3px solid ${tr.color}">列車</span><span class="dd-name">${escHtml(tr.name)} → ${escHtml(tr.destName)}行</span></span><span class="dd-coord">${tr.cars}両 · ${escHtml(stTxt)}</span></div>`;
+      const stTxt = tr.source === 'vehicle'
+        ? (tr.stopped ? '停止中' : `実測 ${formatActualSpeed(tr.speedKmh)}km/h`)
+        : (tr.stopped ? `${tr.atStopName}停` : `${tr.speedKmh}km/h`);
+      return `<div class="dd-item" data-sidx="${idx}"><span class="dd-left"><span class="tag-train" style="border-left:3px solid ${tr.color}">列車</span><span class="dd-name">${escHtml(tr.name)} → ${escHtml(tr.destName || '不明')}${tr.destName ? '行' : ''}</span></span><span class="dd-coord">${escHtml(trainCarsLabel(tr))} · ${escHtml(stTxt)}</span></div>`;
     });
     sections.push({ title: `運行中の列車 (${trainHits.length})`, html: rows.join('') });
   }
@@ -4917,10 +5614,19 @@ async function bootstrap() {
 
   hudCoords.textContent = `準備完了 | MTR駅:${mtrStations.length} Create駅:${createStations.length} 路線:${overlay.routes.length} | 駅クリックで詳細・乗換案内`;
 
-  // Start non-blocking Network topology load and LIVE polling in parallel
+  // Start non-blocking Network topology load, LIVE polling and independent vehicle polling in parallel
+  try {
+    const diagParam = new URLSearchParams(location.search).get('vehicleDiag');
+    if (diagParam === '1') {
+      vehicleDiagEnabled = true;
+      initVehicleDiagnostics();
+    }
+  } catch { /* ignore */ }
   loadNetworkTracksAsync();
   pollLiveMtr();
   setInterval(pollLiveMtr, 15_000);
+  startVehiclePolling();
+  ensureLiveAnimLoop();
 }
 
 bootstrap().catch((err) => {

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>Rail Map</title>
-  <link rel="stylesheet" href="/style.css?v=28">
+  <link rel="stylesheet" href="/style.css?v=29">
 </head>
 <body>
   <div id="app">
@@ -334,6 +334,20 @@ SOFTWARE.</pre>
       </div>
     </div>
 
+    <div id="vehicle-diag-panel" class="vehicle-diag hidden" role="dialog" aria-label="車両実座標 診断モード">
+      <div class="vd-head">
+        <b>車両実座標 診断モード</b>
+        <div>
+          <button id="vd-export" class="icon-btn" title="計測サンプルを JSON として手動エクスポート">JSON出力</button>
+          <button id="vd-close" class="sp-close" title="診断モードを閉じる">×</button>
+        </div>
+      </div>
+      <div id="vd-metrics" class="vd-metrics"></div>
+      <div class="vd-sec-h">手動対応（実座標 → 推定）</div>
+      <div id="vd-pairs" class="vd-pairs"></div>
+      <div class="vd-note">自動対応・自動送信・永続化は行いません（最大256サンプル）。</div>
+    </div>
+
     <div id="follow-banner" class="follow-banner hidden" role="status" aria-live="polite">
       <span class="follow-dot" aria-hidden="true"></span>
       <button id="follow-banner-info" class="follow-banner-info" title="列車詳細パネルを開く">
@@ -353,6 +367,6 @@ SOFTWARE.</pre>
 
     <div id="toast" class="toast hidden"></div>
   </div>
-  <script type="module" src="/app.js?v=43"></script>
+  <script type="module" src="/app.js?v=44"></script>
 </body>
 </html>

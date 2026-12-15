@@ -20,7 +20,8 @@ Minecraft (Forge 1.20.1 / **MTR 4** / **Create** / **FTB Chunks**) ワールド�
   - **FTB Chunks**: 保護チャンクエリア表示。
 - **リアルタイム MTR 4 列車・プレイヤー表示**
   - MTR 4 Web API から運行データ・発車時刻・オンラインプレイヤーを取得し、実編成両数・台形加減速プロファイルで滑らかに描画。
-  - 列車詳細カード（号車編成図・速度／遅延・駅間リアルタイム走行位置タイムライン・`📍 追尾` モード）。
+  - **Phase 5 車両実座標（任意）**: MTR Utilities External API v1 の TSC 車両座標を専用中継 `GET /api/vehicles` 経由で取得し、2D/3D 地図・追尾・列車詳細に実座標表示。取得不能時は従来の推定表示へ全体単位でフォールバック。設定・契約・診断・ロールバックは [docs/vehicle-live-api.md](./docs/vehicle-live-api.md) を参照。
+  - 列車詳細カード（号車編成図・速度／遅延・駅間リアルタイム走行位置タイムライン・`📍 追尾` モード）。実座標モードでは「実座標 / 実座標（一部欠損） / 推定 / 取得停止」を明記。
 - **ユニバーサル検索・駅間距離計測・縮尺＆コンパス**
   - 駅・路線・運行中列車・プレイヤー・座標（`X, Z`）を横断検索（`/` キー対応）。
   - 経由駅・直通／乗換あり／指定路線／物理線路モード対応の距離・所要時間計測（`📍地図` クリック選択対応）。
@@ -116,6 +117,8 @@ npm run serve:local
      3. Worker 側に `LIVE_UPSTREAM_URL="https://railmap-live.example.com/api/live"` と同じ `LIVE_UPSTREAM_SECRET` を登録すると、Edge Cache 付きで中継します（クライアントへは常に `Cache-Control: private, no-store`）。
    - **方式 B（R2 プッシュ・独自ドメイン不要）**:
      - サーバ側で `npm run push:live` を常駐（デフォルト 20 秒ごと、`LIVE_PUSH_INTERVAL_SEC` で変更可）して `live.json` を R2 へ更新。Worker は自動的に R2 の `live.json` を配信します（90 秒以上更新が止まると自動でオフライン表示）。
+   - **（任意）車両実座標 API（Phase 5）**:
+     - 同じ `serve:live` に `MTR_UTILITIES_API_URL`（MOD 側 External API v1 の基底 URL）と必要なら `MTR_UTILITIES_API_TOKEN` を設定すると `/api/vehicles` が有効になります。Worker には `LIVE_VEHICLES_UPSTREAM_URL`（Tunnel 経由の `/api/vehicles`）と既存の `LIVE_UPSTREAM_SECRET` を設定します。未設定時は従来の推定表示のみで動作します。詳細・設定例・診断モード（`?vehicleDiag=1`）・ロールバックは [docs/vehicle-live-api.md](./docs/vehicle-live-api.md)、検証記録は [docs/vehicle-live-api-verification.md](./docs/vehicle-live-api-verification.md) を参照。
 
 > **補足**: 現在の抽出・描画パイプラインは Overworld（`minecraft:overworld`）を対象としています。`worker/wrangler.toml` の Discord 認証では安全のため `DISCORD_GUILD_ID` の設定が必須です（ロール制限 `DISCORD_ROLE_ID` は OAuth2 の `guilds.members.read` スコープを使用するため Bot Token は不要です）。本番用の個人設定は `.gitignore` 対象の `worker/wrangler.local.toml` に分離して `npx wrangler deploy --config worker/wrangler.local.toml` でデプロイできます。
 
