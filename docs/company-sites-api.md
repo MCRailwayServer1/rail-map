@@ -52,6 +52,8 @@
 | 関数 | 役割 |
 | --- | --- |
 | `fetchOverlay({ force?, url? })` | `/data/overlay.json` を取得（同一ページ内はメモリキャッシュ） |
+| `fetchNetwork({ force?, url? })` | `/data/network.json`（MTR 4 物理配線グラフ・番線・車庫・系統別走行経路）を取得（同一ページ内はメモリキャッシュ） |
+| `extractCompanyNetwork(network, filter, opts?)` | 会社フィルタに一致する系統（回送含む）・車庫・利用線路を抽出。利用線路（`exclusiveUsedEdgeIds`）と共用線路（`sharedEdges`）を分離し、所有権の推測は行わない |
 | `fetchLive({ url?, staleMs? })` | `/api/live` を取得し `{ status: 'ok' \| 'offline' \| 'unavailable', data, dtSinceFetch, fetchedAt }` を返す |
 | `startLivePolling(cb, { intervalMs?, immediate? })` | `overlay` と `live` を定期取得。タブ非表示中は自動停止・復帰時に即更新。戻り値の関数で停止可能 |
 | `summarizeRoutes(overlay, live, filter, opts?)` | 条件一致する各 MTR 系統の `activeCount`（運行中本数）・`upcomingCount`（15分以内発車）・`maxDevSec`（最大遅延秒）・`nextDepSec` を集計 |
@@ -112,6 +114,10 @@
   - `stops[i]`: `{ sid, name, x, z, pf?, trackDist, straightDist, cumDist, pi }`
     - `pf`: MTR プラットフォーム番線名（例: `"1"`, `"B2"`）
 - `throughLinks[]`: `{ fromId, toId, stationId, dwellMs }` — 同一車両が同一ホームで種別変更して直通する系統ペア
+
+### `GET /data/network.json`
+MTR 4 の物理配線グラフ（厳密な 3D 整数座標ノード・方向別制限速度と接線角付きエッジ・曲線点列）、番線、留置線、車庫、および系統別（回送・非表示含む）走行経路を提供する静的データです（`Cache-Control: private, max-age=60`）。
+スキーマ詳細・事前計算経路と推定経路の区別・利用線路と所有線路のポリシーは [docs/network-api.md](./network-api.md) を参照してください。
 
 ### 地図ディープリンク (`/#...`)
 - **2D**: `/#x=1200&z=-450&s=0.8&pins=1200,-450`

@@ -397,6 +397,10 @@ export default {
       return serveFromR2(request, env, 'data/overlay.json', 60);
     }
 
+    if (url.pathname === '/data/network.json') {
+      return serveFromR2(request, env, 'data/network.json', 60);
+    }
+
     if (url.pathname === '/bldg/index.json') {
       return serveFromR2(request, env, 'bldg/index.json', 60);
     }

@@ -3,7 +3,8 @@
  * End-to-end incremental pipeline runner:
  *   1. render_regions.py (changed .mca -> raw PNG + heightmaps)
  *   2. extract_overlay.py (MTR4 + Create + FTB Chunks -> dist/data/overlay.json)
- *   3. build_tiles.mjs (zoom pyramid z0..zN in JXL / WebP / both + dist/manifest.json)
+ *   3. extract_network.py (MTR4 physical rail graph, platforms, sidings, depots, routes -> dist/data/network.json)
+ *   4. build_tiles.mjs (zoom pyramid z0..zN in JXL / WebP / both + dist/manifest.json)
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -76,6 +77,12 @@ run('extract_overlay', 'python3', [
   path.join(__dirname, 'extract_overlay.py'),
   '--world', worldPath,
   '--cache', cacheDir,
+  '--output', outputDir,
+]);
+
+run('extract_network', 'python3', [
+  path.join(__dirname, 'extract_network.py'),
+  '--world', worldPath,
   '--output', outputDir,
 ]);
 

@@ -23,6 +23,9 @@ const ROOT = path.resolve(__dirname, '..');
 
 export function collectManifestFiles(outDir, manifest) {
   const rels = new Set(['manifest.json', 'data/overlay.json']);
+  if (fs.existsSync(path.join(outDir, 'data', 'network.json'))) {
+    rels.add('data/network.json');
+  }
   const exts = Array.isArray(manifest?.availableExts) && manifest.availableExts.length > 0
     ? manifest.availableExts
     : [manifest?.primaryExt || 'jxl'];
@@ -111,6 +114,23 @@ export function validateDistDir(outDir) {
   for (const field of ['stations', 'createStations', 'mtrRails', 'routes']) {
     if (!Array.isArray(overlay?.[field])) {
       throw new Error(`Aborting R2 sync: overlay.json is missing required array "${field}"`);
+    }
+  }
+  const networkPath = path.join(outDir, 'data', 'network.json');
+  if (fs.existsSync(networkPath)) {
+    let network;
+    try {
+      network = JSON.parse(fs.readFileSync(networkPath, 'utf8'));
+    } catch (err) {
+      throw new Error(`Aborting R2 sync: malformed data/network.json (${err?.message || err})`);
+    }
+    if (network?.schemaVersion !== 1) {
+      throw new Error(`Aborting R2 sync: data/network.json has unsupported schemaVersion (${network?.schemaVersion})`);
+    }
+    for (const field of ['nodes', 'edges', 'stations', 'platforms', 'sidings', 'depots', 'routes']) {
+      if (!Array.isArray(network?.[field])) {
+        throw new Error(`Aborting R2 sync: data/network.json is missing required array "${field}"`);
+      }
     }
   }
   const z0 = manifest?.tileIndex?.['0'];
@@ -230,8 +250,16 @@ export function validateDistDir(outDir) {
 export function checkMissingOptionalLayers(prevScope, currentKeys, prefix = '', { allowMassDelete = false } = {}) {
   if (allowMassDelete || !prevScope || typeof prevScope !== 'object') return;
   const pfx = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  const networkKey = pfx ? `${pfx}/data/network.json` : 'data/network.json';
   const bldgIdxKey = pfx ? `${pfx}/bldg/index.json` : 'bldg/index.json';
   const groundPrefix = pfx ? `${pfx}/ground/` : 'ground/';
+
+  if (prevScope[networkKey] && !currentKeys.has(networkKey)) {
+    throw new Error(
+      `Aborting R2 sync: previously published network topology dataset (${networkKey}) is missing. ` +
+      'Check if extract_network.py failed, or re-run with --allow-mass-delete if intentionally disabling.'
+    );
+  }
 
   if (prevScope[bldgIdxKey] && !currentKeys.has(bldgIdxKey)) {
     throw new Error(

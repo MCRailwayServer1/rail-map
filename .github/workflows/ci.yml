@@ -28,7 +28,7 @@ jobs:
         run: npm run typecheck
 
       - name: Python syntax check (Generator)
-        run: python3 -m py_compile generator/render_regions.py generator/extract_overlay.py generator/build_buildings.py generator/build_ground_tex.py
+        run: python3 -m py_compile generator/render_regions.py generator/extract_overlay.py generator/extract_network.py generator/build_buildings.py generator/build_ground_tex.py
 
       - name: Run test suite
         run: npm test

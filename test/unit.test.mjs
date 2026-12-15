@@ -16,7 +16,7 @@ import {
   verifySession,
 } from '../worker/src/auth.ts';
 import workerHandler from '../worker/src/index.ts';
-import { checkMissingOptionalLayers, validateDistDir } from '../generator/sync_r2.mjs';
+import { checkMissingOptionalLayers, collectManifestFiles, validateDistDir } from '../generator/sync_r2.mjs';
 import { RailMap3D } from '../worker/public/view3d.js';
 import {
   computeLiveSnapshotAnchor,
@@ -35,6 +35,8 @@ import {
   SDK_MAJOR,
   buildMapUrl,
   cleanRouteName,
+  extractCompanyNetwork,
+  fetchNetwork,
   fmtPlatform,
   getStationDepartures,
   getThroughLinks,
@@ -744,7 +746,6 @@ test('build_tiles.mjs: negative coordinates, crash recovery, and deleted region 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
-
 test('3D building GPU cache budget: nearest-priority eviction, thrash prevention, and full release on close (R-05)', () => {
   const deleted = [];
   const mockView = Object.create(RailMap3D.prototype);
@@ -1222,6 +1223,441 @@ test('Incremental 3D building & natural ground pipeline: skip unchanged, mask/MC
     assert.equal(fs.existsSync(path.join(cacheDir, 'ground_png/r.1.0.png')), false);
     assert.match(runGroundWebp(), /pruned=1/);
     assert.equal(fs.existsSync(path.join(outDir, 'ground/1/0.webp')), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('MTR4 network topology extractor: turnout, double track, crossover, grade separation, one-way, turnback, circular, shared track, precomputed vs estimated', () => {
+  const pyScript = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'generator'))})
+from extract_network import build_network_from_records, hex_id
+
+def pt(x, y, z):
+    return {"x": x, "y": y, "z": z}
+
+def rail(p1, p2, a1="W", a2="E", s1=80, s2=80, is_pf=False, is_sd=False, turnback=False):
+    return {
+        "position1": pt(*p1), "position2": pt(*p2),
+        "angle1": a1, "angle2": a2,
+        "speedLimit1": s1, "speedLimit2": s2,
+        "shape": "QUADRATIC", "verticalRadius": 0.0,
+        "isPlatform": is_pf, "isSiding": is_sd, "canTurnBack": turnback,
+        "canAccelerate": True, "canHaveSignal": True, "canConnectRemotely": False,
+        "signalColors": [], "styles": [], "transportMode": "TRAIN",
+    }
+
+def pf(pid, name, p1, p2):
+    return {"id": pid, "name": name, "position1": pt(*p1), "position2": pt(*p2), "dwellTime": 10000, "transportMode": "TRAIN"}
+
+def st(sid, name, x1, z1, x2, z2):
+    return {"id": sid, "name": name, "color": 0x0088FF, "position1": pt(x1, 0, z1), "position2": pt(x2, 255, z2), "transportMode": "TRAIN"}
+
+def seg(p1, p2, saved_id=0):
+    return {"startPosition": pt(*p1), "endPosition": pt(*p2), "savedRailBaseId": saved_id}
+
+# --- Topology layout ---
+# Track 1 (z=0, y=64): P1 (0..20) -> [20..50] (shared trunk) -> turnout at (50,64,0)
+#   Main straight: (50,64,0) -> (80,64,0) -> P2 (80..100,64,0)
+#   Branch (diverges SE -> E): (50,64,0) -> (80,64,10) -> P3 (80..100,64,10)
+#   Note: at (50,64,0), both straight and branch leave heading E (angle1="W", opposite of incoming "E")
+#   So a train from P2 heading W into (50,64,0) enters with angle "W" and CANNOT make an acute U-turn onto branch (angle1="W")!
+#
+# Double track Track 2 (z=4, y=64) with diagonal crossover (20,64,0) -> (40,64,4):
+#   Track 2: (0,64,4)-(20,64,4) [P4], (20,64,4)-(40,64,4), (40,64,4)-(60,64,4) [P5]
+#   Crossover: (20,64,0) [ang="W"] -> (40,64,4) [ang="E"] (one-way or bidirectional)
+#
+# Grade separation (same x=35, z=0, DIFFERENT y=76!):
+#   Upper viaduct: (35,76,-20) -> (35,76,0) -> (35,76,20) with P_UP at (35,76,0)-(35,76,20)
+#   Must NEVER connect to Track 1 at y=64!
+#
+# One-way rail test (y=64, z=30):
+#   P_OW1 (0..20,64,30) -> (20..50,64,30) [speedLimit1=80, speedLimit2=0] -> P_OW2 (50..70,64,30)
+#   Also test reversed endpoint order in raw input (position1 > position2) so canonical swap is exercised!
+#
+# Turnback pocket test (y=64, z=50):
+#   P_TB1 (0..20,64,50) -> pocket (20..40,64,50, canTurnBack=True) -> branch back (20,64,50)-(0,64,54) -> P_TB2 (-20..0,64,54)
+#
+# Circular loop test (y=64, z=80..90):
+#   P_C1 (0..10,64,80) -> (10..20,64,80) -> P_C2 (20..30,64,80) -> (30,64,80)-(30,64,90) -> P_C3 (30..20,64,90) -> (20..0,64,90) -> (0,64,90)-(0,64,80) -> P_C1
+#
+# Unused orphan rail (z=120): must have usedByRouteIds == []
+#
+# Depot + Siding:
+#   Depot D1 owns Route R_MAIN (precomputed), Route R_MIXED (1 valid hop + 1 stale hop -> mixed), and Siding S1 (pullOut + pullIn)
+
+rails = [
+    # Main + branch + crossover + double track
+    rail((0,64,0), (20,64,0), "W", "E", 80, 80, is_pf=True),
+    rail((20,64,0), (50,64,0), "W", "E", 80, 80),
+    rail((50,64,0), (80,64,0), "W", "E", 80, 80),
+    rail((80,64,0), (100,64,0), "W", "E", 80, 80, is_pf=True),
+    rail((50,64,0), (80,64,10), "W", "E", 60, 60),
+    rail((80,64,10), (100,64,10), "W", "E", 60, 60, is_pf=True),
+    # Track 2 + crossover
+    rail((0,64,4), (20,64,4), "W", "E", 80, 80, is_pf=True),
+    rail((20,64,4), (40,64,4), "W", "E", 80, 80),
+    rail((40,64,4), (60,64,4), "W", "E", 80, 80, is_pf=True),
+    rail((20,64,0), (40,64,4), "W", "E", 45, 45),
+    # Grade separation at (35, 76, 0) directly above Track 1
+    rail((35,76,-20), (35,76,0), "N", "S", 80, 80),
+    rail((35,76,0), (35,76,20), "N", "S", 80, 80, is_pf=True),
+    # One-way (note reversed endpoints on middle rail: (50,64,30) -> (20,64,30) with s1=0, s2=80 -> only (20)->(50) allowed!)
+    rail((0,64,30), (20,64,30), "W", "E", 80, 80, is_pf=True),
+    rail((50,64,30), (20,64,30), "E", "W", 0, 80),
+    rail((50,64,30), (70,64,30), "W", "E", 80, 80, is_pf=True),
+    # Turnback pocket
+    rail((0,64,50), (20,64,50), "W", "E", 80, 80, is_pf=True),
+    rail((20,64,50), (40,64,50), "W", "E", 40, 40, turnback=True),
+    rail((20,64,50), (0,64,54), "E", "W", 60, 60),
+    rail((0,64,54), (-20,64,54), "E", "W", 60, 60, is_pf=True),
+    # Circular loop (clockwise: East along z=80 -> East U-turn -> West along z=90 -> West U-turn -> back to C1)
+    rail((0,64,80), (10,64,80), "E", "W", 80, 80, is_pf=True),
+    rail((10,64,80), (20,64,80), "E", "W", 80, 80),
+    rail((20,64,80), (30,64,80), "E", "W", 80, 80, is_pf=True),
+    rail((30,64,80), (30,64,90), "E", "E", 60, 60),
+    rail((30,64,90), (20,64,90), "W", "E", 80, 80, is_pf=True),
+    rail((20,64,90), (0,64,90), "W", "E", 80, 80),
+    rail((0,64,90), (0,64,80), "W", "W", 60, 60),
+    # Siding rail + pull-out connector to P1
+    rail((-40,64,0), (-20,64,0), "W", "E", 40, 40, is_sd=True),
+    rail((-20,64,0), (0,64,0), "W", "E", 40, 40),
+    # Unused orphan rail
+    rail((0,64,120), (50,64,120), "W", "E", 80, 80),
+]
+
+stations = [
+    st(1, "Alpha", -5, -5, 25, 10),
+    st(2, "Beta", 75, -5, 105, 15),
+    st(3, "Gamma", 35, -5, 65, 10),
+]
+
+platforms = [
+    pf(101, "1", (0,64,0), (20,64,0)),
+    pf(102, "2", (80,64,0), (100,64,0)),
+    pf(103, "3", (80,64,10), (100,64,10)),
+    pf(104, "4", (0,64,4), (20,64,4)),
+    pf(105, "5", (40,64,4), (60,64,4)),
+    pf(106, "UP", (35,76,0), (35,76,20)),
+    pf(107, "OW1", (0,64,30), (20,64,30)),
+    pf(108, "OW2", (50,64,30), (70,64,30)),
+    pf(109, "TB1", (0,64,50), (20,64,50)),
+    pf(110, "TB2", (0,64,54), (-20,64,54)),
+    pf(111, "C1", (0,64,80), (10,64,80)),
+    pf(112, "C2", (20,64,80), (30,64,80)),
+    pf(113, "C3", (30,64,90), (20,64,90)),
+]
+
+routes = [
+    # 1. Precomputed main route (Company A): P1 -> P2
+    {"id": 201, "name": "AlphaLine Main", "routeNumber": "A1", "color": 0x112233, "hidden": False, "circularState": "NONE",
+     "routePlatformData": [{"platformId": 101}, {"platformId": 102}]},
+    # 2. Estimated branch route (Company B, shares trunk (20..50,64,0)): P1 -> P3
+    {"id": 202, "name": "BetaLine Branch", "routeNumber": "B1", "color": 0x445566, "hidden": False, "circularState": "NONE",
+     "routePlatformData": [{"platformId": 101}, {"platformId": 103}]},
+    # 3. Illegal acute turnout attempt (P2 -> P3 without turnback): MUST be unresolved!
+    {"id": 203, "name": "AcuteFail", "routeNumber": "", "color": 0xFF0000, "hidden": False, "circularState": "NONE",
+     "routePlatformData": [{"platformId": 102}, {"platformId": 103}]},
+    # 4. Crossover route (P1 -> P5 via diagonal crossover)
+    {"id": 204, "name": "AlphaLine Crossover", "routeNumber": "A2", "color": 0x112233, "hidden": True, "circularState": "NONE",
+     "routePlatformData": [{"platformId": 101}, {"platformId": 105}]},
+    # 5. Grade separation attempt (P1 at y=64 -> P_UP at y=76): MUST be unresolved!
+    {"id": 205, "name": "GradeSepFail", "routeNumber": "", "color": 0xFF0000, "hidden": False, "circularState": "NONE",
+     "routePlatformData": [{"platformId": 101}, {"platformId": 106}]},
+    # 6. One-way forward (P_OW1 -> P_OW2): MUST resolve
+    {"id": 206, "name": "OneWayFwd", "routeNumber": "", "color": 0x00FF00, "hidden": False, "circularState": "NONE",
+     "routePlatformData": [{"platformId": 107}, {"platformId": 108}]},
+    # 7. One-way reverse (P_OW2 -> P_OW1): MUST be unresolved!
+    {"id": 207, "name": "OneWayRevFail", "routeNumber": "", "color": 0xFF0000, "hidden": False, "circularState": "NONE",
+     "routePlatformData": [{"platformId": 108}, {"platformId": 107}]},
+    # 8. Turnback pocket route (P_TB1 -> P_TB2 via canTurnBack=True pocket): MUST resolve!
+    {"id": 208, "name": "TurnbackOK", "routeNumber": "", "color": 0x00AAFF, "hidden": False, "circularState": "NONE",
+     "routePlatformData": [{"platformId": 109}, {"platformId": 110}]},
+    # 9. Circular open-ended list (C1, C2, C3, CLOCKWISE): MUST append closing hop C3 -> C1 (3 hops total)
+    {"id": 209, "name": "LoopOpen", "routeNumber": "L1", "color": 0xAA00FF, "hidden": False, "circularState": "CLOCKWISE",
+     "routePlatformData": [{"platformId": 111}, {"platformId": 112}, {"platformId": 113}]},
+    # 10. Circular already-closed list (C1, C2, C3, C1, CLOCKWISE): MUST NOT emit bogus C1->C1 self-hop (3 hops total)
+    {"id": 210, "name": "LoopClosed", "routeNumber": "L2", "color": 0xAA00FF, "hidden": False, "circularState": "CLOCKWISE",
+     "routePlatformData": [{"platformId": 111}, {"platformId": 112}, {"platformId": 113}, {"platformId": 111}]},
+    # 11. Mixed route (1 valid precomputed hop + 1 stale hop falling back to estimated)
+    {"id": 211, "name": "MixedRoute", "routeNumber": "M1", "color": 0x999900, "hidden": False, "circularState": "NONE",
+     "routePlatformData": [{"platformId": 111}, {"platformId": 112}, {"platformId": 113}]},
+]
+
+depots = [
+    {
+        "id": 301, "name": "Alpha Depot", "color": 0x112233, "transportMode": "TRAIN",
+        "position1": pt(-50, 0, -5), "position2": pt(-15, 255, 5),
+        "routeIds": [201], "lastGeneratedStatus": "SUCCESSFUL",
+        "path": [
+            seg((20,64,0), (50,64,0), 0),
+            seg((50,64,0), (80,64,0), 0),
+            seg((80,64,0), (100,64,0), 102),
+        ],
+    },
+    {
+        "id": 302, "name": "Mixed Depot", "color": 0x999900, "transportMode": "TRAIN",
+        "position1": pt(-90, 0, 75), "position2": pt(-70, 255, 95),
+        "routeIds": [211], "lastGeneratedStatus": "SUCCESSFUL",
+        "path": [
+            # Hop 1 (C1 -> C2): valid physical segments
+            seg((10,64,80), (20,64,80), 0),
+            seg((20,64,80), (30,64,80), 112),
+            # Hop 2 (C2 -> C3): stale/missing rail segment -> must fall back to estimated!
+            seg((30,64,80), (999,64,999), 0),
+            seg((30,64,90), (20,64,90), 113),
+        ],
+    },
+]
+
+sidings = [
+    {
+        "id": 401, "name": "S1", "transportMode": "TRAIN",
+        "position1": pt(-40,64,0), "position2": pt(-20,64,0),
+        "railLength": 20.0, "maxVehicles": 2, "acceleration": 0.000001, "deceleration": 0.000001,
+        "vehicleCars": [{"length": 20}, {"length": 20}],
+        "pathSidingToMainRoute": [seg((-20,64,0), (0,64,0), 0), seg((0,64,0), (20,64,0), 101)],
+        "pathMainRouteToSiding": [seg((0,64,0), (-20,64,0), 0), seg((-20,64,0), (-40,64,0), 401)],
+    },
+]
+
+net = build_network_from_records(stations, platforms, rails, sidings, depots, routes)
+print(json.dumps(net))
+`;
+  const r = spawnSync('python3', ['-c', pyScript], { encoding: 'utf8' });
+  assert.equal(r.status, 0, `extract_network test script failed: ${r.stderr}`);
+  const net = JSON.parse(r.stdout);
+  assert.equal(net.schemaVersion, 1);
+
+  const byRouteName = new Map(net.routes.map((rt) => [rt.name, rt]));
+  const byEdgeId = new Map(net.edges.map((e) => [e.id, e]));
+
+  // 1. Precomputed main route
+  const rMain = byRouteName.get('AlphaLine Main');
+  assert.equal(rMain.pathSource, 'depot_precomputed');
+  assert.equal(rMain.hops.length, 1);
+  assert.equal(rMain.hops[0].source, 'depot_precomputed');
+  assert.equal(rMain.hops[0].steps.length, 3);
+
+  // 2. Estimated branch route + shared trunk edge
+  const rBranch = byRouteName.get('BetaLine Branch');
+  assert.equal(rBranch.pathSource, 'estimated');
+  assert.equal(rBranch.hops[0].source, 'estimated');
+  const sharedTrunk = byEdgeId.get('e:20,64,0~50,64,0');
+  assert.ok(sharedTrunk, 'shared trunk edge exists');
+  assert.ok(sharedTrunk.usedByRouteIds.includes(rMain.id), 'shared trunk records AlphaLine');
+  assert.ok(sharedTrunk.usedByRouteIds.includes(rBranch.id), 'shared trunk records BetaLine');
+
+  // 3. Turnout acute reversal prevented without canTurnBack
+  const rAcute = byRouteName.get('AcuteFail');
+  assert.equal(rAcute.pathSource, 'unresolved');
+  assert.equal(rAcute.hops[0].source, 'unresolved');
+
+  // 4. Crossover route (hidden=true preserved)
+  const rXover = byRouteName.get('AlphaLine Crossover');
+  assert.equal(rXover.hidden, true);
+  assert.equal(rXover.pathSource, 'estimated');
+  assert.ok(rXover.usedEdgeIds.includes('e:20,64,0~40,64,4'), 'crossover edge traversed');
+
+  // 5. Grade separation strictly isolated (same x/z, different y)
+  const rGrade = byRouteName.get('GradeSepFail');
+  assert.equal(rGrade.pathSource, 'unresolved');
+  assert.ok(net.nodes.some((n) => n.id === 'n:35,76,0'), 'upper viaduct node exists');
+  assert.ok(!net.nodes.some((n) => n.id === 'n:35,64,0'), 'no synthetic merge node created at y=64');
+
+  // 6 & 7. One-way rail (with reversed raw endpoints verifying canonical swap)
+  const owEdge = byEdgeId.get('e:20,64,30~50,64,30');
+  assert.equal(owEdge.allowUV, true, '20->50 allowed after canonical swap');
+  assert.equal(owEdge.allowVU, false, '50->20 blocked after canonical swap');
+  assert.equal(owEdge.speedUV, 80);
+  assert.equal(owEdge.speedVU, 0);
+  assert.equal(byRouteName.get('OneWayFwd').pathSource, 'estimated');
+  assert.equal(byRouteName.get('OneWayRevFail').pathSource, 'unresolved');
+
+  // 8. Turnback pocket rail
+  const rTb = byRouteName.get('TurnbackOK');
+  assert.equal(rTb.pathSource, 'estimated');
+  assert.ok(rTb.usedEdgeIds.includes('e:20,64,50~40,64,50'), 'turnback pocket edge used');
+
+  // 9 & 10. Circular routes (open vs already-closed)
+  const rLoopOpen = byRouteName.get('LoopOpen');
+  assert.equal(rLoopOpen.pathSource, 'estimated');
+  assert.equal(rLoopOpen.hops.length, 3, 'open circular list appends closing hop C3->C1');
+  assert.equal(rLoopOpen.hops[2].fromPlatformIndex, 2);
+  assert.equal(rLoopOpen.hops[2].toPlatformIndex, 0);
+
+  const rLoopClosed = byRouteName.get('LoopClosed');
+  assert.equal(rLoopClosed.pathSource, 'estimated');
+  assert.equal(rLoopClosed.hops.length, 3, 'already-closed circular list does not emit bogus self-hop');
+
+  // 11. Mixed route (hop 0 precomputed, hop 1 stale -> estimated)
+  const rMixed = byRouteName.get('MixedRoute');
+  assert.equal(rMixed.pathSource, 'mixed');
+  assert.equal(rMixed.hops[0].source, 'depot_precomputed');
+  assert.equal(rMixed.hops[1].source, 'estimated');
+
+  // 12. Siding pullOut / pullIn + unused orphan rail never guessed
+  assert.equal(net.sidings.length, 1);
+  assert.equal(net.sidings[0].pullOut.source, 'siding_precomputed');
+  assert.equal(net.sidings[0].pullIn.source, 'siding_precomputed');
+  const pullConn = byEdgeId.get('e:-20,64,0~0,64,0');
+  assert.deepEqual(pullConn.usedBySidingPullOutIds, [net.sidings[0].id]);
+  assert.deepEqual(pullConn.usedBySidingPullInIds, [net.sidings[0].id]);
+
+  const orphan = byEdgeId.get('e:0,64,120~50,64,120');
+  assert.deepEqual(orphan.usedByRouteIds, [], 'unused rail has empty usedByRouteIds');
+
+  // 13. SDK extractCompanyNetwork: usage vs ownership separation, shared tracks, hidden routes, no orphan guess
+  const alphaView = extractCompanyNetwork(net, {
+    routeMatch: 'AlphaLine',
+    includeHidden: true,
+    includeSidingPaths: true,
+  });
+  assert.equal(alphaView.serviceRoutes.length, 1);
+  assert.equal(alphaView.hiddenRoutes.length, 1);
+  assert.equal(alphaView.depots.length, 1);
+  assert.equal(alphaView.sidings.length, 1);
+  assert.ok(alphaView.sharedEdgeIds.includes('e:20,64,0~50,64,0'), 'shared trunk classified in sharedEdgeIds');
+  assert.ok(!alphaView.exclusiveUsedEdgeIds.includes('e:20,64,0~50,64,0'), 'shared trunk excluded from exclusiveUsedEdgeIds');
+  const sharedEntry = alphaView.sharedEdges.find((s) => s.edge.id === 'e:20,64,0~50,64,0');
+  assert.deepEqual(sharedEntry.otherRouteIds, [rBranch.id]);
+  assert.ok(alphaView.sidingPathEdgeIds.includes('e:-20,64,0~0,64,0'), 'siding pull-out/in edge tracked');
+  assert.ok(!alphaView.usedEdgeIds.includes('e:0,64,120~50,64,120'), 'unused orphan rail never attributed to company');
+});
+
+test('Worker /data/network.json: enforces auth boundary and serves R2 dataset without breaking overlay/live', async () => {
+  const secret = 'test-secret-0123456789abcdef0123456789abcdef';
+  const networkPayload = JSON.stringify({
+    schemaVersion: 1,
+    generatedAt: '2026-12-15T00:00:00Z',
+    nodes: [],
+    edges: [],
+    stations: [],
+    platforms: [],
+    sidings: [],
+    depots: [],
+    routes: [],
+  });
+  const overlayPayload = JSON.stringify({ stations: [], createStations: [], mtrRails: [], routes: [] });
+  const r2Store = new Map([
+    ['data/network.json', { body: networkPayload, contentType: 'application/json; charset=utf-8', etag: '"net-v1"' }],
+    ['data/overlay.json', { body: overlayPayload, contentType: 'application/json; charset=utf-8', etag: '"ov-v1"' }],
+  ]);
+
+  const env = {
+    AUTH_MODE: 'password',
+    SESSION_SECRET: secret,
+    MAP_PASSWORD: 'pw',
+    MAP_BUCKET: {
+      async get(key) {
+        const entry = r2Store.get(key);
+        if (!entry) return null;
+        return {
+          body: entry.body,
+          httpEtag: entry.etag,
+          httpMetadata: { contentType: entry.contentType },
+          size: Buffer.byteLength(entry.body),
+          writeHttpMetadata(headers) {
+            headers.set('Content-Type', entry.contentType);
+          },
+        };
+      },
+    },
+    ASSETS: {
+      async fetch() {
+        return new Response('asset', { status: 200 });
+      },
+    },
+  };
+
+  // Unauthenticated request to /data/network.json is rejected (401 on non-HTML / JSON path)
+  const unauthRes = await workerHandler.fetch(new Request('https://map.example.com/data/network.json'), env);
+  assert.ok(unauthRes.status === 401 || unauthRes.status === 302, `expected auth gate, got ${unauthRes.status}`);
+
+  // Authenticated request succeeds for /data/network.json and /data/overlay.json
+  const token = await signSession({ sub: 'u1', name: 'Tester', exp: Math.floor(Date.now() / 1000) + 600 }, secret);
+  const authHeaders = { Cookie: `rail_map_session=${token}` };
+
+  const netRes = await workerHandler.fetch(
+    new Request('https://map.example.com/data/network.json', { headers: authHeaders }),
+    env
+  );
+  assert.equal(netRes.status, 200);
+  assert.match(netRes.headers.get('Cache-Control') || '', /private/);
+  const parsed = await netRes.json();
+  assert.equal(parsed.schemaVersion, 1);
+
+  const ovRes = await workerHandler.fetch(
+    new Request('https://map.example.com/data/overlay.json', { headers: authHeaders }),
+    env
+  );
+  assert.equal(ovRes.status, 200);
+});
+
+test('R2 sync validation & SDK fetchNetwork for data/network.json', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rail-map-net-sync-'));
+  try {
+    fs.mkdirSync(path.join(tmpRoot, 'data'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRoot, 'tiles/0/0'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRoot, 'hm/0'), { recursive: true });
+    const manifest = { primaryExt: 'webp', availableExts: ['webp'], tileIndex: { '0': [0, 0] } };
+    fs.writeFileSync(path.join(tmpRoot, 'manifest.json'), JSON.stringify(manifest));
+    fs.writeFileSync(path.join(tmpRoot, 'tiles/0/0/0.webp'), Buffer.alloc(16));
+    fs.writeFileSync(path.join(tmpRoot, 'hm/0/0.bin'), Buffer.alloc(8192));
+    fs.writeFileSync(
+      path.join(tmpRoot, 'data/overlay.json'),
+      JSON.stringify({ stations: [], createStations: [], mtrRails: [], routes: [] })
+    );
+
+    // Without network.json: valid and not collected
+    assert.ok(validateDistDir(tmpRoot));
+    assert.ok(!collectManifestFiles(tmpRoot, manifest).some((f) => f.rel === 'data/network.json'));
+
+    // With malformed / invalid schemaVersion network.json: rejected
+    fs.writeFileSync(path.join(tmpRoot, 'data/network.json'), '{bad');
+    assert.throws(() => validateDistDir(tmpRoot), /malformed data\/network\.json/);
+    fs.writeFileSync(path.join(tmpRoot, 'data/network.json'), JSON.stringify({ schemaVersion: 99 }));
+    assert.throws(() => validateDistDir(tmpRoot), /unsupported schemaVersion/);
+    fs.writeFileSync(path.join(tmpRoot, 'data/network.json'), JSON.stringify({ schemaVersion: 1, nodes: [] }));
+    assert.throws(() => validateDistDir(tmpRoot), /missing required array "edges"/);
+
+    // With valid schemaVersion 1 network.json: accepted and collected
+    const validNet = {
+      schemaVersion: 1,
+      generatedAt: '2026-12-15T00:00:00Z',
+      nodes: [], edges: [], stations: [], platforms: [], sidings: [], depots: [], routes: [],
+    };
+    fs.writeFileSync(path.join(tmpRoot, 'data/network.json'), JSON.stringify(validNet));
+    assert.ok(validateDistDir(tmpRoot));
+    assert.ok(collectManifestFiles(tmpRoot, manifest).some((f) => f.rel === 'data/network.json'));
+
+    // Disappearance guard if previously published
+    const prevScope = { 'data/network.json': { hash: 'abc' } };
+    assert.throws(
+      () => checkMissingOptionalLayers(prevScope, new Set(['data/overlay.json']), ''),
+      /network topology dataset/
+    );
+    assert.doesNotThrow(
+      () => checkMissingOptionalLayers(prevScope, new Set(['data/overlay.json']), '', { allowMassDelete: true })
+    );
+
+    // SDK fetchNetwork validates schemaVersion and caches result
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return new Response(JSON.stringify(validNet), { status: 200 });
+    };
+    try {
+      const a = await fetchNetwork({ force: true });
+      const b = await fetchNetwork();
+      assert.equal(a?.schemaVersion, 1);
+      assert.equal(b, a, 'in-memory cache reused');
+      assert.equal(calls, 1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

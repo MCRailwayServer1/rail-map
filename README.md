@@ -27,8 +27,8 @@ Minecraft (Forge 1.20.1 / **MTR 4** / **Create** / **FTB Chunks**) ワールド�
   - 2D / 3D 両対応の縮尺バーとクリックで北上に戻るコンパス。
 - **プライベート配信（Cloudflare Workers + R2）**
   - Discord OAuth2（ギルド／ロール制限対応）、共有パスワード、または Cloudflare Access（`AUTH_MODE="none"`）に対応。
-- **鉄道各社向け静的サイトホスティング & 運行 API SDK（`/sites/<company>/`・`/sdk/live.js`）**
-  - 同じ認証境界・同一オリジン上で各社の静的サイト（Astro / 素の HTML 等）を R2 から配信でき、共通クライアント SDK（`/sdk/live.js`）で運行状況・発車標・マップディープリンクを簡単に連動可能（詳細は [docs/company-sites-api.md](./docs/company-sites-api.md)）。
+- **鉄道各社向け静的サイトホスティング & 運行・配線 API SDK（`/sites/<company>/`・`/sdk/live.js`・`/data/network.json`）**
+  - 同じ認証境界・同一オリジン上で各社の静的サイト（Astro / 素の HTML 等）を R2 から配信でき、共通クライアント SDK（`/sdk/live.js`）で運行状況・発車標・マップディープリンク・物理配線グラフ＆系統別走行経路（`/data/network.json`）を簡単に連動可能（詳細は [docs/company-sites-api.md](./docs/company-sites-api.md)・[docs/network-api.md](./docs/network-api.md)）。
 
 ---
 

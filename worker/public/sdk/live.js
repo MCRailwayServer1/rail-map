@@ -6,13 +6,15 @@
  *   import { startLivePolling, summarizeLines, getStationDepartures, buildMapUrl } from '/sdk/live.js';
  */
 
-export const SDK_VERSION = '1.1.0';
+export const SDK_VERSION = '1.2.0';
 export const SDK_MAJOR = 1;
 const LIVE_STALE_MS = 95_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 8_000;
 
 let cachedOverlay = null;
 let inflightOverlay = null;
+let cachedNetwork = null;
+let inflightNetwork = null;
 
 function createTimeoutController(timeoutMs, parentSignal) {
   const ctrl = new AbortController();
@@ -122,6 +124,192 @@ export async function fetchOverlay(opts = {}) {
     inflightOverlay = req;
   }
   return inflightOverlay;
+}
+
+/**
+ * Fetch `/data/network.json` (MTR 4 physical rail graph, platforms, sidings, depots, routes).
+ * Cached in-memory per page load unless `{ force: true }` is passed.
+ */
+export async function fetchNetwork(opts = {}) {
+  const { force = false, url = '/data/network.json', timeoutMs = 15_000, signal = null } = opts;
+  if (cachedNetwork && !force) return cachedNetwork;
+  if (!inflightNetwork || force) {
+    const tc = createTimeoutController(timeoutMs, signal);
+    const req = fetch(url, { cache: force ? 'no-cache' : 'default', signal: tc.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (
+          data &&
+          data.schemaVersion === 1 &&
+          Array.isArray(data.nodes) &&
+          Array.isArray(data.edges) &&
+          Array.isArray(data.routes)
+        ) {
+          cachedNetwork = data;
+          return data;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        tc.cleanup();
+        if (inflightNetwork === req) inflightNetwork = null;
+      });
+    inflightNetwork = req;
+  }
+  return inflightNetwork;
+}
+
+/**
+ * Extract a company-scoped usage view from `/data/network.json`.
+ *
+ * Strictly distinguishes **usage** (tracks traversed by matched routes/sidings) from
+ * **ownership** (which MTR 4 does not store natively):
+ * - `exclusiveUsedEdgeIds`: edges used only by the matched company's routes/sidings (NOT legal ownership)
+ * - `sharedEdgeIds` / `sharedEdges`: edges also traversed by other (non-matched) routes
+ * - Unused or unrelated tracks are NEVER guessed or attributed.
+ *
+ * @param {object|null} network - `/data/network.json` payload
+ * @param {string|RegExp|string[]|Function|{routeMatch?: any, depotMatch?: any, includeHidden?: boolean, includeSidingPaths?: boolean}} filter
+ */
+export function extractCompanyNetwork(network, filter, opts = {}) {
+  const empty = {
+    routes: [],
+    serviceRoutes: [],
+    hiddenRoutes: [],
+    depots: [],
+    sidings: [],
+    platforms: [],
+    stations: [],
+    nodes: [],
+    usedEdgeIds: [],
+    exclusiveUsedEdgeIds: [],
+    sharedEdgeIds: [],
+    sidingPathEdgeIds: [],
+    usedEdges: [],
+    sharedEdges: [],
+  };
+  if (!network || !Array.isArray(network.routes) || !Array.isArray(network.edges)) return empty;
+
+  const isObjFilter =
+    filter && typeof filter === 'object' && !(filter instanceof RegExp) && !Array.isArray(filter);
+  const routeFilter = isObjFilter ? filter.routeMatch : filter;
+  const depotFilter = isObjFilter ? filter.depotMatch : null;
+  const includeHidden = isObjFilter && typeof filter.includeHidden === 'boolean'
+    ? filter.includeHidden
+    : (opts.includeHidden ?? true);
+  const includeSidingPaths = isObjFilter && typeof filter.includeSidingPaths === 'boolean'
+    ? filter.includeSidingPaths
+    : (opts.includeSidingPaths ?? true);
+
+  const matchRoute = makeRouteMatcher(routeFilter);
+  const matchDepot = depotFilter ? makeRouteMatcher(depotFilter) : null;
+
+  const routes = [];
+  const serviceRoutes = [];
+  const hiddenRoutes = [];
+  const matchedRouteIds = new Set();
+  const matchedDepotIds = new Set();
+  const matchedPlatformIds = new Set();
+  const routeUsedEdgeIds = new Set();
+
+  for (const rt of network.routes) {
+    if (!includeHidden && rt.hidden) continue;
+    if (!matchRoute(rt)) continue;
+    routes.push(rt);
+    matchedRouteIds.add(rt.id);
+    if (rt.hidden) hiddenRoutes.push(rt);
+    else serviceRoutes.push(rt);
+    for (const did of (rt.depotIds || [])) matchedDepotIds.add(did);
+    for (const pf of (rt.platforms || [])) {
+      if (pf?.platformId) matchedPlatformIds.add(pf.platformId);
+    }
+    for (const eid of (rt.usedEdgeIds || [])) routeUsedEdgeIds.add(eid);
+  }
+
+  const depots = [];
+  for (const dep of (network.depots || [])) {
+    if (matchedDepotIds.has(dep.id) || (matchDepot && matchDepot(dep))) {
+      depots.push(dep);
+      matchedDepotIds.add(dep.id);
+    }
+  }
+
+  const sidings = [];
+  const sidingPathEdgeSet = new Set();
+  for (const sd of (network.sidings || [])) {
+    if (sd.depotId && matchedDepotIds.has(sd.depotId)) {
+      sidings.push(sd);
+      if (includeSidingPaths) {
+        if (sd.edgeId) sidingPathEdgeSet.add(sd.edgeId);
+        for (const stp of (sd.pullOut?.steps || [])) {
+          if (stp?.edgeId) sidingPathEdgeSet.add(stp.edgeId);
+        }
+        for (const stp of (sd.pullIn?.steps || [])) {
+          if (stp?.edgeId) sidingPathEdgeSet.add(stp.edgeId);
+        }
+      }
+    }
+  }
+
+  const allUsedEdgeSet = new Set(routeUsedEdgeIds);
+  for (const eid of sidingPathEdgeSet) allUsedEdgeSet.add(eid);
+
+  const usedEdges = [];
+  const usedEdgeIds = [];
+  const exclusiveUsedEdgeIds = [];
+  const sharedEdgeIds = [];
+  const sharedEdges = [];
+  const usedNodeIds = new Set();
+
+  for (const edge of network.edges) {
+    if (!allUsedEdgeSet.has(edge.id)) continue;
+    usedEdges.push(edge);
+    usedEdgeIds.push(edge.id);
+    if (edge.u) usedNodeIds.add(edge.u);
+    if (edge.v) usedNodeIds.add(edge.v);
+
+    const routeUsers = Array.isArray(edge.usedByRouteIds) ? edge.usedByRouteIds : [];
+    const companyRouteIds = routeUsers.filter((rid) => matchedRouteIds.has(rid));
+    const otherRouteIds = routeUsers.filter((rid) => !matchedRouteIds.has(rid));
+
+    if (otherRouteIds.length > 0) {
+      sharedEdgeIds.push(edge.id);
+      sharedEdges.push({ edge, companyRouteIds, otherRouteIds });
+    } else {
+      exclusiveUsedEdgeIds.push(edge.id);
+    }
+  }
+
+  const platforms = [];
+  const matchedStationIds = new Set();
+  for (const pf of (network.platforms || [])) {
+    if (!matchedPlatformIds.has(pf.id)) continue;
+    platforms.push(pf);
+    if (pf.stationId) matchedStationIds.add(pf.stationId);
+    if (pf.u) usedNodeIds.add(pf.u);
+    if (pf.v) usedNodeIds.add(pf.v);
+  }
+
+  const stations = (network.stations || []).filter((st) => matchedStationIds.has(st.id));
+  const nodes = (network.nodes || []).filter((nd) => usedNodeIds.has(nd.id));
+
+  return {
+    routes,
+    serviceRoutes,
+    hiddenRoutes,
+    depots,
+    sidings,
+    platforms,
+    stations,
+    nodes,
+    usedEdgeIds,
+    exclusiveUsedEdgeIds,
+    sharedEdgeIds,
+    sidingPathEdgeIds: Array.from(sidingPathEdgeSet),
+    usedEdges,
+    sharedEdges,
+  };
 }
 
 /**
