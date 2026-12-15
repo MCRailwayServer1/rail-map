@@ -84,16 +84,74 @@ export function buildThroughIndex(routes, throughLinks) {
   return out;
 }
 
+/**
+ * Verify that live MTR4 schedule data (`rLive`) is structurally compatible with static route `rt`.
+ * Rejects stale/edited routes where:
+ *   - live `durations` has fewer hops than static `stops.length - 1`
+ *   - live `stationIds` (when provided) differs in length or order from static non-null station hex IDs
+ *   - live `platformNames` (when provided) differs from static platform names
+ * Note: MTR4 may append extra inter-route depot transition durations after the route's own hops,
+ * so `durations.length >= expectedHops` is valid when stationIds match.
+ */
+export function validateLiveRouteCompatibility(rt, rLive) {
+  const stops = rt?.stops;
+  if (!Array.isArray(stops) || stops.length < 2) {
+    return { ok: false, reason: 'no_static_stops', nHops: 0 };
+  }
+  const expectedHops = stops.length - 1;
+  const durs = rLive?.durations || rLive?.d || [];
+  if (!Array.isArray(durs) || durs.length < expectedHops) {
+    return { ok: false, reason: 'duration_count_mismatch', nHops: 0 };
+  }
+
+  const liveSids = Array.isArray(rLive?.stationIds)
+    ? rLive.stationIds
+    : (Array.isArray(rLive?.s) ? rLive.s : null);
+  const staticSids = Array.isArray(rt?._stationHexIds) ? rt._stationHexIds : null;
+  if (liveSids && staticSids && staticSids.length > 0) {
+    if (liveSids.length !== staticSids.length) {
+      return { ok: false, reason: 'station_count_mismatch', nHops: 0 };
+    }
+    for (let i = 0; i < staticSids.length; i++) {
+      if (liveSids[i] !== staticSids[i]) {
+        return { ok: false, reason: 'station_sequence_mismatch', nHops: 0 };
+      }
+    }
+  }
+
+  const livePfs = Array.isArray(rLive?.platformNames) ? rLive.platformNames : null;
+  const staticPfs = Array.isArray(rt?._platformNames) ? rt._platformNames : null;
+  if (livePfs && staticPfs && livePfs.length === staticPfs.length && staticPfs.length > 0) {
+    for (let i = 0; i < staticPfs.length; i++) {
+      if (livePfs[i] && staticPfs[i] && livePfs[i] !== staticPfs[i]) {
+        return { ok: false, reason: 'platform_mismatch', nHops: 0 };
+      }
+    }
+  }
+
+  return { ok: true, reason: 'ok', nHops: expectedHops };
+}
+
 /** Precompute cumulative stop offsets and sorted departure lists on a liveSnapshot. */
 export function prepareLiveSchedules(snapshot, routeById) {
   if (!snapshot || !snapshot.routes) return;
   for (const [rid, rLive] of Object.entries(snapshot.routes)) {
     const rt = routeById.get(rid);
     if (!rt || !rt.stops) continue;
+    const compat = validateLiveRouteCompatibility(rt, rLive);
+    if (!compat.ok) {
+      rLive._incompatible = true;
+      rLive._incompatibleReason = compat.reason;
+      rLive._nHops = 0;
+      rLive._totalDur = 0;
+      rLive._depList = [];
+      continue;
+    }
+    rLive._incompatible = false;
+    rLive._incompatibleReason = '';
     const durs = rLive.durations || [];
     const dwells = rLive.dwells || [];
-    const nHops = Math.min(rt.stops.length - 1, durs.length);
-    if (nHops <= 0) continue;
+    const nHops = compat.nHops;
     let totalDur = 0;
     const stopArrOff = new Float64Array(rt.stops.length);
     const stopDepOff = new Float64Array(rt.stops.length);
@@ -138,11 +196,11 @@ export function getRouteTiming(rt, liveSnapshot = null) {
   if (!rt) return null;
   if (rt.id && liveSnapshot?.ok) {
     const tm = liveSnapshot.timings?.[rt.id];
-    if (tm && Array.isArray(tm.d) && tm.d.length > 0) {
+    if (tm && Array.isArray(tm.d) && tm.d.length > 0 && validateLiveRouteCompatibility(rt, tm).ok) {
       return { d: tm.d, w: (Array.isArray(tm.w) && tm.w.length > 0) ? tm.w : (rt.dwells || []), source: 'live' };
     }
     const lr = liveSnapshot.routes?.[rt.id];
-    if (lr && Array.isArray(lr.durations) && lr.durations.length > 0) {
+    if (lr && !lr._incompatible && Array.isArray(lr.durations) && lr.durations.length > 0 && validateLiveRouteCompatibility(rt, lr).ok) {
       return { d: lr.durations, w: (Array.isArray(lr.dwells) && lr.dwells.length > 0) ? lr.dwells : (rt.dwells || []), source: 'live' };
     }
   }

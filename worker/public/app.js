@@ -10,8 +10,16 @@
 import {
   DEFAULT_LIVE_STALE_MS,
   computeLiveSnapshotAnchor,
+  deriveTrainStateAtDist,
+  inferTrainServiceType,
+  makeLiveTrainUid,
   TrainVisualSmoother,
-} from './routing/live-sync.js?v=2';
+} from './routing/live-sync.js?v=3';
+import {
+  buildPiecewiseKinematicsProfile,
+  buildRouteTrackFromNetwork,
+  evalPiecewiseKinematics,
+} from './routing/network-track.js?v=1';
 import { RailMap3D } from './view3d.js?v=38';
 import {
   prepareLiveSchedules,
@@ -23,7 +31,7 @@ import {
   findMultiRouteCandidates as findMultiRouteCandidatesCore,
   evaluateCandidateRealtime as evaluateCandidateRealtimeCore,
   findMultiRealtimeCandidates as findMultiRealtimeCandidatesCore,
-} from './routing/transit.js?v=1';
+} from './routing/transit.js?v=2';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
@@ -91,6 +99,7 @@ function getMaxCacheTiles() {
 // Viewer state
 let manifest = null;
 let overlay = null;
+let networkData = null;
 let view3d = null;
 const tileSets = new Map();
 const tileCache = new Map();
@@ -624,12 +633,54 @@ function buildSpatialIndexes() {
   }
 
   // Precompute routeId lookup + continuous route arc-length & elevation table aligned to exact platform midpoints!
+  // Prefer verified `/data/network.json` physical routes + per-edge speed limits as single source of truth (B-01/B-02),
+  // falling back cleanly to overlay.json geometry only if network.json is unavailable.
+  const netEdgeById = new Map();
+  const netPlatformById = new Map();
+  const netRouteById = new Map();
+  if (networkData && networkData.schemaVersion === 1 && Array.isArray(networkData.edges) && Array.isArray(networkData.routes)) {
+    for (const e of networkData.edges) netEdgeById.set(e.id, e);
+    for (const p of (networkData.platforms || [])) netPlatformById.set(p.id, p);
+    for (const nr of networkData.routes) netRouteById.set(nr.id, nr);
+  }
+
   routeById.clear();
   for (const rt of (overlay.routes || [])) {
     if (!rt.id) continue;
     const stops = rt.stops || [];
+    if (stops.length < 2) continue;
+
+    // Build static non-null station hex IDs & platform names for B-06 static-vs-live verification
+    const ovStationHexIds = [];
+    const ovPlatformNames = [];
+    for (let k = 0; k < stops.length; k++) {
+      const sid = stops[k].sid;
+      if (sid != null && mtrStations[sid]?.hexId) {
+        ovStationHexIds.push(mtrStations[sid].hexId);
+        ovPlatformNames.push(String(stops[k].pf || ''));
+      }
+    }
+
+    const netRt = netRouteById.get(rt.id);
+    const netTrack = netRt ? buildRouteTrackFromNetwork(netRt, netEdgeById, netPlatformById) : null;
+    if (netTrack && netTrack.stopDists.length === stops.length) {
+      rt._fullPts = netTrack.fullPts;
+      rt._fullCum = netTrack.fullCum;
+      rt._fullYs = netTrack.fullYs;
+      rt._stopDists = netTrack.stopDists;
+      rt._totalArc = netTrack.totalArc;
+      rt._hopResolved = netTrack.hopResolved;
+      rt._hopSegments = netTrack.hopSegments;
+      rt._stationHexIds = netTrack.stationHexIds.length > 0 ? netTrack.stationHexIds : ovStationHexIds;
+      rt._platformNames = netTrack.platformNames.length > 0 ? netTrack.platformNames : ovPlatformNames;
+      rt._pathSource = 'network';
+      rt._title = routeTitleAndSub(rt).title;
+      routeById.set(rt.id, rt);
+      continue;
+    }
+
     const pts = rt.pts || [];
-    if (pts.length < 2 || stops.length < 2) continue;
+    if (pts.length < 2) continue;
 
     const fullCum = new Float64Array(pts.length);
     let cAcc = 0;
@@ -675,6 +726,11 @@ function buildSpatialIndexes() {
     rt._fullYs = fullYs;
     rt._stopDists = stopDists;
     rt._totalArc = cAcc;
+    rt._hopResolved = new Array(stops.length - 1).fill(true);
+    rt._hopSegments = null;
+    rt._stationHexIds = ovStationHexIds;
+    rt._platformNames = ovPlatformNames;
+    rt._pathSource = 'overlay';
     rt._title = routeTitleAndSub(rt).title;
     routeById.set(rt.id, rt);
   }
@@ -735,6 +791,26 @@ function isLiveFresh(nowPerf = performance.now()) {
 
 function precomputeLiveSchedule(snapshot) {
   prepareLiveSchedules(snapshot, routeById);
+  if (!snapshot || !snapshot.routes) return;
+  for (const [rid, rLive] of Object.entries(snapshot.routes)) {
+    if (rLive._incompatible) continue;
+    const rt = routeById.get(rid);
+    if (!rt || !rt._hopSegments) continue;
+    const durs = rLive.durations || [];
+    const nHops = rLive._nHops || 0;
+    const accel = Number(rt.accel || 1.0);
+    const decel = Number(rt.decel || 1.3);
+    const profiles = new Array(nHops);
+    for (let k = 0; k < nHops; k++) {
+      const segs = rt._hopSegments[k];
+      if (Array.isArray(segs) && segs.length > 0) {
+        profiles[k] = buildPiecewiseKinematicsProfile(segs, Math.max(1, durs[k]) / 1000, accel, decel);
+      } else {
+        profiles[k] = null;
+      }
+    }
+    rLive._hopProfiles = profiles;
+  }
 }
 
 function computeLiveTrains(nowPerf = performance.now()) {
@@ -744,15 +820,17 @@ function computeLiveTrains(nowPerf = performance.now()) {
   }
   const dtSinceFetch = liveBaseOffsetMs + Math.max(0, nowPerf - liveFetchedPerf);
   const out = [];
+  const uidSeen = new Map();
   trainVisualSmoother.beginFrame();
 
   for (const [rid, rLive] of Object.entries(liveSnapshot.routes)) {
+    if (rLive._incompatible) continue;
     const rt = routeById.get(rid);
     if (!rt || !rt._fullPts || rt._fullPts.length < 2) continue;
     const stops = rt.stops;
     const durs = rLive.durations || [];
     const dwells = rLive.dwells || [];
-    const nHops = rLive._nHops || Math.min(stops.length - 1, durs.length);
+    const nHops = rLive._nHops || 0;
     if (nHops <= 0) continue;
 
     const totalDur = rLive._totalDur ?? 0;
@@ -765,6 +843,8 @@ function computeLiveTrains(nowPerf = performance.now()) {
     const destName = (stops[stops.length - 1]?.name || '').split('|')[0];
     const stopArrOff = rLive._stopArrOff || new Float64Array(stops.length);
     const stopDepOff = rLive._stopDepOff || new Float64Array(stops.length);
+    const hopProfiles = rLive._hopProfiles || null;
+    const hopResolved = rt._hopResolved || null;
 
     const depGroups = rLive.departures || [];
     for (let gi = 0; gi < depGroups.length; gi++) {
@@ -775,8 +855,8 @@ function computeLiveTrains(nowPerf = performance.now()) {
         const elapsed = dtSinceFetch - (rel + dev);
         if (elapsed < -dwell0 || elapsed > totalDur) continue;
 
-        const uid = `${rid}:${Math.round(((liveSnapshot.serverTime || 0) + rel) / 30000)}`;
-        let centerDist = 0;
+        const uid = makeLiveTrainUid(rid, liveSnapshot.serverTime, rel, uidSeen);
+        let rawCenterDist = 0;
         let stopped = false;
         let speedKmh = 0;
         let phase = 'stopped';
@@ -785,9 +865,10 @@ function computeLiveTrains(nowPerf = performance.now()) {
         let atStopName = '';
         let nextStopName = (stops[1]?.name || '').split('|')[0];
         let etaSec = 0;
+        let skipUnresolvedHop = false;
 
         if (elapsed < 0) {
-          centerDist = rt._stopDists[0];
+          rawCenterDist = rt._stopDists[0];
           stopped = true;
           curStopIdx = 0;
           atStopName = (stops[0].name || '').split('|')[0];
@@ -797,11 +878,18 @@ function computeLiveTrains(nowPerf = performance.now()) {
           for (let k = 0; k < nHops; k++) {
             const hopDur = Math.max(1, durs[k]);
             if (rem < hopDur) {
+              if (hopResolved && hopResolved[k] === false) {
+                skipUnresolvedHop = true;
+                break;
+              }
               const d0 = rt._stopDists[k];
               const d1 = rt._stopDists[k + 1];
               const hopDist = Math.max(0, d1 - d0);
-              const kin = evalTrapezoidKinematics(hopDist, hopDur / 1000, accel, decel, rem / 1000);
-              centerDist = d0 + kin.dist;
+              const prof = hopProfiles?.[k];
+              const kin = prof
+                ? evalPiecewiseKinematics(prof, rem / 1000)
+                : evalTrapezoidKinematics(hopDist, hopDur / 1000, accel, decel, rem / 1000);
+              rawCenterDist = d0 + kin.dist;
               speedKmh = Math.round(kin.speedMps * 3.6);
               phase = kin.phase;
               stopped = false;
@@ -814,7 +902,7 @@ function computeLiveTrains(nowPerf = performance.now()) {
             rem -= hopDur;
             const dw = dwells[k + 1] || 0;
             if (rem <= dw || k === nHops - 1) {
-              centerDist = rt._stopDists[k + 1];
+              rawCenterDist = rt._stopDists[k + 1];
               stopped = true;
               curStopIdx = k + 1;
               atStopName = (stops[k + 1]?.name || '').split('|')[0];
@@ -826,7 +914,17 @@ function computeLiveTrains(nowPerf = performance.now()) {
           }
         }
 
-        centerDist = trainVisualSmoother.step(uid, centerDist, nowPerf, rt._totalArc);
+        if (skipUnresolvedHop) continue;
+
+        const centerDist = trainVisualSmoother.step(uid, rawCenterDist, nowPerf, rt._totalArc);
+        const synced = deriveTrainStateAtDist(
+          rt,
+          centerDist,
+          { rawCenterDist, stopped, speedKmh, phase, curStopIdx, hopFrac, atStopName, nextStopName, etaSec },
+          durs,
+          dwells,
+          nHops
+        );
         const headPos = sampleRouteAtDist(rt, centerDist);
         // Build articulated per-car segments centered strictly on centerDist (exact platform center when stopped!)
         const carSegs = [];
@@ -854,17 +952,17 @@ function computeLiveTrains(nowPerf = performance.now()) {
           carLen,
           carSegs,
           x: headPos.x, y: headPos.y, z: headPos.z, angle: headPos.angle,
-          stopped,
-          speedKmh,
-          phase,
-          curStopIdx,
-          hopFrac,
+          stopped: synced.stopped,
+          speedKmh: synced.speedKmh,
+          phase: synced.phase,
+          curStopIdx: synced.curStopIdx,
+          hopFrac: synced.hopFrac,
           elapsed,
           stopArrOff,
           stopDepOff,
-          atStopName,
-          nextStopName,
-          etaSec,
+          atStopName: synced.atStopName,
+          nextStopName: synced.nextStopName,
+          etaSec: synced.etaSec,
           devSec: Math.round(dev / 1000),
         });
       }
@@ -879,6 +977,7 @@ function getStationLiveArrivals(stationId, limit = 6) {
   const dtSinceFetch = liveBaseOffsetMs + Math.max(0, performance.now() - liveFetchedPerf);
   const hits = [];
   for (const [rid, rLive] of Object.entries(liveSnapshot.routes)) {
+    if (rLive._incompatible) continue;
     const rt = routeById.get(rid);
     if (!rt) continue;
     const stops = rt.stops || [];
@@ -1994,18 +2093,6 @@ function openPanel(tabName) {
     renderTrainTab();
     ensureTrainUiTimer();
   }
-}
-
-function inferTrainServiceType(rt) {
-  const s = `${rt.name || ''} ${rt.number || ''}`;
-  if (rt.mode === 1) return { label: 'ロープウェイ', bg: '#f59e0b' };
-  if (rt.mode === 2) return { label: '航路', bg: '#2dd4bf' };
-  if (/新幹線|express|astral/i.test(s)) return { label: '新幹線 / 特急', bg: '#f43f5e' };
-  if (/特急|limited/i.test(s)) return { label: '特急', bg: '#ef4444' };
-  if (/急行/.test(s)) return { label: '急行', bg: '#f97316' };
-  if (/快速|rapid/i.test(s)) return { label: '快速', bg: '#3b82f6' };
-  if (/普通|各停|local/i.test(s)) return { label: '普通', bg: '#22c55e' };
-  return { label: '列車', bg: rt.color || '#38bdf8' };
 }
 
 function selectLiveTrain(tr, panTo = false) {
@@ -4516,14 +4603,25 @@ async function bootstrap() {
   resize();
   window.addEventListener('resize', resize);
 
-  const [mRes, oRes, supportsJxl] = await Promise.all([
+  const [mRes, oRes, nRes, supportsJxl] = await Promise.all([
     fetch('/manifest.json'),
     fetch('/data/overlay.json'),
+    fetch('/data/network.json').catch(() => null),
     detectJxlSupport(),
   ]);
   if (mRes.status === 401 || oRes.status === 401) { location.href = '/auth/login'; return; }
   manifest = await mRes.json();
   overlay = await oRes.json();
+  if (nRes && nRes.ok) {
+    try {
+      const parsedNet = await nRes.json();
+      if (parsedNet?.schemaVersion === 1 && Array.isArray(parsedNet.edges) && Array.isArray(parsedNet.routes)) {
+        networkData = parsedNet;
+      }
+    } catch {
+      networkData = null;
+    }
+  }
 
   const availableExts = Array.isArray(manifest.availableExts) && manifest.availableExts.length
     ? manifest.availableExts

@@ -88,9 +88,11 @@ export function cleanRouteName(rawName) {
 export function inferServiceLabel(rawName) {
   const s = String(rawName || '');
   if (s.includes('新幹線')) return '新幹線';
-  if (s.includes('特快')) return '特快';
+  if (s.includes('特別快速') || s.includes('特快')) return '特快';
   if (s.includes('特急')) return '特急';
   if (s.includes('区快') || s.includes('区間快速')) return '区間快速';
+  if (s.includes('通勤快速')) return '通勤快速';
+  if (s.includes('準急')) return '準急';
   if (s.includes('快速')) return '快速';
   if (s.includes('急行')) return '急行';
   if (s.includes('内回り')) return '内回り';

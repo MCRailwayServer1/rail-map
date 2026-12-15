@@ -49,11 +49,14 @@ async function getRoutesMeta() {
   for (const r of sr?.data?.routes || []) {
     if (r.hidden) continue;
     const durations = Array.isArray(r.durations) ? r.durations : [];
-    const dwells = Array.isArray(r.stations) ? r.stations.map((s) => Number(s.dwellTime || 0)) : [];
+    const stations = Array.isArray(r.stations) ? r.stations : [];
+    const dwells = stations.map((s) => Number(s.dwellTime || 0));
+    const stationIds = stations.map((s) => String(s.id || ''));
+    const platformNames = stations.map((s) => String(s.name || ''));
     let totalDur = 0;
     for (const d of durations) totalDur += d;
     for (let i = 1; i < dwells.length; i++) totalDur += dwells[i];
-    map.set(r.id, { durations, dwells, totalDur });
+    map.set(r.id, { durations, dwells, stationIds, platformNames, totalDur });
   }
   cachedRoutesMeta = map;
   cachedRoutesMetaAt = now;
@@ -103,6 +106,8 @@ export async function buildLiveMtrSnapshot() {
       routesOut[rDep.id] = {
         durations: meta.durations,
         dwells: meta.dwells,
+        stationIds: meta.stationIds,
+        platformNames: meta.platformNames,
         departures: groups,
       };
     }
@@ -119,7 +124,7 @@ export async function buildLiveMtrSnapshot() {
   const timings = {};
   for (const [rid, meta] of routesMeta.entries()) {
     if (meta.durations.length > 0) {
-      timings[rid] = { d: meta.durations, w: meta.dwells };
+      timings[rid] = { d: meta.durations, w: meta.dwells, s: meta.stationIds };
     }
   }
 

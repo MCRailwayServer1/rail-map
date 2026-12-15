@@ -27,9 +27,17 @@ import { RailMap3D } from '../worker/public/view3d.js';
 import {
   DEFAULT_LIVE_STALE_MS,
   computeLiveSnapshotAnchor,
+  deriveTrainStateAtDist,
   evaluateLiveFreshness,
+  inferTrainServiceType,
+  makeLiveTrainUid,
   TrainVisualSmoother,
 } from '../worker/public/routing/live-sync.js';
+import {
+  buildPiecewiseKinematicsProfile,
+  buildRouteTrackFromNetwork,
+  evalPiecewiseKinematics,
+} from '../worker/public/routing/network-track.js';
 import {
   checkSiteMassDelete,
   companyMetaKey,
@@ -62,7 +70,9 @@ import {
   findMultiRouteCandidates,
   findRealtimeTransferPath,
   findRouteTransferPath,
+  getRouteTiming,
   prepareLiveSchedules,
+  validateLiveRouteCompatibility,
 } from '../worker/public/routing/transit.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1052,7 +1062,7 @@ test('Live clock sync & anti-rewind train smoother (live-sync.js + /api/live X-S
   );
   assert.equal(aOlder.action, 'ignore');
 
-  // 3. TrainVisualSmoother: zero lag in steady cruise, smooth forward catch-up, NEVER rewinds on delay spike
+  // 3. TrainVisualSmoother: zero lag in steady cruise, smooth convergence in BOTH directions (B-03 accuracy-first)
   const sm = new TrainVisualSmoother();
   const uid = 'r1:100';
   let t = 1000;
@@ -1065,37 +1075,34 @@ test('Live clock sync & anti-rewind train smoother (live-sync.js + /api/live X-S
   assert.equal(sm.step(uid, 101, t, 1000), 101);
   sm.endFrame();
 
-  // Delay spike on next snapshot: rawDist suddenly drops backward by 25m (101 -> 76)
+  // Medium delay correction (-25m, within maxSnapDelta=40): eases smoothly rather than 1-frame teleport, and converges to true raw
   t += 50;
   sm.beginFrame();
   const afterDelay = sm.step(uid, 76, t, 1000);
   sm.endFrame();
-  assert.ok(afterDelay >= 101 - 1e-6, `train must NOT rewind backward on delay spike (got ${afterDelay})`);
+  assert.ok(afterDelay > 95 && afterDelay < 101, `small backward shift eases gently without instant teleport (got ${afterDelay})`);
 
-  // Subsequent normal forward motion (76 -> 120 over 2.2s): rendered position stays monotonic >= prev and smoothly converges
-  let prevPos = afterDelay;
+  // Subsequent normal forward motion (76 -> 136 over 3.0s): converges cleanly back to true raw position
   let raw = 76;
+  let lastPos = afterDelay;
   for (let i = 0; i < 60; i++) {
     t += 50;
     raw += 1.0; // +20 m/s
     sm.beginFrame();
-    const pos = sm.step(uid, raw, t, 1000);
+    lastPos = sm.step(uid, raw, t, 1000);
     sm.endFrame();
-    assert.ok(pos >= prevPos - 1e-6, `monotonic forward motion violated at step ${i}: ${pos} < ${prevPos}`);
-    prevPos = pos;
   }
-  // Once real train catches up, offset decays back to ~0 (within 0.5m of raw)
-  assert.ok(Math.abs(prevPos - raw) < 0.5, `expected convergence back to raw=${raw}, got ${prevPos}`);
+  assert.ok(Math.abs(lastPos - raw) < 0.5, `expected convergence back to raw=${raw}, got ${lastPos}`);
 
-  // Forward jump (+30m on snapshot refresh): absorbs smoothly without 1-frame teleport
-  const beforeJump = prevPos;
+  // Forward jump (+30m, within maxSnapDelta=40): absorbs smoothly without 1-frame teleport
+  const beforeJump = lastPos;
   t += 50;
   sm.beginFrame();
   const firstStepFwd = sm.step(uid, raw + 30, t, 1000);
   sm.endFrame();
   assert.ok(firstStepFwd < beforeJump + 5, `must ease forward jump instead of teleporting (jumped ${firstStepFwd - beforeJump}m)`);
 
-  // Huge discontinuity (>180m) snaps cleanly
+  // Large discontinuity (>40m, e.g. 50m jump or loop wrap): snaps immediately to preserve spacing & ordering
   t += 50;
   sm.beginFrame();
   assert.equal(sm.step(uid, 600, t, 1000), 600);
@@ -2170,4 +2177,183 @@ test('N-05: LIVE snapshot freshness parity (expired age preserved, boundary, fut
   });
   stop();
   assert.deepEqual(updates, ['ok', 'offline', 'ok'], 'tick 0=ok, tick 1(older)=ignored, tick 2(repeat)=offline, tick 3(newer)=ok');
+});
+
+test('Phase 1-4 (B-01..B-08): network.json track SSOT, piecewise speed profile, stopped-train smoother convergence, UID uniqueness, static/live compatibility, state sync, and service labels', () => {
+  // --- B-01: buildRouteTrackFromNetwork builds exact directed polyline & marks unresolved hops ---
+  const edgeById = new Map([
+    ['E_P1', { id: 'E_P1', u: 'n:0,64,0', v: 'n:100,64,0', length: 100, speedUV: 80, speedVU: 80, pts: [[0, 64, 0], [100, 64, 0]] }],
+    ['E_AB', { id: 'E_AB', u: 'n:100,64,0', v: 'n:600,64,0', length: 500, speedUV: 80, speedVU: 80, pts: [[100, 64, 0], [600, 64, 0]] }],
+    ['E_BC', { id: 'E_BC', u: 'n:600,64,0', v: 'n:1100,64,0', length: 500, speedUV: 40, speedVU: 40, pts: [[600, 64, 0], [1100, 64, 0]] }],
+    ['E_CD', { id: 'E_CD', u: 'n:1100,64,0', v: 'n:1600,64,0', length: 500, speedUV: 120, speedVU: 120, pts: [[1100, 64, 0], [1600, 64, 0]] }],
+    ['E_P2', { id: 'E_P2', u: 'n:1600,64,0', v: 'n:1700,64,0', length: 100, speedUV: 80, speedVU: 80, pts: [[1600, 64, 0], [1700, 64, 0]] }],
+  ]);
+  const pfById = new Map([
+    ['PF_A', { id: 'PF_A', name: '1', stationId: 'ST_A', u: 'n:0,64,0', v: 'n:100,64,0', edgeId: 'E_P1' }],
+    ['PF_D', { id: 'PF_D', name: '2', stationId: 'ST_D', u: 'n:1600,64,0', v: 'n:1700,64,0', edgeId: 'E_P2' }],
+  ]);
+  const netRoute = {
+    id: 'R_SP_RAPID',
+    pathSource: 'depot_precomputed',
+    platforms: [
+      { index: 0, platformId: 'PF_A', stationId: 'ST_A', missing: false },
+      { index: 1, platformId: 'PF_D', stationId: 'ST_D', missing: false },
+      { index: 2, platformId: 'PF_MISSING', stationId: null, missing: true },
+    ],
+    hops: [
+      {
+        fromPlatformIndex: 0, toPlatformIndex: 1, fromPlatformId: 'PF_A', toPlatformId: 'PF_D',
+        source: 'depot_precomputed', length: 1600,
+        steps: [
+          { edgeId: 'E_AB', dir: 'uv' },
+          { edgeId: 'E_BC', dir: 'uv' },
+          { edgeId: 'E_CD', dir: 'uv' },
+          { edgeId: 'E_P2', dir: 'uv' },
+        ],
+      },
+      {
+        fromPlatformIndex: 1, toPlatformIndex: 2, fromPlatformId: 'PF_D', toPlatformId: 'PF_MISSING',
+        source: 'unresolved', unresolvedReason: 'missing_platform', length: 0, steps: [],
+      },
+    ],
+  };
+
+  const track = buildRouteTrackFromNetwork(netRoute, edgeById, pfById);
+  assert.ok(track, 'builds track from network.json');
+  assert.equal(track.hopResolved[0], true);
+  assert.equal(track.hopResolved[1], false, 'unresolved hop stays explicitly false (no straight-line fabrication)');
+  assert.equal(Math.round(track.stopDists[0]), 50, 'stop 0 anchored at platform A midpoint');
+  assert.equal(Math.round(track.stopDists[1] - track.stopDists[0]), 1600, 'hop 0 arc length matches 50+500+500+500+50');
+  assert.deepEqual(track.stationHexIds, ['ST_A', 'ST_D']);
+
+  // --- B-02: Piecewise speed-limit profile slows down in 40 km/h bottleneck & speeds up in 120 km/h zone ---
+  const prof = buildPiecewiseKinematicsProfile(track.hopSegments[0], 110, 1.0, 1.3);
+  const atStart = evalPiecewiseKinematics(prof, 0);
+  const atEnd = evalPiecewiseKinematics(prof, 110);
+  assert.equal(atStart.dist, 0);
+  assert.ok(Math.abs(atEnd.dist - 1600) < 0.05, `exact arrival distance expected 1600, got ${atEnd.dist}`);
+
+  // Sample speeds inside 80 km/h (d~300), 40 km/h bottleneck (d~800), and 120 km/h express section (d~1350)
+  const findSpeedAtDist = (targetD) => {
+    for (let s = 0; s <= 110; s += 0.25) {
+      const k = evalPiecewiseKinematics(prof, s);
+      if (k.dist >= targetD) return k.speedMps * 3.6;
+    }
+    return 0;
+  };
+  const v80 = findSpeedAtDist(300);
+  const v40 = findSpeedAtDist(800);
+  const v120 = findSpeedAtDist(1350);
+  assert.ok(v40 < v80 * 0.7, `must slow down inside 40 km/h bottleneck (v80=${v80.toFixed(1)}, v40=${v40.toFixed(1)})`);
+  assert.ok(v120 > v40 * 1.6, `must speed up inside 120 km/h zone (v40=${v40.toFixed(1)}, v120=${v120.toFixed(1)})`);
+
+  // --- B-03: TrainVisualSmoother zero permanent residual error when stopped & preserves 2-train spacing/order ---
+  const sm = new TrainVisualSmoother();
+  // Stopped train jumps 150 -> 100 (50m > maxSnapDelta=40): snaps immediately to 100 (zero residual error!)
+  sm.beginFrame(); assert.equal(sm.step('stopped_big', 150, 0, 1000), 150); sm.endFrame();
+  sm.beginFrame(); assert.equal(sm.step('stopped_big', 100, 50, 1000), 100); sm.endFrame();
+
+  // Stopped train jumps 150 -> 120 (30m <= maxSnapDelta=40): converges smoothly to 120 within 4s while stopped!
+  sm.beginFrame(); assert.equal(sm.step('stopped_med', 150, 0, 1000), 150); sm.endFrame();
+  let stoppedPos = 150;
+  for (let i = 1; i <= 80; i++) {
+    sm.beginFrame();
+    stoppedPos = sm.step('stopped_med', 120, i * 50, 1000);
+    sm.endFrame();
+  }
+  assert.ok(Math.abs(stoppedPos - 120) < 0.2, `stopped train residual error must decay to 0 (got ${stoppedPos})`);
+
+  // Two trains: spacing & front/back order never remain inverted when raw positions jump by >40m
+  sm.beginFrame();
+  sm.step('T1', 200, 0, 1000);
+  sm.step('T2', 220, 0, 1000);
+  sm.endFrame();
+  sm.beginFrame();
+  const p1 = sm.step('T1', 350, 50, 1000); // T1 jumped ahead to 350
+  const p2 = sm.step('T2', 220, 50, 1000); // T2 stays at 220 -> 130m gap, T1 ahead of T2
+  sm.endFrame();
+  assert.equal(p1, 350);
+  assert.equal(p2, 220);
+  assert.ok(p1 - p2 === 130, 'true spacing & front/back ordering preserved without overlap');
+
+  // --- B-05: Collision-free train UID even with 10s headways or same-second departures ---
+  const T0 = 1_700_000_000_000;
+  const seen = new Map();
+  const u1 = makeLiveTrainUid('R1', T0, 0, seen);
+  const u2 = makeLiveTrainUid('R1', T0, 10_000, seen); // 10s later (used to collide in 30s bucket!)
+  const u3 = makeLiveTrainUid('R1', T0, 0, seen);      // exact same second -> disambiguated #2!
+  assert.notEqual(u1, u2, '10s headway must produce distinct UIDs');
+  assert.notEqual(u1, u3, 'same-second duplicate must be disambiguated');
+  assert.equal(u1, makeLiveTrainUid('R1', T0 + 15_000, -15_000, new Map()), 'same train gets identical UID across snapshot refresh');
+
+  // --- B-06: Static vs Live compatibility rejects mismatched stops/durations/platforms ---
+  const staticRt = {
+    id: 'R_TEST',
+    stops: [{ sid: 0, name: 'A', pf: '1' }, { sid: 1, name: 'B', pf: '2' }, { sid: 2, name: 'C', pf: '3' }],
+    estDurs: [60000, 60000],
+    dwells: [10000, 10000, 10000],
+    _stationHexIds: ['ST_A', 'ST_B', 'ST_C'],
+    _platformNames: ['1', '2', '3'],
+  };
+  // Valid (including extra trailing depot transition duration)
+  assert.equal(validateLiveRouteCompatibility(staticRt, {
+    durations: [58000, 61000, 45000],
+    stationIds: ['ST_A', 'ST_B', 'ST_C'],
+    platformNames: ['1', '2', '3'],
+  }).ok, true);
+  // Fewer durations than static hops
+  assert.equal(validateLiveRouteCompatibility(staticRt, { durations: [58000] }).ok, false);
+  // Added stop in live MTR (stationIds length mismatch)
+  const badSnap = {
+    ok: true,
+    routes: {
+      R_TEST: {
+        durations: [30000, 30000, 60000],
+        dwells: [10000, 10000, 10000, 10000],
+        stationIds: ['ST_A', 'ST_NEW', 'ST_B', 'ST_C'],
+        departures: [{ dev: 0, rels: [-10000] }],
+      },
+    },
+    timings: { R_TEST: { d: [30000, 30000, 60000], w: [10000, 10000, 10000, 10000], s: ['ST_A', 'ST_NEW', 'ST_B', 'ST_C'] } },
+  };
+  prepareLiveSchedules(badSnap, new Map([['R_TEST', staticRt]]));
+  assert.equal(badSnap.routes.R_TEST._incompatible, true);
+  assert.equal(badSnap.routes.R_TEST._nHops, 0);
+  assert.equal(getRouteTiming(staticRt, badSnap).source, 'est', 'incompatible live timings fall back to static estDurs');
+  // Platform reassignment detected
+  assert.equal(validateLiveRouteCompatibility(staticRt, {
+    durations: [58000, 61000],
+    stationIds: ['ST_A', 'ST_B', 'ST_C'],
+    platformNames: ['1', '9', '3'],
+  }).reason, 'platform_mismatch');
+
+  // --- B-07: deriveTrainStateAtDist keeps map position and detail panel state consistent ---
+  const rtSync = {
+    stops: [{ name: 'StationA' }, { name: 'StationB' }],
+    _stopDists: new Float64Array([0, 1000]),
+  };
+  const syncedMid = deriveTrainStateAtDist(
+    rtSync,
+    750, // rendered train is still at 750m approaching StationB
+    { rawCenterDist: 1000, stopped: true, speedKmh: 0, phase: 'stopped', curStopIdx: 1, hopFrac: 0, atStopName: 'StationB', nextStopName: '終点', etaSec: 10 },
+    [60000],
+    [10000, 10000],
+    1
+  );
+  assert.equal(syncedMid.stopped, false, 'train rendered at 750/1000m must NOT report stopped=true');
+  assert.equal(syncedMid.curStopIdx, 0);
+  assert.equal(syncedMid.hopFrac, 0.75);
+  assert.equal(syncedMid.nextStopName, 'StationB');
+  assert.ok(syncedMid.speedKmh > 0 && syncedMid.phase !== 'stopped');
+  assert.equal(syncedMid.etaSec, 15);
+
+  // --- B-08: Service type inference distinguishes 特別快速/特快/区間快速/準急/快速/普通 ---
+  assert.equal(inferTrainServiceType({ name: '進急本線|特別快速', mode: 0 }).label, '特快');
+  assert.equal(inferTrainServiceType({ name: '進急本線|特快', mode: 0 }).label, '特快');
+  assert.equal(inferTrainServiceType({ name: '東三角線|区間快速', mode: 0 }).label, '区間快速');
+  assert.equal(inferTrainServiceType({ name: '進急本線|準急', mode: 0 }).label, '準急');
+  assert.equal(inferTrainServiceType({ name: '東三角線|快速', mode: 0 }).label, '快速');
+  assert.equal(inferTrainServiceType({ name: '東三角線|普通', mode: 0 }).label, '普通');
+  assert.equal(inferServiceLabel('進急本線|特別快速'), '特快');
+  assert.equal(inferServiceLabel('進急本線|準急'), '準急');
 });

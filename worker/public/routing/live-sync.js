@@ -136,16 +136,19 @@ export function computeLiveSnapshotAnchor(data, prevSnapshot, prevAnchor, opts =
 }
 
 /**
- * Per-train error-offset smoother that prevents visual teleports & backward rewinds
- * when live snapshots refresh or MTR4 `deviation` shifts.
+ * Per-train error-offset smoother prioritizing positional accuracy and relative train ordering:
+ *   - Zero lag during steady cruising (`offset === 0`).
+ *   - Smoothly eases small/medium snapshot corrections (`<= maxSnapDelta`) exponentially to 0
+ *     in BOTH forward and backward directions — whether moving OR stopped (no permanent residual error!).
+ *   - Immediately snaps large discontinuities (`> maxSnapDelta`) so train spacing and front/back
+ *     ordering never stay inverted or visually overlapped.
  */
 export class TrainVisualSmoother {
   constructor(opts = {}) {
-    this.maxSnapDelta = opts.maxSnapDelta ?? 180;      // snap directly if jump > 180 blocks
-    this.forwardTauSec = opts.forwardTauSec ?? 1.5;    // smooth forward catch-up time constant
-    this.maxHoldBackDist = opts.maxHoldBackDist ?? 70; // never visibly reverse for delays up to 70 blocks
-    this.reverseCrawlMps = opts.reverseCrawlMps ?? 2.5;// very gentle drift only if > maxHoldBackDist
-    this.staleResetMs = opts.staleResetMs ?? 5_000;    // snap after long pauses (e.g. hidden tab)
+    this.maxSnapDelta = opts.maxSnapDelta ?? 40;      // snap directly if jump > 40 blocks (preserves spacing & order!)
+    this.forwardTauSec = opts.forwardTauSec ?? 0.5;   // smooth forward catch-up time constant
+    this.backwardTauSec = opts.backwardTauSec ?? 0.6; // smooth backward convergence time constant (even when stopped!)
+    this.staleResetMs = opts.staleResetMs ?? 5_000;   // snap after long pauses (e.g. hidden tab)
     this._state = new Map(); // uid -> { rawDist, offset, lastPerf, lastSeenEpoch }
     this._epoch = 0;
   }
@@ -164,56 +167,38 @@ export class TrainVisualSmoother {
    * clamped within `[0, maxDist]`.
    */
   step(uid, rawDist, nowPerf, maxDist = Infinity) {
+    const clampedRaw = Math.max(0, Math.min(maxDist, rawDist));
     const prev = this._state.get(uid);
     if (!prev || !Number.isFinite(prev.rawDist) || (nowPerf - prev.lastPerf) > this.staleResetMs || nowPerf < prev.lastPerf) {
-      this._state.set(uid, { rawDist, offset: 0, lastPerf: nowPerf, lastSeenEpoch: this._epoch });
-      return Math.max(0, Math.min(maxDist, rawDist));
+      this._state.set(uid, { rawDist: clampedRaw, offset: 0, lastPerf: nowPerf, lastSeenEpoch: this._epoch });
+      return clampedRaw;
     }
 
     const dtMs = Math.max(0, nowPerf - prev.lastPerf);
     const dtSec = dtMs / 1000;
     const prevRendered = prev.rawDist + prev.offset;
-    const rawDelta = rawDist - prev.rawDist;
+    const rawDelta = clampedRaw - prev.rawDist;
 
     let offset = prev.offset;
+    // Detect discontinuous jump in raw position vs normal forward integration
+    const maxNormalStep = Math.max(0.5, dtSec * 120 + 2.0);
     if (Math.abs(rawDelta) > this.maxSnapDelta) {
-      // Huge jump (e.g. loop wrap or stale resume): snap cleanly
+      // Large jump: snap immediately so train ordering and spacing stay faithful
       offset = 0;
-    } else {
-      // Detect snapshot jump vs normal forward integration:
-      // Absorb any discontinuous jump (backward rawDelta or abnormal forward jump > 120 m/s) into offset!
-      const maxNormalStep = Math.max(0.5, dtSec * 120 + 2.0);
-      if (rawDelta < -0.01 || rawDelta > maxNormalStep) {
-        offset = prevRendered - rawDist;
-        if (Math.abs(offset) > this.maxSnapDelta) {
-          offset = 0;
-        }
-      }
-
-      if (dtSec > 0 && offset !== 0) {
-        if (offset < 0) {
-          // Displayed train is behind true position -> smoothly catch up forward
-          offset *= Math.exp(-dtSec / this.forwardTauSec);
-          if (Math.abs(offset) < 0.05) offset = 0;
-        } else if (offset > 0) {
-          // Displayed train is ahead of true position (delay increased):
-          // Hold/slow gently forward so the real train catches up — NEVER rewind backward!
-          if (rawDelta > 0) {
-            // Absorb up to 75% of forward raw movement so train crawls forward at >=25% speed until caught up
-            const absorb = Math.min(offset, rawDelta * 0.75);
-            offset -= absorb;
-          } else if (offset > this.maxHoldBackDist) {
-            // Very large overshoot (>70 blocks) while stopped: gently ease down
-            offset = Math.max(this.maxHoldBackDist, offset - this.reverseCrawlMps * dtSec);
-          }
-          if (offset < 0.05) offset = 0;
-        }
-      }
+    } else if (rawDelta < -0.01 || rawDelta > maxNormalStep) {
+      const candidateOffset = prevRendered - clampedRaw;
+      offset = Math.abs(candidateOffset) > this.maxSnapDelta ? 0 : candidateOffset;
     }
 
-    const rendered = Math.max(0, Math.min(maxDist, rawDist + offset));
-    prev.rawDist = rawDist;
-    prev.offset = rendered - rawDist;
+    if (dtSec > 0 && offset !== 0) {
+      const tau = offset < 0 ? this.forwardTauSec : this.backwardTauSec;
+      offset *= Math.exp(-dtSec / Math.max(0.05, tau));
+      if (Math.abs(offset) < 0.05) offset = 0;
+    }
+
+    const rendered = Math.max(0, Math.min(maxDist, clampedRaw + offset));
+    prev.rawDist = clampedRaw;
+    prev.offset = rendered - clampedRaw;
     prev.lastPerf = nowPerf;
     prev.lastSeenEpoch = this._epoch;
     return rendered;
@@ -227,4 +212,125 @@ export class TrainVisualSmoother {
       }
     }
   }
+}
+
+/**
+ * Generate a collision-free, snapshot-stable train UID from routeId + scheduled departure epoch (1s resolution).
+ * Pass a per-frame `seenCounts` Map so even two departures within the exact same second get distinct `#2`, `#3` UIDs.
+ */
+export function makeLiveTrainUid(routeId, serverTimeMs, relMs, seenCounts = null) {
+  const schedSec = Math.round(((Number(serverTimeMs) || 0) + Number(relMs || 0)) / 1000);
+  const base = `${routeId}:${schedSec}`;
+  if (!seenCounts) return base;
+  const n = (seenCounts.get(base) || 0) + 1;
+  seenCounts.set(base, n);
+  return n === 1 ? base : `${base}#${n}`;
+}
+
+/**
+ * Derive train display metadata strictly consistent with the post-smoothing rendered `centerDist`.
+ * Prevents contradictions such as showing a train mid-segment on the map while its detail card claims "stopped at station".
+ */
+export function deriveTrainStateAtDist(rt, centerDist, rawState, durs, dwells, nHops) {
+  const stops = rt?.stops || [];
+  const stopDists = rt?._stopDists;
+  if (!stopDists || stops.length < 2 || nHops <= 0) {
+    return rawState;
+  }
+
+  // If smoother made negligible change (<= 0.5 blocks), raw kinematic state is already exact
+  if (Math.abs(centerDist - rawState.rawCenterDist) <= 0.5) {
+    return {
+      stopped: rawState.stopped,
+      speedKmh: rawState.speedKmh,
+      phase: rawState.phase,
+      curStopIdx: rawState.curStopIdx,
+      hopFrac: rawState.hopFrac,
+      atStopName: rawState.atStopName,
+      nextStopName: rawState.nextStopName,
+      etaSec: rawState.etaSec,
+    };
+  }
+
+  // Check if rendered position is right at a stop where the train is actually stopped
+  if (rawState.stopped && rawState.curStopIdx >= 0 && rawState.curStopIdx < stopDists.length) {
+    if (Math.abs(centerDist - stopDists[rawState.curStopIdx]) <= 0.5) {
+      return {
+        stopped: true,
+        speedKmh: 0,
+        phase: 'stopped',
+        curStopIdx: rawState.curStopIdx,
+        hopFrac: 0,
+        atStopName: rawState.atStopName,
+        nextStopName: rawState.nextStopName,
+        etaSec: rawState.etaSec,
+      };
+    }
+  }
+
+  // Locate the hop [k, k+1] containing the rendered centerDist
+  let k = 0;
+  for (let i = 0; i < nHops; i++) {
+    if (centerDist >= stopDists[i] - 1e-6) k = i;
+    else break;
+  }
+  const d0 = stopDists[k];
+  const d1 = stopDists[k + 1] ?? d0;
+  const hopDist = Math.max(0, d1 - d0);
+  const hopFrac = hopDist > 1e-4 ? Math.max(0, Math.min(1, (centerDist - d0) / hopDist)) : 0;
+  const hopDurSec = Math.max(1, Number(durs[k] || 1000)) / 1000;
+
+  // If rendered position is strictly at an endpoint stop (< 0.5m) and speed is ~0
+  if (hopFrac <= 0.001 && rawState.stopped && rawState.curStopIdx === k) {
+    return {
+      stopped: true,
+      speedKmh: 0,
+      phase: 'stopped',
+      curStopIdx: k,
+      hopFrac: 0,
+      atStopName: (stops[k]?.name || '').split('|')[0],
+      nextStopName: (stops[k + 1]?.name || '終点').split('|')[0],
+      etaSec: rawState.etaSec,
+    };
+  }
+
+  const remFrac = Math.max(0, 1 - hopFrac);
+  const etaSec = Math.max(0, Math.round(remFrac * hopDurSec));
+  const avgKmh = hopDist > 0 ? Math.round((hopDist / hopDurSec) * 3.6) : 0;
+  const speedKmh = rawState.stopped ? Math.max(1, Math.min(avgKmh, 30)) : rawState.speedKmh;
+  const phase = rawState.stopped
+    ? (hopFrac > 0.7 ? 'decel' : 'cruise')
+    : rawState.phase;
+
+  return {
+    stopped: false,
+    speedKmh,
+    phase,
+    curStopIdx: k,
+    hopFrac,
+    atStopName: '',
+    nextStopName: (stops[k + 1]?.name || '終点').split('|')[0],
+    etaSec,
+  };
+}
+
+/**
+ * Classify Japanese MTR train service label & badge color accurately (checking 特快/特別快速 before 快速).
+ */
+export function inferTrainServiceType(rt) {
+  const s = `${rt?.name || ''} ${rt?.number || ''}`;
+  if (rt?.mode === 1) return { label: 'ロープウェイ', bg: '#f59e0b' };
+  if (rt?.mode === 2) return { label: '航路', bg: '#2dd4bf' };
+  if (rt?.mode === 3) return { label: '航空', bg: '#0ea5e9' };
+  if (/新幹線/.test(s)) return { label: '新幹線', bg: '#f43f5e' };
+  if (/astral/i.test(s)) return { label: '新幹線 / 特急', bg: '#f43f5e' };
+  if (/特別快速|特快/.test(s)) return { label: '特快', bg: '#ec4899' };
+  if (/区間快速|区快/.test(s)) return { label: '区間快速', bg: '#06b6d4' };
+  if (/通勤快速/.test(s)) return { label: '通勤快速', bg: '#6366f1' };
+  if (/特急|limited/i.test(s)) return { label: '特急', bg: '#ef4444' };
+  if (/準急/.test(s)) return { label: '準急', bg: '#84cc16' };
+  if (/急行|express/i.test(s)) return { label: '急行', bg: '#f97316' };
+  if (/快速|rapid/i.test(s)) return { label: '快速', bg: '#3b82f6' };
+  if (/普通|各停|local/i.test(s)) return { label: '普通', bg: '#22c55e' };
+  return { label: '列車', bg: rt?.color || '#38bdf8' };
 }
