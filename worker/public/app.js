@@ -7,7 +7,7 @@
  *    inter-station distance calculator (both straight-line & shortest rail-network path!)
  */
 
-import { RailMap3D } from './view3d.js?v=37';
+import { RailMap3D } from './view3d.js?v=38';
 import {
   prepareLiveSchedules,
   getRouteTiming as getRouteTimingCore,

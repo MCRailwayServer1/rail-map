@@ -924,6 +924,72 @@ test('Company portal metadata (P2-01): concurrent independent writes, error safe
   assert.equal(metaBlocked.status, 400, 'direct access to /sites/_meta/* is rejected');
 });
 
+test('3D terrain 65x65 stitching: seamless region edges/corners and async neighbor restitch', () => {
+  const uploaded = new Map();
+  const mockView = Object.create(RailMap3D.prototype);
+  let nextId = 1;
+  mockView.gl = {
+    ARRAY_BUFFER: 1,
+    STATIC_DRAW: 2,
+    createBuffer: () => `vbo_${nextId++}`,
+    bindBuffer: (_t, b) => { mockView._bound = b; },
+    bufferData: (_t, data) => { uploaded.set(mockView._bound, new Float32Array(data)); },
+  };
+  const mkHm = (base, sx, sz) => {
+    const a = new Int16Array(64 * 64);
+    for (let z = 0; z < 64; z++) {
+      for (let x = 0; x < 64; x++) {
+        a[z * 64 + x] = base + x * sx + z * sz;
+      }
+    }
+    return a;
+  };
+  mockView.terrainCache = new Map();
+  const loadRegion = (rx, rz, hm) => {
+    const entry = { state: 'ready', hm, vbo: null };
+    mockView.terrainCache.set(`${rx},${rz}`, entry);
+    mockView._uploadTerrainVbo(rx, rz, entry);
+    mockView._restitchTerrainNeighbors(rx, rz);
+    return entry;
+  };
+
+  // Load 4 adjacent regions in arbitrary order with sharp height contrasts across borders
+  const e00 = loadRegion(0, 0, mkHm(64, 1, 0));
+  const e11 = loadRegion(1, 1, mkHm(130, -1, 1));
+  const e10 = loadRegion(1, 0, mkHm(110, 0, 1));
+  const e01 = loadRegion(0, 1, mkHm(80, 1, -1));
+
+  const v00 = uploaded.get(e00.vbo);
+  const v10 = uploaded.get(e10.vbo);
+  const v01 = uploaded.get(e01.vbo);
+  const v11 = uploaded.get(e11.vbo);
+  const vertAt = (buf, gx, gz) => {
+    const o = (gz * 65 + gx) * 5;
+    return [buf[o], buf[o + 1], buf[o + 2]];
+  };
+
+  // East edge of (0,0) must match West edge of (1,0) bit-for-bit across all 65 vertices
+  for (let gz = 0; gz <= 64; gz++) {
+    assert.deepEqual(vertAt(v00, 64, gz), vertAt(v10, 0, gz), `E/W seam mismatch at gz=${gz}`);
+  }
+  // South edge of (0,0) must match North edge of (0,1) bit-for-bit across all 65 vertices
+  for (let gx = 0; gx <= 64; gx++) {
+    assert.deepEqual(vertAt(v00, gx, 64), vertAt(v01, gx, 0), `S/N seam mismatch at gx=${gx}`);
+  }
+  // 4-way corner (512, 512) must match across all 4 regions bit-for-bit
+  const c00 = vertAt(v00, 64, 64);
+  assert.deepEqual(vertAt(v10, 0, 64), c00, 'SE/SW corner match');
+  assert.deepEqual(vertAt(v01, 64, 0), c00, 'SE/NE corner match');
+  assert.deepEqual(vertAt(v11, 0, 0), c00, 'SE/NW corner match');
+  assert.equal(c00[0], 512);
+  assert.equal(c00[2], 512);
+
+  // Also ensure index.html uses the transferred MCRailwayServer1/rail-map repository URL
+  const html = fs.readFileSync(path.join(ROOT, 'worker/public/index.html'), 'utf8');
+  assert.doesNotMatch(html, /github\.com\/liquidcatmofu\/rail-map/);
+  assert.match(html, /github\.com\/MCRailwayServer1\/rail-map/);
+});
+
 test('Incremental 3D building & natural ground pipeline: skip unchanged, mask/MCA change, missing output recovery, --force, and deletion (R-06)', () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rail-map-r06-'));
   try {

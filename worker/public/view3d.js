@@ -254,25 +254,103 @@ export class RailMap3D {
   }
 
   _initTerrainIndexBuffer() {
-    // 64x64 vertices -> 63x63 quads -> 63*63*6 = 23814 uint16 indices
+    // 65x65 vertices -> 64x64 quads (exact 8-block spacing) -> 64*64*6 = 24576 uint16 indices
     const gl = this.gl;
-    const indices = new Uint16Array(63 * 63 * 6);
+    const indices = new Uint16Array(64 * 64 * 6);
     let p = 0;
-    for (let z = 0; z < 63; z++) {
-      for (let x = 0; x < 63; x++) {
-        const i = z * 64 + x;
+    for (let z = 0; z < 64; z++) {
+      for (let x = 0; x < 64; x++) {
+        const i = z * 65 + x;
         indices[p++] = i;
-        indices[p++] = i + 64;
-        indices[p++] = i + 1;
-        indices[p++] = i + 1;
-        indices[p++] = i + 64;
         indices[p++] = i + 65;
+        indices[p++] = i + 1;
+        indices[p++] = i + 1;
+        indices[p++] = i + 65;
+        indices[p++] = i + 66;
       }
     }
     this.terrainIdxBuf = gl.createBuffer();
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.terrainIdxBuf);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
     this.terrainIdxCount = indices.length;
+  }
+
+  /** Read a single 8x8 heightmap cell across region boundaries (returns null if that region isn't loaded). */
+  _sampleTerrainCell(rx, rz, cx, cz) {
+    let trx = rx;
+    let trz = rz;
+    let lx = cx;
+    let lz = cz;
+    if (lx < 0) { trx -= 1; lx += 64; }
+    else if (lx >= 64) { trx += 1; lx -= 64; }
+    if (lz < 0) { trz -= 1; lz += 64; }
+    else if (lz >= 64) { trz += 1; lz -= 64; }
+    const e = this.terrainCache.get(`${trx},${trz}`);
+    if (!e || e.state !== 'ready' || !e.hm) return null;
+    const v = e.hm[lz * 64 + lx];
+    return v <= -500 ? 62 : v;
+  }
+
+  /**
+   * Symmetric 4-cell average at grid corner (rx*512 + gx*8, rz*512 + gz*8) for gx,gz in [0..64].
+   * Because adjacent regions evaluate the exact same 4 cells in the same order along shared edges/corners,
+   * all region borders are bit-exact watertight with zero seams!
+   */
+  _sampleTerrainVertexY(rx, rz, gx, gz) {
+    let sum = 0;
+    let cnt = 0;
+    const h00 = this._sampleTerrainCell(rx, rz, gx - 1, gz - 1);
+    if (h00 !== null) { sum += h00; cnt++; }
+    const h10 = this._sampleTerrainCell(rx, rz, gx, gz - 1);
+    if (h10 !== null) { sum += h10; cnt++; }
+    const h01 = this._sampleTerrainCell(rx, rz, gx - 1, gz);
+    if (h01 !== null) { sum += h01; cnt++; }
+    const h11 = this._sampleTerrainCell(rx, rz, gx, gz);
+    if (h11 !== null) { sum += h11; cnt++; }
+    return cnt > 0 ? sum / cnt : 62;
+  }
+
+  _buildTerrainVerts(rx, rz) {
+    const verts = new Float32Array(65 * 65 * 5); // x, y, z, u, v
+    const bx0 = rx * 512;
+    const bz0 = rz * 512;
+    let p = 0;
+    for (let gz = 0; gz <= 64; gz++) {
+      const wz = bz0 + gz * 8;
+      const v = gz / 64;
+      for (let gx = 0; gx <= 64; gx++) {
+        const wx = bx0 + gx * 8;
+        const u = gx / 64;
+        verts[p++] = wx;
+        verts[p++] = this._sampleTerrainVertexY(rx, rz, gx, gz);
+        verts[p++] = wz;
+        verts[p++] = u;
+        verts[p++] = v;
+      }
+    }
+    return verts;
+  }
+
+  _uploadTerrainVbo(rx, rz, entry) {
+    const gl = this.gl;
+    const verts = this._buildTerrainVerts(rx, rz);
+    if (!entry.vbo) entry.vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, entry.vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+  }
+
+  _restitchTerrainNeighbors(rx, rz) {
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        if (dx === 0 && dz === 0) continue;
+        const nrx = rx + dx;
+        const nrz = rz + dz;
+        const ne = this.terrainCache.get(`${nrx},${nrz}`);
+        if (ne && ne.state === 'ready' && ne.hm) {
+          this._uploadTerrainVbo(nrx, nrz, ne);
+        }
+      }
+    }
   }
 
   setData(manifest, overlay, mtrStations, createStations, tileExt) {
@@ -563,29 +641,6 @@ export class RailMap3D {
         }
         const gl = this.gl;
         const hm = new Int16Array(hmBuf);
-        const verts = new Float32Array(64 * 64 * 5); // x, y, z, u, v
-        const bx0 = rx * 512;
-        const bz0 = rz * 512;
-        let p = 0;
-        for (let gz = 0; gz < 64; gz++) {
-          const wz = bz0 + (gz / 63) * 512;
-          const v = gz / 63;
-          for (let gx = 0; gx < 64; gx++) {
-            const wx = bx0 + (gx / 63) * 512;
-            const u = gx / 63;
-            let h = hm[gz * 64 + gx];
-            if (h <= -500) h = 62;
-            verts[p++] = wx;
-            verts[p++] = h;
-            verts[p++] = wz;
-            verts[p++] = u;
-            verts[p++] = v;
-          }
-        }
-        const vbo = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-        gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
-
         const tex = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -595,12 +650,13 @@ export class RailMap3D {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
         if (typeof bmp.close === 'function') bmp.close();
 
-        entry.vbo = vbo;
         entry.tex = tex;
         entry.hm = hm;
         entry.abort = null;
         entry.state = 'ready';
         entry.ts = performance.now();
+        this._uploadTerrainVbo(rx, rz, entry);
+        this._restitchTerrainNeighbors(rx, rz);
         this.scheduleRender();
       })
       .catch(() => {
@@ -1225,17 +1281,14 @@ export class RailMap3D {
     const rz = Math.floor(wz / 512);
     const entry = this.terrainCache.get(`${rx},${rz}`);
     if (!entry || entry.state !== 'ready' || !entry.hm) return null;
-    const fx = Math.max(0, Math.min(62.999, ((wx - rx * 512) / 512) * 63));
-    const fz = Math.max(0, Math.min(62.999, ((wz - rz * 512) / 512) * 63));
+    const fx = Math.max(0, Math.min(63.999, ((wx - rx * 512) / 512) * 64));
+    const fz = Math.max(0, Math.min(63.999, ((wz - rz * 512) / 512) * 64));
     const x0 = Math.floor(fx), z0 = Math.floor(fz);
     const tx = fx - x0, tz = fz - z0;
-    const hm = entry.hm;
-    const h = (ix, iz) => {
-      const v = hm[iz * 64 + ix];
-      return v <= -500 ? 62 : v;
-    };
-    const h00 = h(x0, z0), h10 = h(x0 + 1, z0);
-    const h01 = h(x0, z0 + 1), h11 = h(x0 + 1, z0 + 1);
+    const h00 = this._sampleTerrainVertexY(rx, rz, x0, z0);
+    const h10 = this._sampleTerrainVertexY(rx, rz, x0 + 1, z0);
+    const h01 = this._sampleTerrainVertexY(rx, rz, x0, z0 + 1);
+    const h11 = this._sampleTerrainVertexY(rx, rz, x0 + 1, z0 + 1);
     const top = h00 + (h10 - h00) * tx;
     const bot = h01 + (h11 - h01) * tx;
     return top + (bot - top) * tz;
