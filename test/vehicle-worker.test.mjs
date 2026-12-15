@@ -149,6 +149,194 @@ test('Worker /api/vehicles: upstream failures are fixed non-cached codes with no
 
   withMockFetch(t, async () => new Response('<html>secret</html>', { status: 500 }));
   const bad = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
-  assert.equal(bad.status, 500);
+  assert.equal(bad.status, 502);
   assert.deepEqual(await bad.json(), { ok: false, error: 'VEHICLES_UPSTREAM_ERROR' });
+});
+
+function trackedStream(chunks, { neverEnd = false } = {}) {
+  const state = { pulls: 0, canceled: false, enqueued: 0 };
+  const stream = new ReadableStream({
+    pull(controller) {
+      state.pulls++;
+      if (neverEnd) return new Promise(() => {});
+      if (state.pulls > 1000) { controller.close(); return; }
+      const chunk = chunks[Math.min(chunks.length - 1, state.pulls - 1)];
+      if (state.pulls <= chunks.length) {
+        controller.enqueue(new TextEncoder().encode(chunk));
+        state.enqueued++;
+      }
+    },
+    cancel() { state.canceled = true; },
+  });
+  return { stream, state };
+}
+
+test('V-R03 Worker: missing/invalid X-Vehicle-Age-Ms is 502 fail-closed, 0 valid, and >2000 after relay elapsed is 503', async (t) => {
+  const headers = await authHeader();
+  const env = makeEnv();
+  const payload = fixture('valid-complete.json');
+
+  const invalidHeaders = [null, '', '1.0', '1e3', '+1', '-0', '-1', '01', 'NaN', 'Infinity', '9007199254740992', '0x10'];
+  for (const bad of invalidHeaders) {
+    let canceled = false;
+    withMockFetch(t, async () => {
+      const stream = new ReadableStream({
+        start(c) { c.enqueue(new TextEncoder().encode(JSON.stringify(payload))); c.close(); },
+        cancel() { canceled = true; },
+      });
+      const hdrs = bad === null ? {} : { 'X-Vehicle-Age-Ms': bad };
+      return new Response(stream, { status: 200, headers: hdrs });
+    });
+    const res = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+    assert.equal(res.status, 502, `bad header ${JSON.stringify(bad)}`);
+    assert.equal(res.headers.get('Cache-Control'), 'private, no-store');
+    assert.deepEqual(await res.json(), { ok: false, error: 'VEHICLES_INVALID_AGE_HEADER' });
+    assert.equal(canceled, true, 'invalid age header cancels upstream stream');
+  }
+
+  // Fake header values with whitespace/empty are rejected too (Headers normalizes whitespace on real Response).
+  for (const badHeader of [' 0', '0 ', ' ', '\t0']) {
+    withMockFetch(t, async () => ({
+      status: 200,
+      ok: true,
+      redirected: false,
+      headers: { get: (name) => (name.toLowerCase() === 'x-vehicle-age-ms' ? badHeader : null) },
+      body: new Response(JSON.stringify(payload)).body,
+    }));
+    const res = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+    assert.equal(res.status, 502, `fake header ${JSON.stringify(badHeader)}`);
+    assert.deepEqual(await res.json(), { ok: false, error: 'VEHICLES_INVALID_AGE_HEADER' });
+  }
+
+  // Zero is valid and relay elapsed is added with ceil.
+  withMockFetch(t, async () => new Response(JSON.stringify(payload), { status: 200, headers: { 'X-Vehicle-Age-Ms': '0' } }));
+  const zero = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+  assert.equal(zero.status, 200);
+  const zeroAge = Number(zero.headers.get('X-Vehicle-Age-Ms'));
+  assert.ok(Number.isSafeInteger(zeroAge) && zeroAge >= 0 && zeroAge <= 20);
+  await zero.text();
+
+  // Origin age 1995 plus a >= 10 ms relay delay crosses the 2000 ms ceiling -> 503 and body canceled.
+  let canceledStale = false;
+  withMockFetch(t, async () => {
+    await new Promise((r) => setTimeout(r, 20));
+    const stream = new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode(JSON.stringify(payload))); c.close(); },
+      cancel() { canceledStale = true; },
+    });
+    return new Response(stream, { status: 200, headers: { 'X-Vehicle-Age-Ms': '1995' } });
+  });
+  const stale = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+  assert.equal(stale.status, 503);
+  assert.equal(stale.headers.get('Cache-Control'), 'private, no-store');
+  assert.deepEqual(await stale.json(), { ok: false, error: 'VEHICLES_STALE' });
+  assert.equal(canceledStale, true);
+});
+
+test('V-R05 Worker: upstream error bodies are read bounded by bytes, canceled on overflow, and codes require allowlist', async (t) => {
+  const headers = await authHeader();
+  const env = makeEnv();
+
+  // 4096-byte boundary valid JSON that fits; 4097+ overflow cancels and falls back to default 502.
+  const exact = JSON.stringify({ error: 'VEHICLES_STALE', pad: '' });
+  const padTo = (n) => JSON.stringify({ error: 'VEHICLES_STALE', pad: 'x'.repeat(Math.max(0, n - exact.length)) });
+  const exact4096 = padTo(4096);
+  assert.equal(exact4096.length, 4096);
+  withMockFetch(t, async () => new Response(exact4096, { status: 503, headers: { 'Content-Length': '4096' } }));
+  const okBoundary = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+  assert.equal(okBoundary.status, 503);
+  assert.deepEqual(await okBoundary.json(), { ok: false, error: 'VEHICLES_STALE' });
+
+  let overflowState;
+  const overflow = trackedStream([padTo(4097)]);
+  overflowState = overflow.state;
+  withMockFetch(t, async () => new Response(overflow.stream, { status: 503 }));
+  const tooBig = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+  assert.equal(tooBig.status, 502);
+  assert.deepEqual(await tooBig.json(), { ok: false, error: 'VEHICLES_UPSTREAM_ERROR' });
+  assert.equal(overflowState.canceled, true);
+
+  // Multiple chunks where total crosses 4096 bytes; stream is canceled and not drained further.
+  const chunks = ['{"error":"VEHICLES_STALE","pad":"', 'a'.repeat(2000), 'b'.repeat(2000), ...Array(40).fill('c'.repeat(1000))];
+  const multi = trackedStream(chunks, { neverEnd: false });
+  withMockFetch(t, async () => new Response(multi.stream, { status: 503 }));
+  const multiRes = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+  assert.equal(multiRes.status, 502);
+  assert.deepEqual(await multiRes.json(), { ok: false, error: 'VEHICLES_UPSTREAM_ERROR' });
+  assert.equal(multi.state.canceled, true);
+  assert.ok(multi.state.pulls < 10, `should stop pulling after overflow, pulls=${multi.state.pulls}`);
+
+  // Huge single chunk with missing/lying Content-Length is still bounded by actual bytes.
+  const single = trackedStream(['x'.repeat(20000)]);
+  withMockFetch(t, async () => new Response(single.stream, { status: 500, headers: { 'Content-Length': '10' } }));
+  const singleRes = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+  assert.equal(singleRes.status, 502);
+  assert.equal(single.state.canceled, true);
+
+  // Large Content-Length early rejection cancels without obeying the stream.
+  const largeCl = trackedStream(['small']);
+  withMockFetch(t, async () => new Response(largeCl.stream, { status: 503, headers: { 'Content-Length': '999999' } }));
+  const largeRes = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+  assert.equal(largeRes.status, 502);
+  assert.equal(largeCl.state.canceled, true);
+
+  // Non-ASCII / unknown / non-allowlisted codes fall back to default; secret text never forwarded.
+  for (const body of [
+    JSON.stringify({ error: 'VEHICLES_UNKNOWN_CODE', secret: 'token=abc' }),
+    JSON.stringify({ error: 'VEHICLES_不正', secret: 'token=abc' }),
+    JSON.stringify({ error: 'Forbidden', secret: 'token=abc' }),
+    'not json token=abc',
+  ]) {
+    withMockFetch(t, async () => new Response(body, { status: 503 }));
+    const res = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+    assert.equal(res.status, 502);
+    assert.equal(res.headers.get('Cache-Control'), 'private, no-store');
+    const text = await res.text();
+    assert.deepEqual(JSON.parse(text), { ok: false, error: 'VEHICLES_UPSTREAM_ERROR' });
+    assert.equal(text.includes('token'), false);
+  }
+
+  // Allowlisted new visibility error forwarded with its 503 status.
+  withMockFetch(t, async () => Response.json({ ok: false, error: 'VEHICLES_VISIBILITY_UNAVAILABLE' }, { status: 503 }));
+  const visErr = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+  assert.equal(visErr.status, 503);
+  assert.deepEqual(await visErr.json(), { ok: false, error: 'VEHICLES_VISIBILITY_UNAVAILABLE' });
+});
+
+test('V-R05 Worker: origin 401/403/404 and unknown codes are not confused with worker auth or explicit disabled', async (t) => {
+  const headers = await authHeader();
+  const env = makeEnv();
+
+  for (const status of [401, 403]) {
+    withMockFetch(t, async () => new Response(JSON.stringify({ ok: false, error: 'VEHICLES_UPSTREAM_UNAUTHORIZED' }), { status }));
+    const res = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+    assert.notEqual(res.status, 401, 'origin auth failure must not become viewer login expiry');
+    assert.equal(res.status, 502);
+    assert.equal(res.headers.get('WWW-Authenticate'), null);
+    assert.deepEqual(await res.json(), { ok: false, error: 'VEHICLES_UPSTREAM_ERROR' });
+  }
+
+  // Explicit origin 404 VEHICLES_DISABLED is the only 404 mapped to persistent disabled.
+  withMockFetch(t, async () => Response.json({ ok: false, error: 'VEHICLES_DISABLED' }, { status: 404 }));
+  const disabled = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+  assert.equal(disabled.status, 404);
+  assert.deepEqual(await disabled.json(), { ok: false, error: 'VEHICLES_DISABLED' });
+
+  for (const body of [JSON.stringify({ error: 'VEHICLES_UPSTREAM_NOT_FOUND' }), JSON.stringify({ error: 'SOMETHING_ELSE' }), '', 'not found']) {
+    withMockFetch(t, async () => new Response(body, { status: 404 }));
+    const res = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+    assert.equal(res.status, 502, `404 body ${body}`);
+    assert.deepEqual(await res.json(), { ok: false, error: 'VEHICLES_UPSTREAM_ERROR' });
+  }
+
+  // 500 maps to default 502; 504 allowlisted passes through.
+  withMockFetch(t, async () => new Response(JSON.stringify({ error: 'VEHICLES_SCHEMA_MISMATCH' }), { status: 500 }));
+  const s500 = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+  assert.equal(s500.status, 502);
+  assert.deepEqual(await s500.json(), { ok: false, error: 'VEHICLES_UPSTREAM_ERROR' });
+
+  withMockFetch(t, async () => new Response(JSON.stringify({ error: 'VEHICLES_TIMEOUT' }), { status: 504 }));
+  const s504 = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), env);
+  assert.equal(s504.status, 504);
+  assert.deepEqual(await s504.json(), { ok: false, error: 'VEHICLES_TIMEOUT' });
 });

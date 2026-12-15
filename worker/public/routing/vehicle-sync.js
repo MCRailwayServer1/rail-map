@@ -16,7 +16,7 @@ export const VEHICLE_POLL_INTERVAL_MS = 1000;
 export const VEHICLE_INTERPOLATION_DELAY_MS = 1500;
 export const VEHICLE_MAX_SNAPSHOT_AGE_MS = 2000;
 export const VEHICLE_MAX_JSON_BYTES = 4 * 1024 * 1024;
-export const VEHICLE_MAX_HISTORY = 2;
+export const VEHICLE_MAX_HISTORY = 3;
 export const VEHICLE_FETCH_TIMEOUT_MS = 3000;
 export const VEHICLE_RETRY_BASE_MS = 1000;
 export const VEHICLE_RETRY_MAX_MS = 15000;
@@ -27,6 +27,28 @@ export const VEHICLE_MIN_AXIS_LENGTH = 0.001;
 export const VEHICLE_MAX_TURN_COS = 0.2; // ~78.5 deg: sharper changes snap to latest
 export const VEHICLE_DISABLED_CODE = 'VEHICLES_DISABLED';
 export const VEHICLE_RETRY_SCHEDULE_MS = Object.freeze([1000, 2000, 4000, 8000, 15000]);
+export const VEHICLE_KNOWN_ERROR_CODES = Object.freeze(new Set([
+  'VEHICLES_DISABLED',
+  'VEHICLES_CONFIG_ERROR',
+  'VEHICLES_STALE',
+  'VEHICLES_TIMEOUT',
+  'VEHICLES_UPSTREAM_UNAUTHORIZED',
+  'VEHICLES_UPSTREAM_NOT_FOUND',
+  'VEHICLES_UPSTREAM_HTTP_ERROR',
+  'VEHICLES_UPSTREAM_REDIRECT',
+  'VEHICLES_NETWORK_ERROR',
+  'VEHICLES_INVALID_JSON',
+  'VEHICLES_SCHEMA_MISMATCH',
+  'VEHICLES_PAYLOAD_TOO_LARGE',
+  'VEHICLES_CLOCK_INVALID',
+  'VEHICLES_UPSTREAM_SEQUENCE_REGRESSION',
+  'VEHICLES_UPSTREAM_INCONSISTENT',
+  'VEHICLES_VISIBILITY_UNAVAILABLE',
+  'VEHICLES_VISIBILITY_CHANGED',
+  'VEHICLES_INVALID_AGE_HEADER',
+  'VEHICLES_INVALID_RESPONSE',
+  'VEHICLES_UNAUTHORIZED',
+]));
 
 export const VEHICLE_BADGE_LABELS = Object.freeze({
   vehicle: '実座標',
@@ -306,9 +328,12 @@ export function buildCarGeometry(car) {
  */
 export function resolveCarInterpolation(prevVehicle, nextVehicle, alpha, opts = {}) {
   const a = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 1));
-  const prevCars = new Map();
-  if (prevVehicle && Array.isArray(prevVehicle.cars)) {
-    for (const c of prevVehicle.cars) prevCars.set(c.index, c);
+  let prevCars = opts.prevCarsMap instanceof Map ? opts.prevCarsMap : null;
+  if (!prevCars) {
+    prevCars = new Map();
+    if (prevVehicle && Array.isArray(prevVehicle.cars)) {
+      for (const c of prevVehicle.cars) prevCars.set(c.index, c);
+    }
   }
   const nextCars = nextVehicle.cars || [];
   const hasPrevVehicle = Boolean(prevVehicle);
@@ -519,6 +544,7 @@ export function buildVehicleRenderable(vehicle, resolvedCars, opts = {}) {
     sessionId: opts.sessionId || null,
     sequence: opts.sequence ?? null,
     capturedAt: opts.capturedAt ?? null,
+    renderedAt: opts.renderedAt ?? null,
     partial: Boolean(opts.partial),
     routeId: vehicle.routeId,
     routeIdNormalized,
@@ -576,25 +602,284 @@ export function interpolateVehiclePair(prevVehicle, nextVehicle, alpha, opts = {
   };
 }
 
-export function interpolateSnapshotPair(prevSnapshot, nextSnapshot, alpha, opts = {}) {
-  const prevById = new Map();
-  if (prevSnapshot && Array.isArray(prevSnapshot.vehicles)) {
-    for (const v of prevSnapshot.vehicles) prevById.set(v.id, v);
+function buildSnapshotMaps(snapshot, includeCars = true) {
+  const byId = new Map();
+  const carsById = includeCars ? new Map() : null;
+  if (snapshot && Array.isArray(snapshot.vehicles)) {
+    for (const v of snapshot.vehicles) {
+      byId.set(v.id, v);
+      if (includeCars) {
+        const cars = new Map();
+        if (Array.isArray(v.cars)) {
+          for (const c of v.cars) cars.set(c.index, c);
+        }
+        carsById.set(v.id, cars);
+      }
+    }
   }
+  return { byId, carsById };
+}
+
+function mapsFor(source) {
+  if (!source) return null;
+  if (source.byId instanceof Map) {
+    return {
+      byId: source.byId,
+      carsById: source.carsById instanceof Map ? source.carsById : new Map(),
+    };
+  }
+  if (source.vehiclesById instanceof Map) {
+    return {
+      byId: source.vehiclesById,
+      carsById: source.carsByVehicleId instanceof Map ? source.carsByVehicleId : new Map(),
+    };
+  }
+  return buildSnapshotMaps(source, true);
+}
+
+function rawLatestResolvedCars(vehicle, reason = 'latest_raw') {
+  return (vehicle.cars || []).map((c) => ({
+    index: c.index,
+    anchor1: [c.anchor1[0], c.anchor1[1], c.anchor1[2]],
+    anchor2: [c.anchor2[0], c.anchor2[1], c.anchor2[2]],
+    length: c.length,
+    width: c.width,
+    interpolated: false,
+    snapped: true,
+    reason,
+  }));
+}
+
+function buildResolvedVehicleModel(latestVehicle, resolvedCars, opts = {}) {
+  const model = buildVehicleRenderable(latestVehicle, resolvedCars, opts);
+  if (!model) return null;
+  const snappedCars = resolvedCars.filter((c) => c.snapped).length;
+  return {
+    ...model,
+    renderedAt: opts.renderedAt ?? null,
+    interpolation: {
+      alpha: opts.alpha ?? 1,
+      clamped: opts.clamped ?? null,
+      segment: opts.segment || null,
+      snapped: snappedCars === resolvedCars.length,
+      reason: opts.reason || (resolvedCars.some((c) => c.interpolated) ? 'interpolated' : 'latest'),
+      cars: resolvedCars.map((c) => ({
+        index: c.index,
+        interpolated: c.interpolated,
+        snapped: c.snapped,
+        reason: c.reason,
+      })),
+    },
+  };
+}
+
+/**
+ * Render at a selected adjacent snapshot segment (V-R01). Presence and car index sets come from
+ * the latest snapshot only; the selected pair (which may be older than latest when rendering
+ * 1500 ms behind with 3 stored generations) provides the two interpolation endpoints.
+ */
+function interpolateDisplayVehicles(latestSnapshot, pairPrev, pairNext, alpha, opts = {}) {
+  if (!latestSnapshot) return { alpha: 1, vehicles: [] };
+  const a = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 1));
+  const latestMaps = mapsFor(opts.latestMaps || latestSnapshot);
+  const prevMaps = pairPrev ? mapsFor(opts.prevMaps || pairPrev) : null;
+  const nextMaps = pairNext ? mapsFor(opts.nextMaps || pairNext) : null;
   const vehicles = [];
-  for (const nextVehicle of (nextSnapshot?.vehicles || [])) {
-    const prevVehicle = prevById.get(nextVehicle.id) || null;
-    const model = interpolateVehiclePair(prevVehicle, nextVehicle, alpha, {
+  const latestList = latestSnapshot.vehicles || [];
+  for (let vi = 0; vi < latestList.length; vi++) {
+    const latestVehicle = latestList[vi];
+    const prevVehicle = prevMaps ? (prevMaps.byId.get(latestVehicle.id) || null) : null;
+    const nextVehicle = nextMaps ? (nextMaps.byId.get(latestVehicle.id) || null) : null;
+    const baseOpts = {
       ...opts,
-      prevCapturedAt: prevSnapshot?.capturedAt,
-      nextCapturedAt: nextSnapshot?.capturedAt,
-      sessionId: nextSnapshot?.sessionId,
-      sequence: nextSnapshot?.sequence,
-      partial: nextSnapshot?.partial,
+      sessionId: opts.sessionId ?? latestSnapshot.sessionId,
+      sequence: opts.sequence ?? latestSnapshot.sequence,
+      partial: opts.partial ?? latestSnapshot.partial,
+      capturedAt: opts.capturedAt ?? latestSnapshot.capturedAt,
+      renderedAt: opts.renderedAt ?? null,
+      alpha: a,
+    };
+    if (!prevVehicle || !nextVehicle || !pairPrev || !pairNext) {
+      const rawCars = rawLatestResolvedCars(latestVehicle, !pairPrev || !pairNext ? 'single_generation' : 'missing_vehicle');
+      const model = buildResolvedVehicleModel(latestVehicle, rawCars, {
+        ...baseOpts,
+        alpha: 1,
+        clamped: opts.clamped ?? null,
+        segment: opts.segment || null,
+        reason: !pairPrev || !pairNext ? 'single_generation' : 'missing_vehicle',
+        renderedAt: opts.renderedAt ?? null,
+      });
+      if (model) vehicles.push(model);
+      continue;
+    }
+    const routeUnchanged = prevVehicle.routeId === nextVehicle.routeId
+      && nextVehicle.routeId === latestVehicle.routeId;
+    const prevEntryTs = pairPrev.capturedAt ?? prevVehicle.capturedAt;
+    const nextEntryTs = pairNext.capturedAt ?? nextVehicle.capturedAt;
+    let resolvedPair = routeUnchanged
+      ? resolveCarInterpolation(
+          { ...prevVehicle, capturedAt: prevEntryTs },
+          { ...nextVehicle, capturedAt: nextEntryTs },
+          a,
+          {
+            ...opts,
+            prevCarsMap: prevMaps.carsById.get(latestVehicle.id) || null,
+            prevCapturedAt: prevEntryTs,
+            nextCapturedAt: nextEntryTs,
+          }
+        )
+      : null;
+    if (!routeUnchanged || (resolvedPair && resolvedPair.snapped)) {
+      const reason = !routeUnchanged ? 'route_change' : resolvedPair.reason;
+      const rawCars = rawLatestResolvedCars(latestVehicle, reason);
+      const model = buildResolvedVehicleModel(latestVehicle, rawCars, {
+        ...baseOpts,
+        alpha: 1,
+        clamped: opts.clamped ?? null,
+        segment: opts.segment || null,
+        reason,
+      });
+      if (model) vehicles.push(model);
+      continue;
+    }
+    const byIndex = new Map(resolvedPair.cars.map((c) => [c.index, c]));
+    const latestCars = [];
+    for (const lc of latestVehicle.cars || []) {
+      const match = byIndex.get(lc.index);
+      if (match && !match.snapped) {
+        latestCars.push({
+          index: lc.index,
+          anchor1: match.anchor1,
+          anchor2: match.anchor2,
+          length: lc.length,
+          width: lc.width,
+          interpolated: match.interpolated,
+          snapped: false,
+          reason: match.reason,
+        });
+      } else {
+        latestCars.push({
+          index: lc.index,
+          anchor1: [lc.anchor1[0], lc.anchor1[1], lc.anchor1[2]],
+          anchor2: [lc.anchor2[0], lc.anchor2[1], lc.anchor2[2]],
+          length: lc.length,
+          width: lc.width,
+          interpolated: false,
+          snapped: true,
+          reason: match ? match.reason : 'missing_in_segment',
+        });
+      }
+    }
+    const model = buildResolvedVehicleModel(latestVehicle, latestCars, {
+      ...baseOpts,
+      alpha: a,
+      clamped: opts.clamped ?? null,
+      segment: {
+        fromCapturedAt: prevEntryTs,
+        toCapturedAt: nextEntryTs,
+        fromSequence: pairPrev.sequence ?? null,
+        toSequence: pairNext.sequence ?? null,
+      },
+      reason: resolvedPair.reason,
     });
     if (model) vehicles.push(model);
   }
-  return { alpha: Math.max(0, Math.min(1, alpha)), vehicles };
+  return { alpha: a, vehicles };
+}
+
+export function interpolateSnapshotPair(prevSnapshot, nextSnapshot, alpha, opts = {}) {
+  const prevMaps = buildSnapshotMaps(prevSnapshot, true);
+  const nextMaps = buildSnapshotMaps(nextSnapshot, false);
+  return interpolateDisplayVehicles(nextSnapshot, prevSnapshot, nextSnapshot, alpha, {
+    ...opts,
+    prevMaps,
+    nextMaps,
+    latestMaps: nextMaps,
+  });
+}
+
+export function interpolateVehicleDisplaySet({ latestSnapshot, prevSnapshot, nextSnapshot, alpha, opts = {} }) {
+  return interpolateDisplayVehicles(latestSnapshot, prevSnapshot, nextSnapshot, alpha, opts);
+}
+
+function segmentsAllFinite(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) return false;
+  for (const s of segments) {
+    if (!s || !Number.isFinite(s.x1) || !Number.isFinite(s.y1) || !Number.isFinite(s.z1)
+      || !Number.isFinite(s.x2) || !Number.isFinite(s.y2) || !Number.isFinite(s.z2)) return false;
+  }
+  return true;
+}
+
+/** Arithmetic mean of valid car-body endpoints' centers (same definition for real and estimate). */
+export function computeTrainBodyCenterFromSegments(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) return null;
+  let sx = 0, sy = 0, sz = 0;
+  let count = 0;
+  for (const s of segments) {
+    if (!s || !Number.isFinite(s.x1) || !Number.isFinite(s.y1) || !Number.isFinite(s.z1)
+      || !Number.isFinite(s.x2) || !Number.isFinite(s.y2) || !Number.isFinite(s.z2)) continue;
+    sx += (s.x1 + s.x2) * 0.5;
+    sy += (s.y1 + s.y2) * 0.5;
+    sz += (s.z1 + s.z2) * 0.5;
+    count++;
+  }
+  if (count === 0) return null;
+  return { x: sx / count, y: sy / count, z: sz / count, count };
+}
+
+export const computeTrainBodyCenter = computeTrainBodyCenterFromSegments;
+
+function carIndexConsistent(realSegs, estimateSegs) {
+  if (realSegs.length !== estimateSegs.length) return false;
+  const rIdx = realSegs.map((s) => s?.index);
+  const eIdx = estimateSegs.map((s) => s?.index);
+  const rHas = rIdx.every((i) => Number.isInteger(i));
+  const eHas = eIdx.every((i) => Number.isInteger(i));
+  if (!rHas || !eHas) return true; // both counts already matched; legacy synthetic segments may omit indexes
+  const rs = rIdx.slice().sort((a, b) => a - b);
+  const es = eIdx.slice().sort((a, b) => a - b);
+  for (let i = 0; i < rs.length; i++) if (rs[i] !== es[i]) return false;
+  return true;
+}
+
+/**
+ * V-R02 pure comparison input check for simultaneous real (raw latest snapshot) and estimate
+ * (re-evaluated at the same capturedAt) train models.
+ */
+export function evaluateVehicleEstimateComparison({ partial = false, realTrain, estimateTrain } = {}) {
+  if (partial) return { included: false, reason: 'partial_snapshot' };
+  if (!realTrain || !estimateTrain) return { included: false, reason: 'out_of_range' };
+  if (estimateTrain.uidAmbiguous) return { included: false, reason: 'ambiguous_uid' };
+  if (!segmentsAllFinite(realTrain.carSegs) || !segmentsAllFinite(estimateTrain.carSegs)) {
+    return { included: false, reason: 'invalid_coords' };
+  }
+  const realCenter = computeTrainBodyCenterFromSegments(realTrain.carSegs);
+  const estimateCenter = computeTrainBodyCenterFromSegments(estimateTrain.carSegs);
+  if (!realCenter || !estimateCenter) return { included: false, reason: 'invalid_coords' };
+  if (!carIndexConsistent(realTrain.carSegs, estimateTrain.carSegs)) {
+    return { included: false, reason: 'consist_mismatch', realCenter, estimateCenter };
+  }
+  const vehicleSpeedKmh = Number(realTrain.speedKmh ?? 0);
+  const estimateSpeedKmh = Number(estimateTrain.speedKmh ?? 0);
+  if (!Number.isFinite(vehicleSpeedKmh) || !Number.isFinite(estimateSpeedKmh)) {
+    return { included: false, reason: 'invalid_coords', realCenter, estimateCenter };
+  }
+  const dx = estimateCenter.x - realCenter.x;
+  const dy = estimateCenter.y - realCenter.y;
+  const dz = estimateCenter.z - realCenter.z;
+  return {
+    included: true,
+    reason: null,
+    realCenter,
+    estimateCenter,
+    vehiclePosition: realCenter,
+    estimatePosition: estimateCenter,
+    distance3d: Math.hypot(dx, dy, dz),
+    horizontalDistance: Math.hypot(dx, dz),
+    yDiff: dy,
+    speedDiffKmh: vehicleSpeedKmh - estimateSpeedKmh,
+  };
 }
 
 /**
@@ -641,6 +926,19 @@ export function selectVehicleSource(input) {
   };
 }
 
+export function parseVehicleAgeHeaderMs(raw) {
+  if (typeof raw !== 'string') return null;
+  if (!/^(0|[1-9]\d*)$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function normalizeAgeMeta(raw) {
+  if (typeof raw === 'string') return parseVehicleAgeHeaderMs(raw);
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return raw;
+  return null;
+}
+
 export function computeVehicleRetryDelayMs(failureCount, random = Math.random) {
   const n = Math.max(1, Math.floor(Number(failureCount) || 1));
   const schedule = [1000, 2000, 4000, 8000, 15000];
@@ -651,8 +949,7 @@ export function computeVehicleRetryDelayMs(failureCount, random = Math.random) {
 }
 
 function makeEntry(snapshot, meta, sessionEpoch) {
-  const vehiclesById = new Map();
-  for (const v of snapshot.vehicles) vehiclesById.set(v.id, v);
+  const { byId: vehiclesById, carsById: carsByVehicleId } = buildSnapshotMaps(snapshot);
   return {
     snapshot,
     sessionId: snapshot.sessionId,
@@ -666,19 +963,20 @@ function makeEntry(snapshot, meta, sessionEpoch) {
     baseAgeMs: meta.ageMs + meta.rttMs,
     sessionEpoch,
     vehiclesById,
+    carsByVehicleId,
   };
 }
 
 export class VehicleSyncState {
   constructor(opts = {}) {
     this.dimension = opts.dimension || VEHICLE_DIMENSION;
-    this.maxAgeMs = opts.maxAgeMs ?? VEHICLE_MAX_SNAPSHOT_AGE_MS;
+    this.maxAgeMs = Math.min(VEHICLE_MAX_SNAPSHOT_AGE_MS, opts.maxAgeMs ?? VEHICLE_MAX_SNAPSHOT_AGE_MS);
     this.interpolationDelayMs = opts.interpolationDelayMs ?? VEHICLE_INTERPOLATION_DELAY_MS;
     this.interpolationGapMs = opts.interpolationGapMs ?? VEHICLE_INTERPOLATION_GAP_MS;
     this.idleResetMs = opts.idleResetMs ?? VEHICLE_IDLE_INTERPOLATION_RESET_MS;
     this.maxBytes = opts.maxBytes ?? VEHICLE_MAX_JSON_BYTES;
     this._nowPerf = opts.nowPerf || (() => performance.now());
-    this._entries = []; // max 2, chronological
+    this._entries = []; // max 3, chronological
     this._currentSessionId = null;
     this._supersededSessions = new Set();
     this._lastSequence = -1;
@@ -696,6 +994,7 @@ export class VehicleSyncState {
     this._lastSessionChangedPerf = null;
     this._interpolationResetReason = null;
     this._sequenceGaps = 0;
+    this._interpolationClamps = { beforeOldest: 0, afterLatest: 0, total: 0 };
   }
 
   beginRequest() {
@@ -824,8 +1123,8 @@ export class VehicleSyncState {
 
     const rawAgeHeader = meta.ageMs !== undefined ? meta.ageMs
       : (meta.relayAgeMs !== undefined ? meta.relayAgeMs : meta.vehicleAgeMs);
-    const ageHeader = rawAgeHeader === undefined ? NaN : Number(rawAgeHeader);
-    if (!isFiniteNumber(ageHeader) || ageHeader < 0) {
+    const ageHeader = normalizeAgeMeta(rawAgeHeader);
+    if (ageHeader === null) {
       this.markError('VEHICLES_INVALID_AGE_HEADER', { nowPerf, detail: 'bad_age_header' });
       return { accepted: false, reason: 'invalid_age_header', error: 'VEHICLES_INVALID_AGE_HEADER' };
     }
@@ -838,6 +1137,17 @@ export class VehicleSyncState {
     if (!Number.isFinite(nowPerf)) {
       this.markError('VEHICLES_INVALID_CLOCK', { nowPerf: 0, detail: 'bad_clock' });
       return { accepted: false, reason: 'invalid_clock', error: 'VEHICLES_INVALID_CLOCK' };
+    }
+    // Freshness ceiling is enforced before mutating session/sequence/history. A stale response
+    // must never overwrite a still-fresh generation or mask an expired one as recovery.
+    if (ageHeader + rttMs > this.maxAgeMs) {
+      this.markError('VEHICLES_STALE', { nowPerf, detail: 'stale_snapshot' });
+      return {
+        accepted: false,
+        reason: 'stale_snapshot',
+        error: 'VEHICLES_STALE',
+        ageMs: ageHeader + rttMs,
+      };
     }
 
     const snapshot = validation.snapshot;
@@ -937,7 +1247,7 @@ export class VehicleSyncState {
   }
 
   getPreviousEntry() {
-    return this._entries.length > 1 ? this._entries[0] : null;
+    return this._entries.length > 1 ? this._entries[this._entries.length - 2] : null;
   }
 
   getEntries() {
@@ -992,32 +1302,91 @@ export class VehicleSyncState {
   }
 
   getInterpolationState(nowPerf) {
-    const latest = this.getLatestEntry();
-    const previous = this.getPreviousEntry();
+    const entries = this._entries;
+    const latest = entries.length > 0 ? entries[entries.length - 1] : null;
     if (!latest) {
-      return { hasPair: false, alpha: 1, renderTimeMs: null, previous: null, latest: null, reason: 'no_snapshot' };
+      return { hasPair: false, alpha: 1, renderTimeMs: null, previous: null, next: null, latest: null, reason: 'no_snapshot' };
     }
     const renderTimeMs = this.getRenderTimeMs(nowPerf);
-    if (!previous || previous.sessionId !== latest.sessionId) {
-      return { hasPair: false, alpha: 1, renderTimeMs, previous: null, latest, reason: 'single_generation' };
+    if (entries.length < 2) {
+      return { hasPair: false, alpha: 1, renderTimeMs, previous: null, next: null, latest, reason: 'single_generation' };
     }
-    const span = latest.capturedAt - previous.capturedAt;
+    // Defensive: all retained entries must share a session and ascending capturedAt.
+    const sameSession = entries.every((e) => e.sessionId === latest.sessionId);
+    let ascending = true;
+    for (let i = 1; i < entries.length; i++) {
+      if (!(entries[i].capturedAt > entries[i - 1].capturedAt)) ascending = false;
+    }
+    if (!sameSession || !ascending) {
+      return { hasPair: false, alpha: 1, renderTimeMs, previous: null, next: null, latest, reason: 'invalid_history' };
+    }
+
+    let prev;
+    let next;
+    let clamped = null;
+    if (renderTimeMs <= entries[0].capturedAt) {
+      prev = entries[0];
+      next = entries[1];
+      clamped = 'before_oldest';
+      this._interpolationClamps.beforeOldest++;
+      this._interpolationClamps.total++;
+    } else if (renderTimeMs >= latest.capturedAt) {
+      prev = entries[entries.length - 2];
+      next = latest;
+      clamped = 'after_latest';
+      this._interpolationClamps.afterLatest++;
+      this._interpolationClamps.total++;
+    } else {
+      for (let i = 0; i < entries.length - 1; i++) {
+        if (renderTimeMs >= entries[i].capturedAt && renderTimeMs <= entries[i + 1].capturedAt) {
+          prev = entries[i];
+          next = entries[i + 1];
+          break;
+        }
+      }
+      if (!prev || !next) {
+        prev = entries[entries.length - 2];
+        next = latest;
+        clamped = renderTimeMs < latest.capturedAt ? 'before_oldest' : 'after_latest';
+        this._interpolationClamps.beforeOldest += clamped === 'before_oldest' ? 1 : 0;
+        this._interpolationClamps.afterLatest += clamped === 'after_latest' ? 1 : 0;
+        this._interpolationClamps.total++;
+      }
+    }
+    const span = next.capturedAt - prev.capturedAt;
     if (!(span > 0)) {
-      return { hasPair: false, alpha: 1, renderTimeMs, previous, latest, reason: 'invalid_span' };
+      return { hasPair: false, alpha: 1, renderTimeMs, previous: prev, next, latest, reason: 'invalid_span' };
     }
-    const rawAlpha = (renderTimeMs - previous.capturedAt) / span;
+    const rawAlpha = (renderTimeMs - prev.capturedAt) / span;
     const alpha = Math.max(0, Math.min(1, rawAlpha));
     return {
       hasPair: true,
       alpha,
       rawAlpha,
-      beforePrevious: renderTimeMs < previous.capturedAt,
+      clamped,
+      beforePrevious: renderTimeMs < entries[0].capturedAt,
       afterLatest: renderTimeMs > latest.capturedAt,
       renderTimeMs,
-      previous,
+      previous: prev,
+      next,
       latest,
-      reason: 'ok',
+      segmentIndex: entries.indexOf(prev),
+      reason: clamped || 'ok',
     };
+  }
+
+  getLatestRawVehicles(opts = {}) {
+    const latest = this.getLatestEntry();
+    if (!latest) return [];
+    return interpolateDisplayVehicles(latest.snapshot, null, null, 1, {
+      ...opts,
+      latestMaps: latest,
+      sessionId: latest.sessionId,
+      sequence: latest.sequence,
+      partial: latest.partial,
+      capturedAt: latest.capturedAt,
+      renderedAt: latest.capturedAt,
+    }).vehicles;
   }
 
   getRenderableVehicles(nowPerf, opts = {}) {
@@ -1025,19 +1394,29 @@ export class VehicleSyncState {
     const latest = this.getLatestEntry();
     if (!latest) return [];
     const interp = this.getInterpolationState(nowPerf);
-    if (interp.hasPair) {
-      return interpolateSnapshotPair(interp.previous.snapshot, latest.snapshot, interp.alpha, {
+    if (interp.hasPair && interp.previous && interp.next) {
+      return interpolateDisplayVehicles(latest.snapshot, interp.previous.snapshot, interp.next.snapshot, interp.alpha, {
         ...opts,
+        latestMaps: latest,
+        prevMaps: interp.previous,
+        nextMaps: interp.next,
         sessionId: latest.sessionId,
         sequence: latest.sequence,
         partial: latest.partial,
+        capturedAt: latest.capturedAt,
+        renderedAt: interp.renderTimeMs,
+        clamped: interp.clamped,
+        interpolationGapMs: this.interpolationGapMs,
       }).vehicles;
     }
-    return interpolateSnapshotPair(null, latest.snapshot, 1, {
+    return interpolateDisplayVehicles(latest.snapshot, null, null, 1, {
       ...opts,
+      latestMaps: latest,
       sessionId: latest.sessionId,
       sequence: latest.sequence,
       partial: latest.partial,
+      capturedAt: latest.capturedAt,
+      renderedAt: interp.renderTimeMs,
     }).vehicles;
   }
 
@@ -1075,10 +1454,38 @@ export class VehicleSyncState {
       sequenceGaps: this._sequenceGaps,
       interpolationResetReason: this._interpolationResetReason,
       entries: this._entries.length,
+      interpolationClamps: { ...this._interpolationClamps },
       fetchState: this._fetchState,
       lastError: this._lastError,
     };
   }
+}
+
+function readChunkWithAbort(reader, signal) {
+  if (!signal) return reader.read();
+  if (signal.aborted) {
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    return Promise.reject(err);
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    reader.read().then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
 }
 
 async function readResponseBodyLimited(response, maxBytes, signal) {
@@ -1107,12 +1514,7 @@ async function readResponseBodyLimited(response, maxBytes, signal) {
   let total = 0;
   try {
     while (true) {
-      if (signal?.aborted) {
-        const err = new Error('aborted');
-        err.name = 'AbortError';
-        throw err;
-      }
-      const { done, value } = await reader.read();
+      const { done, value } = await readChunkWithAbort(reader, signal);
       if (done) break;
       if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
@@ -1124,6 +1526,9 @@ async function readResponseBodyLimited(response, maxBytes, signal) {
       }
       chunks.push(value);
     }
+  } catch (err) {
+    try { await reader.cancel(); } catch { /* ignore */ }
+    throw err;
   } finally {
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
@@ -1334,36 +1739,33 @@ export class VehiclePoller {
         return;
       }
 
-      if (status === 404) {
-        let code = VEHICLE_DISABLED_CODE;
-        try {
-          const body = await readResponseBodyLimited(res, 4096, controller.signal);
-          const parsed = JSON.parse(body.text);
-          if (typeof parsed?.error === 'string' && /^[A-Z0-9_]{1,64}$/.test(parsed.error)) code = parsed.error;
-        } catch { /* keep 404 default */ }
-        if (!isCurrent() && !ctx.abortedByLifecycle) return;
-        if (ctx.abortedByLifecycle) return;
-        this.state.markDisabled({ nowPerf: this.nowPerf(), code });
-        this._finish(ctx);
-        this._clearScheduled();
-        this.onDisabled({ code, status: 404 });
-        this.onStateChange();
-        return;
-      }
-
       if (!res?.ok) {
-        let code = `VEHICLES_HTTP_${status}`;
+        let code = null;
         try {
           const body = await readResponseBodyLimited(res, 4096, controller.signal);
           const parsed = JSON.parse(body.text);
-          if (typeof parsed?.error === 'string' && /^[A-Z0-9_]{1,64}$/.test(parsed.error)) code = parsed.error;
-        } catch { /* ignore malformed error body */ }
+          if (typeof parsed?.error === 'string'
+            && (parsed.error === VEHICLE_DISABLED_CODE || VEHICLE_KNOWN_ERROR_CODES.has(parsed.error))) {
+            code = parsed.error;
+          }
+        } catch { /* ignore malformed/oversized error body */ }
         if (!isCurrent()) return;
+        if (status === 404 && code === VEHICLE_DISABLED_CODE) {
+          this.state.markDisabled({ nowPerf: this.nowPerf(), code });
+          this._finish(ctx);
+          this._clearScheduled();
+          this.onDisabled({ code, status: 404 });
+          this.onStateChange();
+          return;
+        }
+        const errCode = status === 404
+          ? 'VEHICLES_HTTP_404'
+          : (code || `VEHICLES_HTTP_${status}`);
         const now = this.nowPerf();
         this._failureCount++;
         const delayMs = computeVehicleRetryDelayMs(this._failureCount, this.random);
-        this.state.markError(code, { nowPerf: now, status });
-        this.onError({ code, status, delayMs, failureCount: this._failureCount });
+        this.state.markError(errCode, { nowPerf: now, status });
+        this.onError({ code: errCode, status, delayMs, failureCount: this._failureCount });
         this.onStateChange();
         this._finish(ctx);
         this._schedule(delayMs);
@@ -1371,10 +1773,10 @@ export class VehiclePoller {
       }
 
       const ageRaw = getResponseHeader(res, 'X-Vehicle-Age-Ms');
-      const ageHeaderMs = ageRaw === null || String(ageRaw).trim() === '' ? NaN : Number(ageRaw);
-      const body = await readResponseBodyLimited(res, this.maxBytes, controller.signal);
-      if (!isCurrent()) return;
-      if (!Number.isFinite(ageHeaderMs) || ageHeaderMs < 0) {
+      const ageHeaderMs = parseVehicleAgeHeaderMs(ageRaw);
+      if (ageHeaderMs === null) {
+        try { await res.body?.cancel?.(); } catch { /* ignore */ }
+        if (!isCurrent()) return;
         const now = this.nowPerf();
         this._failureCount++;
         const delayMs = computeVehicleRetryDelayMs(this._failureCount, this.random);
@@ -1385,6 +1787,8 @@ export class VehiclePoller {
         this._schedule(delayMs);
         return;
       }
+      const body = await readResponseBodyLimited(res, this.maxBytes, controller.signal);
+      if (!isCurrent()) return;
 
       const endPerf = this.nowPerf();
       const rttMs = Math.max(0, endPerf - startPerf);
@@ -1413,10 +1817,10 @@ export class VehiclePoller {
         this._schedule(delayMs);
         return;
       }
-      if (!applied.accepted && (applied.reason === 'invalid_age_header' || applied.reason === 'invalid_rtt')) {
+      if (!applied.accepted && (applied.reason === 'invalid_age_header' || applied.reason === 'invalid_rtt' || applied.reason === 'stale_snapshot')) {
         this._failureCount++;
         const delayMs = computeVehicleRetryDelayMs(this._failureCount, this.random);
-        this.onError({ code: applied.error, status, delayMs, failureCount: this._failureCount });
+        this.onError({ code: applied.error, status, delayMs, failureCount: this._failureCount, reason: applied.reason });
         this.onStateChange();
         this._schedule(delayMs);
         return;
@@ -1509,7 +1913,9 @@ export class VehicleDiagnostics {
     this.acquisitionSamples = [];
     this.resourceSamples = [];
     this.unmatchedCount = 0;
+    this.excludedReasons = {};
     this._sampleKeys = new Set();
+    this._exclusionKeys = new Set();
   }
 
   setEnabled(v) {
@@ -1521,7 +1927,9 @@ export class VehicleDiagnostics {
     this.acquisitionSamples = [];
     this.resourceSamples = [];
     this.unmatchedCount = 0;
+    this.excludedReasons = {};
     this._sampleKeys.clear();
+    this._exclusionKeys.clear();
   }
 
   _pushBounded(arr, value) {
@@ -1598,9 +2006,24 @@ export class VehicleDiagnostics {
     return true;
   }
 
-  recordUnmatched(count = 1) {
-    if (!this.enabled) return;
-    this.unmatchedCount += Math.max(0, Math.floor(count));
+  recordExcluded(reason, count = 1, key = null) {
+    if (!this.enabled) return false;
+    const r = String(reason || 'unknown');
+    if (key) {
+      if (this._exclusionKeys.has(key)) return false;
+      this._exclusionKeys.add(key);
+      if (this._exclusionKeys.size > this.maxSamples * 8) {
+        this._exclusionKeys.delete(this._exclusionKeys.values().next().value);
+      }
+    }
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    this.excludedReasons[r] = (this.excludedReasons[r] || 0) + n;
+    if (r === 'unmatched') this.unmatchedCount += n;
+    return true;
+  }
+
+  recordUnmatched(count = 1, key = null) {
+    return this.recordExcluded('unmatched', count, key);
   }
 
   _stats(values) {
@@ -1632,6 +2055,8 @@ export class VehicleDiagnostics {
         manualCount: this.samples.filter((s) => s.correspondence === 'manual').length,
         autoCount: 0,
         autoMatchingEnabled: false,
+        excluded: { ...this.excludedReasons },
+        excludedTotal: Object.values(this.excludedReasons).reduce((a, b) => a + b, 0),
       },
       acquisition: {
         count: this.acquisitionSamples.length,
@@ -1664,5 +2089,6 @@ export const parseVehicleSnapshot = parseVehicleSnapshotText;
 export const computeCarGeometry = buildCarGeometry;
 export const interpolateVehicleSnapshotPair = interpolateSnapshotPair;
 export const interpolateVehicles = interpolateSnapshotPair;
+export const evaluateVehicleComparison = evaluateVehicleEstimateComparison;
 export const VehicleSyncStore = VehicleSyncState;
 export const VehiclePollingLoop = VehiclePoller;

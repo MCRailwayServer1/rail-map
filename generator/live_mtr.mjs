@@ -9,6 +9,38 @@
 import { fetchMtrJson } from './live_transport.mjs';
 import { correctLiveArrivals } from './live_arrivals.mjs';
 
+const MTR_ROUTE_HEX_RE = /^[0-9a-fA-F]{16}$/;
+
+/**
+ * V-R04 pure public-route allowlist parser for MTR standard Map API metadata.
+ * Fail-closed: routes with non-boolean `hidden`, malformed IDs, or duplicate/conflicting IDs
+ * are excluded. Existing getRoutesMeta() behavior for /api/live is intentionally not changed.
+ */
+export function parsePublicRouteAllowlist(payload) {
+  const routes = payload?.data?.routes;
+  if (!Array.isArray(routes)) {
+    return { ok: false, reason: 'invalid_routes_response', allowlist: null };
+  }
+  const seen = new Set();
+  const conflicted = new Set();
+  const allow = new Set();
+  for (const route of routes) {
+    if (!route || typeof route !== 'object' || Array.isArray(route)) continue;
+    if (typeof route.id !== 'string' || !MTR_ROUTE_HEX_RE.test(route.id)) continue;
+    const id = route.id.toUpperCase();
+    if (seen.has(id)) {
+      conflicted.add(id);
+      allow.delete(id);
+      continue;
+    }
+    seen.add(id);
+    if (typeof route.hidden !== 'boolean') continue;
+    if (route.hidden === false) allow.add(id);
+  }
+  for (const id of conflicted) allow.delete(id);
+  return { ok: true, allowlist: allow };
+}
+
 let cachedRoutesMeta = null;
 let cachedRoutesMetaAt = 0;
 let cachedSnapshot = null;

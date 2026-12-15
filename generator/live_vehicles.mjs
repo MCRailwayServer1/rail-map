@@ -9,12 +9,16 @@
  * - Errors expose only fixed machine codes; secrets and upstream bodies never leave this module.
  */
 
+import { parsePublicRouteAllowlist } from './live_mtr.mjs';
+
 export const LIVE_VEHICLES_DEFAULT_DIMENSION = 'minecraft:overworld';
 export const LIVE_VEHICLES_DEFAULT_CACHE_MS = 250;
 export const LIVE_VEHICLES_DEFAULT_TIMEOUT_MS = 1500;
 export const LIVE_VEHICLES_DEFAULT_MAX_AGE_MS = 2000;
 export const LIVE_VEHICLES_MAX_JSON_BYTES = 4 * 1024 * 1024;
 export const LIVE_VEHICLES_MAX_FUTURE_SKEW_MS = 10_000;
+export const LIVE_VEHICLES_CEILING_AGE_MS = 2000;
+export const LIVE_VEHICLES_DEFAULT_VISIBILITY_TTL_MS = 60_000;
 
 export const VEHICLE_ERROR_CODES = Object.freeze({
   DISABLED: 'VEHICLES_DISABLED',
@@ -31,6 +35,9 @@ export const VEHICLE_ERROR_CODES = Object.freeze({
   PAYLOAD_TOO_LARGE: 'VEHICLES_PAYLOAD_TOO_LARGE',
   CLOCK_INVALID: 'VEHICLES_CLOCK_INVALID',
   SEQUENCE_REGRESSION: 'VEHICLES_UPSTREAM_SEQUENCE_REGRESSION',
+  UPSTREAM_INCONSISTENT: 'VEHICLES_UPSTREAM_INCONSISTENT',
+  VISIBILITY_UNAVAILABLE: 'VEHICLES_VISIBILITY_UNAVAILABLE',
+  VISIBILITY_CHANGED: 'VEHICLES_VISIBILITY_CHANGED',
 });
 
 const LONG_MIN = -(1n << 63n);
@@ -45,36 +52,64 @@ function parseEnvMs(raw, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = 
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
+function normalizeOptionalBaseUrl(raw, label) {
+  const text = String(raw || '').trim();
+  if (!text) return { url: '', error: null };
+  try {
+    const parsed = new URL(text);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { url: '', error: `invalid_protocol_${label}` };
+    }
+    if (parsed.username || parsed.password) {
+      return { url: '', error: `credentials_in_url_not_allowed_${label}` };
+    }
+    if (parsed.search || parsed.hash) {
+      return { url: '', error: `query_or_hash_not_allowed_${label}` };
+    }
+    return { url: parsed.href.replace(/\/+$/, ''), error: null };
+  } catch {
+    return { url: '', error: `invalid_url_${label}` };
+  }
+}
+
 export function getLiveVehiclesConfig(env = process.env) {
   const rawUrl = String(env?.MTR_UTILITIES_API_URL || '').trim();
-  let baseUrl = '';
-  let configError = null;
-  if (rawUrl) {
-    try {
-      const parsed = new URL(rawUrl);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        configError = 'invalid_protocol';
-      } else if (parsed.username || parsed.password) {
-        configError = 'credentials_in_url_not_allowed';
-      } else {
-        baseUrl = parsed.href.replace(/\/+$/, '');
-      }
-    } catch {
-      configError = 'invalid_url';
-    }
-  }
+  const parsedUrl = normalizeOptionalBaseUrl(rawUrl, 'vehicles');
+  const baseUrl = parsedUrl.url;
+  let configError = rawUrl ? parsedUrl.error : null;
+  const mtrBase = normalizeOptionalBaseUrl(env?.MTR_API_URL, 'mtr');
   const dimension = String(env?.LIVE_VEHICLES_DIMENSION || LIVE_VEHICLES_DEFAULT_DIMENSION).trim()
     || LIVE_VEHICLES_DEFAULT_DIMENSION;
+  const rawVisibility = env?.LIVE_VEHICLES_VISIBILITY;
+  const visibilityIsSet = rawVisibility !== undefined && rawVisibility !== null && rawVisibility !== '';
+  const visibilityText = visibilityIsSet ? String(rawVisibility) : '';
+  let visibility = 'public';
+  let visibilityError = null;
+  if (visibilityIsSet) {
+    if (visibilityText === 'public' || visibilityText === 'all') visibility = visibilityText;
+    else {
+      visibility = null;
+      visibilityError = 'invalid_visibility';
+      configError = configError || visibilityError;
+    }
+  }
+  const configuredMaxAge = parseEnvMs(env?.LIVE_VEHICLES_MAX_AGE_MS, LIVE_VEHICLES_CEILING_AGE_MS, { min: 1, max: 60_000 });
   return {
     enabled: Boolean(rawUrl && baseUrl && !configError),
     configured: Boolean(rawUrl),
     configError,
+    visibilityError,
     baseUrl,
+    mtrApiUrl: mtrBase.url,
+    mtrApiConfigError: mtrBase.error,
     token: String(env?.MTR_UTILITIES_API_TOKEN || '').trim(),
     cacheTtlMs: parseEnvMs(env?.LIVE_VEHICLES_CACHE_MS, LIVE_VEHICLES_DEFAULT_CACHE_MS, { min: 0, max: 60_000 }),
     timeoutMs: parseEnvMs(env?.LIVE_VEHICLES_TIMEOUT_MS, LIVE_VEHICLES_DEFAULT_TIMEOUT_MS, { min: 1, max: 60_000 }),
-    maxAgeMs: parseEnvMs(env?.LIVE_VEHICLES_MAX_AGE_MS, LIVE_VEHICLES_DEFAULT_MAX_AGE_MS, { min: 1, max: 60_000 }),
+    // Worker and browser enforce a hard 2000 ms ceiling; this config can only tighten it.
+    maxAgeMs: Math.min(LIVE_VEHICLES_CEILING_AGE_MS, configuredMaxAge),
     maxBytes: parseEnvMs(env?.LIVE_VEHICLES_MAX_BYTES, LIVE_VEHICLES_MAX_JSON_BYTES, { min: 1, max: 64 * 1024 * 1024 }),
+    visibility,
+    visibilityTtlMs: parseEnvMs(env?.LIVE_VEHICLES_VISIBILITY_TTL_MS, LIVE_VEHICLES_DEFAULT_VISIBILITY_TTL_MS, { min: 0, max: LIVE_VEHICLES_DEFAULT_VISIBILITY_TTL_MS }),
     dimension,
   };
 }
@@ -203,6 +238,31 @@ export function validateVehicleSnapshot(data, opts = {}) {
   return { valid: true, ok: true, error: null, errors: [], snapshot: data };
 }
 
+function textFingerprint(text) {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${(hash >>> 0).toString(16)}:${text.length}`;
+}
+
+function setsEqual(a, b) {
+  if (!a || !b || a.size !== b.size) return false;
+  for (const v of a) if (!b.has(v)) return false;
+  return true;
+}
+
+export function filterVehicleSnapshotByVisibility(snapshot, allowlist, visibility = 'public') {
+  if (visibility === 'all') return snapshot;
+  const allowed = allowlist instanceof Set ? allowlist : new Set(allowlist || []);
+  const filtered = snapshot.vehicles.filter((v) => {
+    if (typeof v.routeId !== 'string') return false;
+    return allowed.has(v.routeId.toUpperCase());
+  });
+  return { ...snapshot, vehicles: filtered };
+}
+
 class VehicleRelayError extends Error {
   constructor(code, category, details = {}) {
     super(code);
@@ -303,13 +363,27 @@ export function createLiveVehiclesClient(options = {}) {
     log = console,
   } = options;
 
-  let cached = null; // { snapshot, baseAgeMs, receivedPerf, capturedAt, sequence, sessionId }
+  let cached = null; // { snapshot(filtered), baseAgeMs, receivedPerf, capturedAt, sequence, sessionId, fingerprint, visibilityGeneration }
   let cacheValidUntilPerf = -Infinity;
   let nextFetchAllowedAtPerf = -Infinity;
   let consecutiveFailures = 0;
   let inflightPromise = null;
   let lastAcceptedSessionId = null;
   let lastAcceptedSequence = -1;
+  let lastAcceptedFingerprint = null;
+  let lastAcceptedCapturedAt = null;
+  let lastAcceptedAnchor = null; // monotonic age anchor for duplicate sequence consistency
+  let lastServed = null; // { sessionId, sequence, visibilityGeneration }
+  let visibilityState = {
+    allowlist: null,
+    generation: 0,
+    fetchedPerf: null,
+    validUntilPerf: -Infinity,
+  };
+  let visibilityInflight = null;
+  let visibilityNextFetchAllowedPerf = -Infinity;
+  let visibilityFailures = 0;
+  let visibilityLastError = null;
   let lastErrorInfo = null;
   let lastLogAt = -Infinity;
   let lastLogMessage = '';
@@ -363,8 +437,7 @@ export function createLiveVehiclesClient(options = {}) {
     };
   }
 
-  async function fetchOnce(config) {
-    const requestUrl = `${config.baseUrl}/api/v1/vehicles?dimension=${encodeURIComponent(config.dimension)}`;
+  async function fetchJsonWithTimeout(url, config, extraHeaders = {}) {
     const controller = new AbortController();
     let timedOut = false;
     let timeoutHandle = null;
@@ -375,15 +448,10 @@ export function createLiveVehiclesClient(options = {}) {
         reject(new VehicleRelayError(VEHICLE_ERROR_CODES.TIMEOUT, 'timeout'));
       }, config.timeoutMs);
     });
-
-    const startPerf = nowPerf();
-    const headers = { Accept: 'application/json' };
-    if (config.token) headers.Authorization = `Bearer ${config.token}`;
-
     const work = (async () => {
-      const res = await fetchImpl(requestUrl, {
+      const res = await fetchImpl(url, {
         method: 'GET',
-        headers,
+        headers: { Accept: 'application/json', ...extraHeaders },
         redirect: 'error',
         signal: controller.signal,
       });
@@ -396,7 +464,6 @@ export function createLiveVehiclesClient(options = {}) {
         throw new VehicleRelayError(VEHICLE_ERROR_CODES.UPSTREAM_REDIRECT, 'upstream_redirect', { upstreamStatus: status });
       }
       if (status === 401 || status === 404 || !res.ok) {
-        // Cancel the upstream body only so error text can never leak or block keep-alive reuse.
         try {
           if (res.body && typeof res.body.cancel === 'function') await res.body.cancel();
           else if (res.body && typeof res.body.getReader === 'function') {
@@ -417,16 +484,115 @@ export function createLiveVehiclesClient(options = {}) {
       return { res, text, bytes, serverTimeHeader, status };
     })();
     work.catch(() => {});
-
-    let result;
     try {
-      result = await Promise.race([work, timeoutPromise]);
+      return await Promise.race([work, timeoutPromise]);
     } catch (err) {
       throw describeFetchError(err, timedOut);
     } finally {
       if (timeoutHandle !== null) clearTimeout(timeoutHandle);
     }
+  }
 
+  async function fetchVisibilityMetadataOnce(config) {
+    if (config.mtrApiConfigError) {
+      throw new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE, 'visibility_unavailable', { reason: config.mtrApiConfigError });
+    }
+    if (!config.mtrApiUrl) {
+      throw new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE, 'visibility_unavailable', { reason: 'mtr_api_url_missing' });
+    }
+    const requestUrl = `${config.mtrApiUrl}/mtr/api/map/stations-and-routes`;
+    let result;
+    try {
+      result = await fetchJsonWithTimeout(requestUrl, config);
+    } catch (err) {
+      const relayErr = err instanceof VehicleRelayError ? err : describeFetchError(err, false);
+      throw new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE, 'visibility_unavailable', {
+        reason: relayErr.category,
+        upstreamStatus: relayErr.details?.upstreamStatus ?? null,
+      });
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(result.text);
+    } catch {
+      throw new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE, 'visibility_unavailable', { reason: 'invalid_json' });
+    }
+    const allow = parsePublicRouteAllowlist(parsed);
+    if (!allow.ok) {
+      throw new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE, 'visibility_unavailable', { reason: allow.reason });
+    }
+    return allow.allowlist;
+  }
+
+  async function ensureVisibility(config) {
+    const now = nowPerf();
+    if (visibilityState.allowlist && now < visibilityState.validUntilPerf) {
+      return { ok: true, allowlist: visibilityState.allowlist, generation: visibilityState.generation };
+    }
+    if (visibilityState.allowlist && now >= visibilityState.validUntilPerf) {
+      // Expired public metadata always takes priority over the short vehicle cache.
+      cached = null;
+      cacheValidUntilPerf = -Infinity;
+    }
+    if (now < visibilityNextFetchAllowedPerf) {
+      return {
+        ok: false,
+        error: VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE,
+        category: 'visibility_unavailable',
+      };
+    }
+    if (visibilityInflight) return visibilityInflight;
+    visibilityInflight = (async () => {
+      const newAllowlist = await fetchVisibilityMetadataOnce(config);
+      const endPerf = nowPerf();
+      const oldAllowlist = visibilityState.allowlist;
+      const changed = Boolean(oldAllowlist) && !setsEqual(oldAllowlist, newAllowlist);
+      visibilityState.allowlist = newAllowlist;
+      visibilityState.fetchedPerf = endPerf;
+      visibilityState.validUntilPerf = endPerf + config.visibilityTtlMs;
+      visibilityFailures = 0;
+      visibilityLastError = null;
+      visibilityNextFetchAllowedPerf = -Infinity;
+      if (changed) {
+        visibilityState.generation++;
+        cached = null;
+        cacheValidUntilPerf = -Infinity;
+      }
+      return {
+        ok: true,
+        allowlist: newAllowlist,
+        generation: visibilityState.generation,
+      };
+    })()
+      .catch((err) => {
+        visibilityFailures++;
+        visibilityNextFetchAllowedPerf = nowPerf() + computeRetryBackoffMs(visibilityFailures);
+        const relayErr = err instanceof VehicleRelayError
+          ? err
+          : new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE, 'visibility_unavailable');
+        visibilityLastError = {
+          code: VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE,
+          category: relayErr.category || 'visibility_unavailable',
+          details: relayErr.details || null,
+          atPerf: nowPerf(),
+        };
+        rateLimitedLog('error', VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE, 'visibility');
+        return {
+          ok: false,
+          error: VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE,
+          category: 'visibility_unavailable',
+        };
+      })
+      .finally(() => {
+        visibilityInflight = null;
+      });
+    return visibilityInflight;
+  }
+
+  async function fetchOnce(config, visibilityContext) {
+    const requestUrl = `${config.baseUrl}/api/v1/vehicles?dimension=${encodeURIComponent(config.dimension)}`;
+    const startPerf = nowPerf();
+    const result = await fetchJsonWithTimeout(requestUrl, config, config.token ? { Authorization: `Bearer ${config.token}` } : {});
     const endPerf = nowPerf();
     const rttMs = Math.max(0, endPerf - startPerf);
     stats.lastRttMs = rttMs;
@@ -458,35 +624,80 @@ export function createLiveVehiclesClient(options = {}) {
     if (!Number.isFinite(rawAgeAtHeader) || rawAgeAtHeader < -LIVE_VEHICLES_MAX_FUTURE_SKEW_MS) {
       throw new VehicleRelayError(VEHICLE_ERROR_CODES.CLOCK_INVALID, 'clock_invalid', { reason: 'implausible_age' });
     }
-    // Small negative skew (within maxFutureSkew) clamps to zero; full request elapsed is then
-    // added conservatively so clock correction can never make a snapshot look newer than it is.
-    const baseAgeMs = Math.max(0, rawAgeAtHeader) + rttMs;
-    if (!Number.isFinite(baseAgeMs) || baseAgeMs < 0) {
+    const newBaseAgeMs = Math.max(0, rawAgeAtHeader) + rttMs;
+    if (!Number.isFinite(newBaseAgeMs) || newBaseAgeMs < 0) {
       throw new VehicleRelayError(VEHICLE_ERROR_CODES.CLOCK_INVALID, 'clock_invalid', { reason: 'non_finite_age' });
     }
-    if (baseAgeMs > config.maxAgeMs) {
-      throw new VehicleRelayError(VEHICLE_ERROR_CODES.STALE, 'stale', { ageMs: baseAgeMs, maxAgeMs: config.maxAgeMs });
-    }
 
-    if (lastAcceptedSessionId === snapshot.sessionId && snapshot.sequence < lastAcceptedSequence) {
+    const fingerprint = textFingerprint(result.text);
+    const sameSession = lastAcceptedSessionId === snapshot.sessionId;
+    if (sameSession && snapshot.sequence < lastAcceptedSequence) {
       throw new VehicleRelayError(VEHICLE_ERROR_CODES.SEQUENCE_REGRESSION, 'sequence_regression', {
         sequence: snapshot.sequence,
         previousSequence: lastAcceptedSequence,
       });
     }
-    if (lastAcceptedSessionId !== snapshot.sessionId || snapshot.sequence >= lastAcceptedSequence) {
+    const isDuplicate = sameSession && snapshot.sequence === lastAcceptedSequence;
+    let effectiveBaseAgeMs = newBaseAgeMs;
+    if (isDuplicate) {
+      if (snapshot.capturedAt !== lastAcceptedCapturedAt || fingerprint !== lastAcceptedFingerprint) {
+        throw new VehicleRelayError(VEHICLE_ERROR_CODES.UPSTREAM_INCONSISTENT, 'upstream_inconsistent', {
+          sequence: snapshot.sequence,
+        });
+      }
+      // Wall-clock rollback must never make a repeated generation look fresher.
+      const existingAgeMs = lastAcceptedAnchor
+        ? lastAcceptedAnchor.baseAgeMs + Math.max(0, endPerf - lastAcceptedAnchor.receivedPerf)
+        : -Infinity;
+      if (Number.isFinite(existingAgeMs) && existingAgeMs > effectiveBaseAgeMs) {
+        effectiveBaseAgeMs = existingAgeMs;
+      }
+    }
+    if (effectiveBaseAgeMs > config.maxAgeMs) {
+      throw new VehicleRelayError(VEHICLE_ERROR_CODES.STALE, 'stale', { ageMs: effectiveBaseAgeMs, maxAgeMs: config.maxAgeMs });
+    }
+
+    let visibilityGeneration = 0;
+    let outgoingSnapshot = snapshot;
+    if (config.visibility === 'public') {
+      if (!visibilityContext || visibilityContext.generation !== visibilityState.generation) {
+        throw new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_CHANGED, 'visibility_changed', { reason: 'generation_mismatch' });
+      }
+      visibilityGeneration = visibilityState.generation;
+      if (lastServed
+        && lastServed.sessionId === snapshot.sessionId
+        && snapshot.sequence <= lastServed.sequence
+        && lastServed.visibilityGeneration !== visibilityGeneration) {
+        throw new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_CHANGED, 'visibility_changed', { reason: 'same_sequence_after_policy_change' });
+      }
+      outgoingSnapshot = filterVehicleSnapshotByVisibility(snapshot, visibilityContext.allowlist, 'public');
+    }
+
+    if (!isDuplicate) {
       lastAcceptedSessionId = snapshot.sessionId;
       lastAcceptedSequence = snapshot.sequence;
+      lastAcceptedFingerprint = fingerprint;
+      lastAcceptedCapturedAt = snapshot.capturedAt;
     }
+    lastAcceptedAnchor = {
+      sessionId: snapshot.sessionId,
+      sequence: snapshot.sequence,
+      baseAgeMs: effectiveBaseAgeMs,
+      receivedPerf: endPerf,
+      capturedAt: snapshot.capturedAt,
+      fingerprint,
+    };
 
     const wasRecovering = consecutiveFailures > 0 || Boolean(lastErrorInfo);
     cached = {
-      snapshot,
-      baseAgeMs,
+      snapshot: outgoingSnapshot,
+      baseAgeMs: effectiveBaseAgeMs,
       receivedPerf: endPerf,
       capturedAt: snapshot.capturedAt,
       sequence: snapshot.sequence,
       sessionId: snapshot.sessionId,
+      fingerprint,
+      visibilityGeneration,
     };
     cacheValidUntilPerf = endPerf + config.cacheTtlMs;
     nextFetchAllowedAtPerf = -Infinity;
@@ -494,7 +705,12 @@ export function createLiveVehiclesClient(options = {}) {
     lastErrorInfo = null;
     stats.successes++;
     stats.lastSuccessAtPerf = endPerf;
-    if (wasRecovering) rateLimitedLog('recovered', 'OK', `ageMs=${Math.round(baseAgeMs)}`);
+    lastServed = {
+      sessionId: snapshot.sessionId,
+      sequence: snapshot.sequence,
+      visibilityGeneration,
+    };
+    if (wasRecovering) rateLimitedLog('recovered', 'OK', `ageMs=${Math.round(effectiveBaseAgeMs)}`);
     return cached;
   }
 
@@ -521,11 +737,35 @@ export function createLiveVehiclesClient(options = {}) {
       };
     }
 
+    let visibilityContext = null;
+    if (config.visibility === 'public') {
+      const visibility = await ensureVisibility(config);
+      if (!visibility.ok) {
+        const err = new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE, 'visibility_unavailable');
+        return failureResult(err, { status: 503 });
+      }
+      visibilityContext = { allowlist: visibility.allowlist, generation: visibility.generation };
+    }
+
     const now = nowPerf();
+    if (config.visibility === 'public' && !visibilityState.allowlist) {
+      const err = new VehicleRelayError(VEHICLE_ERROR_CODES.VISIBILITY_UNAVAILABLE, 'visibility_unavailable');
+      return failureResult(err, { status: 503 });
+    }
+    const currentVisibilityGeneration = config.visibility === 'public' ? visibilityState.generation : 0;
+    if (cached && config.visibility === 'public' && cached.visibilityGeneration !== currentVisibilityGeneration) {
+      cached = null;
+      cacheValidUntilPerf = -Infinity;
+    }
     if (cached && now < cacheValidUntilPerf) {
       const ageMs = cached.baseAgeMs + Math.max(0, now - cached.receivedPerf);
       if (ageMs <= config.maxAgeMs) {
         stats.cacheHits++;
+        lastServed = {
+          sessionId: cached.sessionId,
+          sequence: cached.sequence,
+          visibilityGeneration: cached.visibilityGeneration ?? 0,
+        };
         return {
           ok: true,
           status: 200,
@@ -560,7 +800,7 @@ export function createLiveVehiclesClient(options = {}) {
     }
 
     stats.requests++;
-    inflightPromise = fetchOnce(config)
+    inflightPromise = fetchOnce(config, visibilityContext)
       .then((entry) => {
         const endNow = nowPerf();
         const ageMs = entry.baseAgeMs + Math.max(0, endNow - entry.receivedPerf);
@@ -586,9 +826,11 @@ export function createLiveVehiclesClient(options = {}) {
         const relayErr = err instanceof VehicleRelayError
           ? err
           : describeFetchError(err, false);
-        consecutiveFailures++;
-        const retryAt = nowPerf() + computeRetryBackoffMs(consecutiveFailures);
-        nextFetchAllowedAtPerf = retryAt;
+        if (relayErr.code !== VEHICLE_ERROR_CODES.VISIBILITY_CHANGED) {
+          consecutiveFailures++;
+          const retryAt = nowPerf() + computeRetryBackoffMs(consecutiveFailures);
+          nextFetchAllowedAtPerf = retryAt;
+        }
         const result = failureResult(relayErr, { status: 503 });
         rateLimitedLog('error', relayErr.code, relayErr.details?.upstreamStatus ? `upstreamStatus=${relayErr.details.upstreamStatus}` : '');
         return result;
@@ -610,6 +852,20 @@ export function createLiveVehiclesClient(options = {}) {
       inflightPromise = null;
       lastAcceptedSessionId = null;
       lastAcceptedSequence = -1;
+      lastAcceptedFingerprint = null;
+      lastAcceptedCapturedAt = null;
+      lastAcceptedAnchor = null;
+      lastServed = null;
+      visibilityState = {
+        allowlist: null,
+        generation: 0,
+        fetchedPerf: null,
+        validUntilPerf: -Infinity,
+      };
+      visibilityInflight = null;
+      visibilityNextFetchAllowedPerf = -Infinity;
+      visibilityFailures = 0;
+      visibilityLastError = null;
       lastErrorInfo = null;
       lastLogAt = -Infinity;
       lastLogMessage = '';
@@ -628,6 +884,11 @@ export function createLiveVehiclesClient(options = {}) {
       return {
         ...stats,
         consecutiveFailures,
+        visibilityGeneration: visibilityState.generation,
+        visibilityHasAllowlist: Boolean(visibilityState.allowlist),
+        visibilityLastError: visibilityLastError
+          ? { code: visibilityLastError.code, category: visibilityLastError.category, atPerf: visibilityLastError.atPerf }
+          : null,
         lastError: lastErrorInfo ? { ...lastErrorInfo, details: lastErrorInfo.details ? { ...lastErrorInfo.details } : null } : null,
         hasCachedSnapshot: Boolean(cached),
       };

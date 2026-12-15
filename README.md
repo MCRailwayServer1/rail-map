@@ -118,7 +118,7 @@ npm run serve:local
    - **方式 B（R2 プッシュ・独自ドメイン不要）**:
      - サーバ側で `npm run push:live` を常駐（デフォルト 20 秒ごと、`LIVE_PUSH_INTERVAL_SEC` で変更可）して `live.json` を R2 へ更新。Worker は自動的に R2 の `live.json` を配信します（90 秒以上更新が止まると自動でオフライン表示）。
    - **（任意）車両実座標 API（Phase 5）**:
-     - 同じ `serve:live` に `MTR_UTILITIES_API_URL`（MOD 側 External API v1 の基底 URL）と必要なら `MTR_UTILITIES_API_TOKEN` を設定すると `/api/vehicles` が有効になります。Worker には `LIVE_VEHICLES_UPSTREAM_URL`（Tunnel 経由の `/api/vehicles`）と既存の `LIVE_UPSTREAM_SECRET` を設定します。未設定時は従来の推定表示のみで動作します。詳細・設定例・診断モード（`?vehicleDiag=1`）・ロールバックは [docs/vehicle-live-api.md](./docs/vehicle-live-api.md)、検証記録は [docs/vehicle-live-api-verification.md](./docs/vehicle-live-api-verification.md) を参照。
+     - 同じ `serve:live` に `MTR_UTILITIES_API_URL`（MOD 側 External API v1 の基底 URL）と必要なら `MTR_UTILITIES_API_TOKEN` を設定すると `/api/vehicles` が有効になります。既定の公開範囲は `LIVE_VEHICLES_VISIBILITY=public`（MTR 標準 Map API の公開路線のみ、`MTR_API_URL` で判定）で、全対象車両を配信する場合のみ運用判断で `all` を設定します（Worker / origin 認証は必須のまま）。Worker には `LIVE_VEHICLES_UPSTREAM_URL`（Tunnel 経由の `/api/vehicles`）と既存の `LIVE_UPSTREAM_SECRET` を設定します。未設定時は従来の推定表示のみで動作します。詳細・設定例・診断モード（`?vehicleDiag=1`）・ロールバックは [docs/vehicle-live-api.md](./docs/vehicle-live-api.md)、検証記録は [docs/vehicle-live-api-verification.md](./docs/vehicle-live-api-verification.md) を参照。
 
 > **補足**: 現在の抽出・描画パイプラインは Overworld（`minecraft:overworld`）を対象としています。`worker/wrangler.toml` の Discord 認証では安全のため `DISCORD_GUILD_ID` の設定が必須です（ロール制限 `DISCORD_ROLE_ID` は OAuth2 の `guilds.members.read` スコープを使用するため Bot Token は不要です）。本番用の個人設定は `.gitignore` 対象の `worker/wrangler.local.toml` に分離して `npx wrangler deploy --config worker/wrangler.local.toml` でデプロイできます。
 

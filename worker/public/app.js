@@ -30,6 +30,8 @@ import {
   VehicleDiagnostics,
   VehiclePoller,
   VehicleSyncState,
+  computeTrainBodyCenterFromSegments,
+  evaluateVehicleEstimateComparison,
   normalizeRouteId,
 } from './routing/vehicle-sync.js?v=1';
 import {
@@ -191,10 +193,15 @@ let vehicleDiagRealTrains = [];
 let vehicleDiagEstimateTrains = [];
 let vehicleDiagLastAccepted = null;
 let vehicleDiagLastSeqKey = null;
+let vehicleDiagLastSessionId = null;
+let vehicleDiagLastComputeKey = '';
 let vehicleDiagLastUiPerf = 0;
 let vehicleDiagLastResourcePerf = 0;
 let vehicleDiagLastResourceRenderMs = null;
 let vehicleDiagPairSignature = '';
+let vehicleDiagPairLines = [];
+let vehicleDiagRealCenters = new Map();
+let vehicleDiagEstimateCenters = new Map();
 let selectedTrainUid = null; // currently inspected live train in JR East view
 let followTrainUid = null;   // camera auto-follow target train uid
 let lastFollowPerf = 0;      // previous frame timestamp for smooth 60-120fps follow damping
@@ -1250,7 +1257,7 @@ function computeLiveTrains(nowPerf = performance.now(), opts = {}) {
         : sampleTrainOnNetworkTrack(s.track, s.runId, s.renderedDist, s.carsN, s.carLen);
       if (!sampled) continue;
       headPos = sampled.headPos;
-      carSegs = sampled.carSegs;
+      carSegs = sampled.carSegs.map((seg, ci) => ({ ...seg, index: ci }));
     } else {
       headPos = sampleRouteAtDist(rt, s.renderedDist);
       carSegs = [];
@@ -1262,7 +1269,7 @@ function computeLiveTrains(nowPerf = performance.now(), opts = {}) {
         const dBack = Math.max(0, Math.min(rt._totalArc, frontMost - ci * s.carLen - (s.carLen - gap)));
         const pF = sampleRouteAtDist(rt, dFront);
         const pB = sampleRouteAtDist(rt, dBack);
-        carSegs.push({ x1: pF.x, y1: pF.y, z1: pF.z, x2: pB.x, y2: pB.y, z2: pB.z });
+        carSegs.push({ index: ci, x1: pF.x, y1: pF.y, z1: pF.z, x2: pB.x, y2: pB.y, z2: pB.z });
       }
     }
 
@@ -1634,8 +1641,9 @@ function onVehicleSnapshot(result) {
   if (sidePanel && !sidePanel.classList.contains('hidden') && tabTrains && !tabTrains.classList.contains('hidden')) {
     if (document.activeElement?.id !== 'train-filter') renderTrainTab();
   }
-  if (vehicleDiagEnabled) {
-    updateVehicleDiagnosticsData(nowPerf);
+  if (vehicleDiagEnabled && result?.accepted) {
+    recomputeVehicleDiagnosticsComparison(nowPerf, { force: true });
+  } else if (vehicleDiagEnabled) {
     renderVehicleDiagnosticsUi(false);
   }
   scheduleRender();
@@ -1720,17 +1728,65 @@ function initVehicleDiagnostics() {
   }
 }
 
-function updateVehicleDiagnosticsData(nowPerf = performance.now()) {
+function maybeRecordVehicleDiagResource(nowPerf = performance.now()) {
+  if (!vehicleDiagEnabled || !vehicleDiagnostics) return;
+  if (nowPerf - vehicleDiagLastResourcePerf < 1000) return;
+  vehicleDiagLastResourcePerf = nowPerf;
+  const metrics = vehicleState.getMetrics();
+  vehicleDiagnostics.recordResource({
+    renderMs: vehicleDiagLastResourceRenderMs,
+    heapBytes: (typeof performance !== 'undefined' && performance.memory?.usedJSHeapSize) || null,
+    requests: vehiclePoller?.requestCount ?? 0,
+    payloadBytes: metrics.payloadBytes,
+    timestampPerf: nowPerf,
+  });
+  if (nowPerf - vehicleDiagLastUiPerf >= 500) {
+    vehicleDiagLastUiPerf = nowPerf;
+    renderVehicleDiagnosticsUi(false);
+  }
+}
+
+function syncVehicleDiagPairSelection() {
+  const realUids = new Set(vehicleDiagRealTrains.map((t) => t.uid));
+  for (const uid of Array.from(vehicleDiagManualPairs.keys())) {
+    if (!realUids.has(uid)) vehicleDiagManualPairs.delete(uid);
+  }
+}
+
+function recomputeVehicleDiagnosticsComparison(nowPerf = performance.now(), opts = {}) {
   if (!vehicleDiagEnabled || !vehicleDiagnostics) return;
   const latestEntry = vehicleState.getLatestEntry();
-  const capturedAt = latestEntry?.capturedAt ?? null;
-  vehicleDiagRealTrains = vehicleState.isFresh(nowPerf)
-    ? vehicleState.getRenderableVehicles(nowPerf).map(enrichVehicleTrain)
-    : [];
+  if (!latestEntry) {
+    vehicleDiagRealTrains = [];
+    vehicleDiagEstimateTrains = [];
+    vehicleDiagPairLines = [];
+    vehicleDiagRealCenters = new Map();
+    vehicleDiagEstimateCenters = new Map();
+    vehicleDiagLastComputeKey = '';
+    renderVehicleDiagnosticsUi(false);
+    return;
+  }
+  if (latestEntry.sessionId !== vehicleDiagLastSessionId) {
+    // Session change discards old manual correspondences.
+    vehicleDiagManualPairs.clear();
+    vehicleDiagPairSignature = '';
+    vehicleDiagLastSessionId = latestEntry.sessionId;
+    vehicleDiagLastSeqKey = null;
+  }
+  const manualSig = Array.from(vehicleDiagManualPairs.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([a, b]) => `${a}>${b}`)
+    .join(',');
+  const computeKey = `${latestEntry.sessionId}:${latestEntry.sequence}:${manualSig}`;
+  if (!opts.force && computeKey === vehicleDiagLastComputeKey) return;
+  vehicleDiagLastComputeKey = computeKey;
+
+  const capturedAt = latestEntry.capturedAt;
+  // V-R02: compare raw latest snapshot anchors (alpha=1, no interpolation) with estimate re-evaluated at the same capturedAt.
+  vehicleDiagRealTrains = vehicleState.getLatestRawVehicles().map(enrichVehicleTrain);
   vehicleDiagEstimateTrains = [];
   if (Number.isFinite(capturedAt) && liveSnapshot?.ok && isLiveFresh(nowPerf)) {
     try {
-      // Re-evaluate estimate kinematics at the exact same upstream capturedAt time, without touching smoother state.
       vehicleDiagEstimateTrains = computeLiveTrains(nowPerf, {
         serverTimeMs: capturedAt,
         skipSmoother: true,
@@ -1740,53 +1796,76 @@ function updateVehicleDiagnosticsData(nowPerf = performance.now()) {
       vehicleDiagEstimateTrains = [];
     }
   }
+  syncVehicleDiagPairSelection();
 
-  if (latestEntry) {
-    const seqKey = `${latestEntry.sessionId}:${latestEntry.sequence}`;
-    const realByUid = new Map(vehicleDiagRealTrains.map((t) => [t.uid, t]));
-    const estByUid = new Map(vehicleDiagEstimateTrains.map((t) => [t.uid, t]));
-    let matchedReal = 0;
+  const realByUid = new Map(vehicleDiagRealTrains.map((t) => [t.uid, t]));
+  const estByUid = new Map(vehicleDiagEstimateTrains.map((t) => [t.uid, t]));
+  const realCenters = new Map();
+  const estimateCenters = new Map();
+  for (const tr of vehicleDiagRealTrains) {
+    const c = computeTrainBodyCenterFromSegments(tr.carSegs);
+    if (c) realCenters.set(tr.uid, { x: c.x, y: c.y, z: c.z });
+  }
+  for (const tr of vehicleDiagEstimateTrains) {
+    const c = computeTrainBodyCenterFromSegments(tr.carSegs);
+    if (c) estimateCenters.set(tr.uid, { x: c.x, y: c.y, z: c.z });
+  }
+  vehicleDiagRealCenters = realCenters;
+  vehicleDiagEstimateCenters = estimateCenters;
+  vehicleDiagPairLines = [];
+
+  const seqKey = `${latestEntry.sessionId}:${latestEntry.sequence}`;
+  if (latestEntry.partial) {
+    vehicleDiagnostics.recordExcluded('partial_snapshot', 1, `${seqKey}:partial`);
+  } else {
+    const estUseCounts = new Map();
+    for (const estUid of vehicleDiagManualPairs.values()) {
+      estUseCounts.set(estUid, (estUseCounts.get(estUid) || 0) + 1);
+    }
     for (const [realUid, estUid] of vehicleDiagManualPairs) {
       const rv = realByUid.get(realUid);
       if (!rv) continue;
+      const pairKey = `${seqKey}:${realUid}:${estUid}`;
+      if ((estUseCounts.get(estUid) || 0) > 1) {
+        vehicleDiagnostics.recordExcluded('duplicate_estimate_uid', 1, `${pairKey}:duplicate`);
+        continue;
+      }
       const ev = estByUid.get(estUid);
-      if (!ev) continue;
-      matchedReal++;
+      if (!ev) {
+        vehicleDiagnostics.recordExcluded('out_of_range', 1, `${pairKey}:out_of_range`);
+        continue;
+      }
+      const comp = evaluateVehicleEstimateComparison({ partial: false, realTrain: rv, estimateTrain: ev });
+      if (!comp.included) {
+        vehicleDiagnostics.recordExcluded(comp.reason, 1, `${pairKey}:${comp.reason}`);
+        continue;
+      }
+      vehicleDiagPairLines.push({
+        from: { ...comp.vehiclePosition },
+        to: { ...comp.estimatePosition },
+        vehicleUid: realUid,
+        estimateUid: estUid,
+      });
       vehicleDiagnostics.recordComparison({
-        key: `${seqKey}:${realUid}:${estUid}:${capturedAt}`,
+        key: pairKey,
         correspondence: 'manual',
         capturedAt,
         vehicleUid: realUid,
         estimateUid: estUid,
-        vehiclePosition: { x: rv.x, y: rv.y, z: rv.z },
-        estimatePosition: { x: ev.x, y: ev.y, z: ev.z },
+        vehiclePosition: comp.vehiclePosition,
+        estimatePosition: comp.estimatePosition,
         vehicleSpeedKmh: rv.speedKmh,
         estimateSpeedKmh: ev.speedKmh,
         timestampPerf: nowPerf,
       });
     }
-    if (seqKey !== vehicleDiagLastSeqKey) {
-      vehicleDiagLastSeqKey = seqKey;
-      const unmatched = Math.max(0, vehicleDiagRealTrains.length - matchedReal);
-      if (unmatched > 0) vehicleDiagnostics.recordUnmatched(unmatched);
+    for (const rv of vehicleDiagRealTrains) {
+      if (!vehicleDiagManualPairs.has(rv.uid)) {
+        vehicleDiagnostics.recordExcluded('unmatched', 1, `${seqKey}:unmatched:${rv.uid}`);
+      }
     }
   }
-
-  if (nowPerf - vehicleDiagLastResourcePerf >= 1000) {
-    vehicleDiagLastResourcePerf = nowPerf;
-    const metrics = vehicleState.getMetrics();
-    vehicleDiagnostics.recordResource({
-      renderMs: vehicleDiagLastResourceRenderMs,
-      heapBytes: (typeof performance !== 'undefined' && performance.memory?.usedJSHeapSize) || null,
-      requests: vehiclePoller?.requestCount ?? 0,
-      payloadBytes: metrics.payloadBytes,
-      timestampPerf: nowPerf,
-    });
-  }
-  if (nowPerf - vehicleDiagLastUiPerf >= 500) {
-    vehicleDiagLastUiPerf = nowPerf;
-    renderVehicleDiagnosticsUi(false);
-  }
+  renderVehicleDiagnosticsUi(false);
 }
 
 function fmtDiagStat(stat, unit = '') {
@@ -1813,14 +1892,16 @@ function renderVehicleDiagnosticsUi(force = false) {
       <div><b>セッション</b>: ${escHtml(String(metrics.sessionId || 'なし'))} / seq=${metrics.sequence ?? '—'} / partial=${metrics.partial ?? '—'} / entries=${metrics.entries}</div>
       <div><b>実測取得間隔</b>: seqΔ=${acq?.sequenceDelta ?? '—'} 欠番=${acq?.sequenceGap ?? '—'} capturedΔ=${acq?.capturedAtDeltaMs ?? '—'}ms</div>
       <div><b>上流鮮度・RTT</b>: ageHeader=${metrics.ageHeaderMs ?? '—'}ms / 現在年齢=${Number.isFinite(ageMs) ? Math.round(ageMs) : '—'}ms / RTT=${metrics.rttMs != null ? Math.round(metrics.rttMs) : '—'}ms</div>
-      <div><b>描画遅延</b>: ${renderDelayMs != null ? `${Math.round(renderDelayMs)}ms（補間遅延 ${vehicleState.interpolationDelayMs}ms）` : '—'} / alpha=${interp.alpha.toFixed(3)} / ${interp.reason}</div>
+      <div><b>描画遅延</b>: ${renderDelayMs != null ? `${Math.round(renderDelayMs)}ms（補間遅延 ${vehicleState.interpolationDelayMs}ms）` : '—'} / alpha=${interp.alpha.toFixed(3)} / ${interp.reason}${interp.clamped ? ` (${interp.clamped})` : ''}</div>
+      <div><b>補間区間外クランプ</b>: 計=${metrics.interpolationClamps?.total ?? 0}（最古以前=${metrics.interpolationClamps?.beforeOldest ?? 0} / 最新以後=${metrics.interpolationClamps?.afterLatest ?? 0}）</div>
       <div><b>3D距離差</b>: ${fmtDiagStat(stats.comparison.distance3d, 'm')}</div>
       <div><b>水平距離差</b>: ${fmtDiagStat(stats.comparison.horizontalDistance, 'm')}</div>
       <div><b>Y差 (推定−実測)</b>: ${fmtDiagStat(stats.comparison.yDiff, 'm')}</div>
       <div><b>速度差 (実測−推定)</b>: ${fmtDiagStat(stats.comparison.speedDiffKmh, 'km/h')}</div>
-      <div><b>対応サンプル</b>: 手動=${stats.comparison.manualCount} 自動=0 未対応=${stats.comparison.unmatched} (上限 ${stats.sampleCap})</div>
+      <div><b>対応サンプル</b>: 手動=${stats.comparison.manualCount} 自動=0 未対応=${stats.comparison.unmatched} 除外計=${stats.comparison.excludedTotal ?? 0} (上限 ${stats.sampleCap})</div>
+      <div><b>除外理由</b>: ${escHtml(Object.entries(stats.comparison.excluded || {}).map(([k, v]) => `${k}=${v}`).join(' / ') || 'なし')}</div>
       <div><b>リソース</b>: 描画=${res?.renderMs != null ? `${res.renderMs.toFixed(2)}ms` : '—'} CPU(描画処理)=${res?.cpuMs != null ? `${res.cpuMs.toFixed(2)}ms` : 'N/A'} ヒープ=${res?.heapBytes ? `${Math.round(res.heapBytes / 1048576)}MiB` : 'N/A'} 要求=${res?.requests ?? 0} payload=${res?.payloadBytes ?? '—'}B 上流MSPT/GC=N/A (API v1)</div>
-      <div class="vd-note">推定 UID はダイヤ由来で実車両 ID を含みません。最近傍による自動対応は行わず、手動対応のみ同時刻 (capturedAt) で定量比較します。通常表示には診断負荷を追加しません。</div>
+      <div class="vd-note">最新スナップショットの生アンカー（補間なし）と、同じ capturedAt で再評価した推定の車体中心を比較します。推定 UID はダイヤ由来で実車両 ID を含みません。自動最近傍対応は行わず、手動対応のみ比較します。partial は主統計から除外します。</div>
     `;
   }
   if (!vehicleDiagPairsEl) return;
@@ -1849,15 +1930,15 @@ function renderVehicleDiagnosticsUi(force = false) {
       const vuid = sel.dataset.vuid;
       if (sel.value) vehicleDiagManualPairs.set(vuid, sel.value);
       else vehicleDiagManualPairs.delete(vuid);
-      updateVehicleDiagnosticsData(performance.now());
-      renderVehicleDiagnosticsUi(false);
+      recomputeVehicleDiagnosticsComparison(performance.now(), { force: true });
     };
   });
 }
 
 function drawVehicleDiagnosticOverlay() {
-  const drawGhost = (tr, color, dashed) => {
-    const sx = w2sX(tr.x), sy = w2sZ(tr.z);
+  const drawGhostAt = (pos, color, dashed) => {
+    if (!pos) return;
+    const sx = w2sX(pos.x), sy = w2sZ(pos.z);
     ctx.save();
     ctx.setLineDash(dashed ? [5, 4] : []);
     ctx.beginPath();
@@ -1871,23 +1952,22 @@ function drawVehicleDiagnosticOverlay() {
     ctx.stroke();
     ctx.restore();
   };
-  for (const tr of vehicleDiagEstimateTrains) drawGhost(tr, '#f59e0b', true);
-  if (activeRenderSource !== 'vehicle') {
-    for (const tr of vehicleDiagRealTrains) drawGhost(tr, '#22d3ee', false);
+  // Diagnostic layer is independent of normal interpolated rendering; both compared raw-latest
+  // and same-time estimate centers are always drawn at their exact comparison positions.
+  for (const tr of vehicleDiagEstimateTrains) {
+    drawGhostAt(vehicleDiagEstimateCenters.get(tr.uid) || { x: tr.x, y: tr.y, z: tr.z }, '#f59e0b', true);
   }
-  const realByUid = new Map(vehicleDiagRealTrains.map((t) => [t.uid, t]));
-  const estByUid = new Map(vehicleDiagEstimateTrains.map((t) => [t.uid, t]));
+  for (const tr of vehicleDiagRealTrains) {
+    drawGhostAt(vehicleDiagRealCenters.get(tr.uid) || { x: tr.x, y: tr.y, z: tr.z }, '#22d3ee', false);
+  }
   ctx.save();
   ctx.setLineDash([4, 4]);
   ctx.strokeStyle = 'rgba(250, 204, 21, 0.75)';
   ctx.lineWidth = 1.4;
-  for (const [realUid, estUid] of vehicleDiagManualPairs) {
-    const rv = realByUid.get(realUid);
-    const ev = estByUid.get(estUid);
-    if (!rv || !ev) continue;
+  for (const line of vehicleDiagPairLines) {
     ctx.beginPath();
-    ctx.moveTo(w2sX(rv.x), w2sZ(rv.z));
-    ctx.lineTo(w2sX(ev.x), w2sZ(ev.z));
+    ctx.moveTo(w2sX(line.from.x), w2sZ(line.from.z));
+    ctx.lineTo(w2sX(line.to.x), w2sZ(line.to.z));
     ctx.stroke();
   }
   ctx.restore();
@@ -2295,7 +2375,7 @@ function frame() {
     lastFollowPerf = 0;
     if (_lastFollowBannerSig) updateFollowBanner(null);
   }
-  if (vehicleDiagEnabled) updateVehicleDiagnosticsData(nowPerf);
+  if (vehicleDiagEnabled) maybeRecordVehicleDiagResource(nowPerf);
 
   updateScaleBar(scale, false);
   updateCompass(0, false);
@@ -4989,7 +5069,7 @@ function ensureView3d() {
       } else if (_lastFollowBannerSig) {
         updateFollowBanner(null);
       }
-      if (vehicleDiagEnabled) updateVehicleDiagnosticsData(nowPerf);
+      if (vehicleDiagEnabled) maybeRecordVehicleDiagResource(nowPerf);
       return {
         trains,
         players: (layers.players && fresh) ? livePlayersCache : [],

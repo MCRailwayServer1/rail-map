@@ -1741,10 +1741,12 @@ export class RailMap3D {
       }
     }
 
-    // Development-only diagnostic overlay: real vs estimate markers and manual pair links
+    // Development-only diagnostic overlay: raw-latest vs same-time estimate centers and manual pair links
     if (live.diagnostic) {
-      const drawDiagMarker = (tr, color, dashed) => {
-        const p = project(tr.x, (tr.y ?? 70) + 2.5, tr.z);
+      const diag = live.diagnostic;
+      const drawDiagMarkerAt = (pos, color, dashed) => {
+        if (!pos) return null;
+        const p = project(pos.x, (pos.y ?? 70) + 2.5, pos.z);
         if (!p) return null;
         c.save();
         c.setLineDash(dashed ? [4, 3] : []);
@@ -1756,22 +1758,41 @@ export class RailMap3D {
         c.restore();
         return p;
       };
+      const estCenters = diag.estimateCenters instanceof Map ? diag.estimateCenters : new Map();
+      const realCenters = diag.realCenters instanceof Map ? diag.realCenters : new Map();
       const estPos = new Map();
-      for (const tr of (live.diagnostic.estimateTrains || [])) {
-        const p = drawDiagMarker(tr, '#f59e0b', true);
+      for (const tr of (diag.estimateTrains || [])) {
+        const pos = estCenters.get(tr.uid) || { x: tr.x, y: tr.y, z: tr.z };
+        const p = drawDiagMarkerAt(pos, '#f59e0b', true);
         if (p) estPos.set(tr.uid, p);
       }
       const realPos = new Map();
-      for (const tr of (live.diagnostic.realTrains || [])) {
-        const p = drawDiagMarker(tr, '#22d3ee', false);
+      for (const tr of (diag.realTrains || [])) {
+        const pos = realCenters.get(tr.uid) || { x: tr.x, y: tr.y, z: tr.z };
+        const p = drawDiagMarkerAt(pos, '#22d3ee', false);
         if (p) realPos.set(tr.uid, p);
       }
-      if (live.diagnostic.manualPairs) {
+      if (Array.isArray(diag.pairLines) && diag.pairLines.length > 0) {
         c.save();
         c.setLineDash([4, 3]);
         c.strokeStyle = 'rgba(250, 204, 21, 0.7)';
         c.lineWidth = 1.3;
-        for (const [realUid, estUid] of live.diagnostic.manualPairs) {
+        for (const line of diag.pairLines) {
+          const a = project(line.from.x, (line.from.y ?? 70) + 2.5, line.from.z);
+          const b = project(line.to.x, (line.to.y ?? 70) + 2.5, line.to.z);
+          if (!a || !b) continue;
+          c.beginPath();
+          c.moveTo(a.sx, a.sy);
+          c.lineTo(b.sx, b.sy);
+          c.stroke();
+        }
+        c.restore();
+      } else if (diag.manualPairs) {
+        c.save();
+        c.setLineDash([4, 3]);
+        c.strokeStyle = 'rgba(250, 204, 21, 0.7)';
+        c.lineWidth = 1.3;
+        for (const [realUid, estUid] of diag.manualPairs) {
           const a = realPos.get(realUid);
           const b = estPos.get(estUid);
           if (!a || !b) continue;

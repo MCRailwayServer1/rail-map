@@ -317,26 +317,141 @@ async function serveFromR2(
   return new Response(obj.body, { status: 200, headers });
 }
 
+const VEHICLE_AGE_CEILING_MS = 2000;
+const VEHICLE_ERROR_ALLOWLIST = new Set<string>([
+  'VEHICLES_DISABLED',
+  'VEHICLES_CONFIG_ERROR',
+  'VEHICLES_STALE',
+  'VEHICLES_TIMEOUT',
+  'VEHICLES_UPSTREAM_UNAUTHORIZED',
+  'VEHICLES_UPSTREAM_NOT_FOUND',
+  'VEHICLES_UPSTREAM_HTTP_ERROR',
+  'VEHICLES_UPSTREAM_REDIRECT',
+  'VEHICLES_NETWORK_ERROR',
+  'VEHICLES_INVALID_JSON',
+  'VEHICLES_SCHEMA_MISMATCH',
+  'VEHICLES_PAYLOAD_TOO_LARGE',
+  'VEHICLES_CLOCK_INVALID',
+  'VEHICLES_UPSTREAM_SEQUENCE_REGRESSION',
+  'VEHICLES_UPSTREAM_INCONSISTENT',
+  'VEHICLES_VISIBILITY_UNAVAILABLE',
+  'VEHICLES_VISIBILITY_CHANGED',
+  'VEHICLES_INVALID_AGE_HEADER',
+]);
+
+function parseVehicleAgeHeader(raw: string | null): number | null {
+  if (raw === null) return null;
+  if (!/^(0|[1-9]\d*)$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+async function cancelBody(res: Response): Promise<void> {
+  try {
+    if (res.body && typeof res.body.cancel === 'function') {
+      await res.body.cancel();
+    } else if (res.body && typeof (res.body as ReadableStream<Uint8Array>).getReader === 'function') {
+      const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+      await reader.cancel().catch(() => {});
+    }
+  } catch {
+    // ignore cancellation failures
+  }
+}
+
+async function readResponseTextBytesLimited(
+  res: Response,
+  maxBytes: number,
+  deadlinePerf: number
+): Promise<{ text: string; tooLarge: boolean }> {
+  const contentLengthRaw = res.headers.get('Content-Length');
+  if (contentLengthRaw !== null && contentLengthRaw.trim() !== '') {
+    const cl = Number(contentLengthRaw);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      await cancelBody(res);
+      return { text: '', tooLarge: true };
+    }
+  }
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  if (!res.body || typeof (res.body as ReadableStream<Uint8Array>).getReader !== 'function') {
+    const buffer = await res.arrayBuffer();
+    if (buffer.byteLength > maxBytes) return { text: '', tooLarge: true };
+    return { text: decoder.decode(buffer), tooLarge: false };
+  }
+  const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    while (true) {
+      const remaining = deadlinePerf - performance.now();
+      if (remaining <= 0) {
+        const err = new Error('timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      const readPromise = reader.read();
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error('timeout');
+          err.name = 'TimeoutError';
+          reject(err);
+        }, remaining);
+      });
+      let step: ReadableStreamReadResult<Uint8Array>;
+      try {
+        step = await Promise.race([readPromise, timeoutPromise]);
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      }
+      if (step.done) break;
+      const value = step.value;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        return { text: '', tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    try { await reader.cancel(); } catch { /* ignore */ }
+    throw err;
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { text: decoder.decode(combined), tooLarge: false };
+}
+
 async function handleVehiclesRoute(request: Request, env: Env): Promise<Response> {
   const jsonHeaders = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'private, no-store',
   };
-  if (request.method !== 'GET') {
-    return new Response(JSON.stringify({ ok: false, error: 'METHOD_NOT_ALLOWED' }), {
-      status: 405,
-      headers: { ...jsonHeaders, Allow: 'GET' },
+  const jsonError = (status: number, code: string, extraHeaders: Record<string, string> = {}) =>
+    new Response(JSON.stringify({ ok: false, error: code }), {
+      status,
+      headers: { ...jsonHeaders, ...extraHeaders },
     });
+  if (request.method !== 'GET') {
+    return jsonError(405, 'METHOD_NOT_ALLOWED', { Allow: 'GET' });
   }
   const vehiclesUpstreamUrl = (env.LIVE_VEHICLES_UPSTREAM_URL || '').trim();
   if (!vehiclesUpstreamUrl) {
-    return new Response(JSON.stringify({ ok: false, error: 'VEHICLES_DISABLED' }), {
-      status: 404,
-      headers: jsonHeaders,
-    });
+    return jsonError(404, 'VEHICLES_DISABLED');
   }
 
   const start = performance.now();
+  const deadlinePerf = start + 2000;
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (env.LIVE_UPSTREAM_SECRET) headers['X-Live-Secret'] = env.LIVE_UPSTREAM_SECRET;
 
@@ -351,43 +466,63 @@ async function handleVehiclesRoute(request: Request, env: Env): Promise<Response
   } catch (err) {
     const timedOut = (err as { name?: string })?.name === 'TimeoutError'
       || (err as { name?: string })?.name === 'AbortError';
-    return new Response(
-      JSON.stringify({ ok: false, error: timedOut ? 'VEHICLES_TIMEOUT' : 'VEHICLES_UPSTREAM_ERROR' }),
-      { status: timedOut ? 504 : 502, headers: jsonHeaders }
-    );
+    return jsonError(timedOut ? 504 : 502, timedOut ? 'VEHICLES_TIMEOUT' : 'VEHICLES_UPSTREAM_ERROR');
   }
 
   if (upRes.redirected || (upRes.status >= 300 && upRes.status < 400)) {
-    try { await upRes.body?.cancel(); } catch { /* ignore */ }
-    return new Response(JSON.stringify({ ok: false, error: 'VEHICLES_UPSTREAM_REDIRECT' }), {
-      status: 502,
-      headers: jsonHeaders,
-    });
+    await cancelBody(upRes);
+    return jsonError(502, 'VEHICLES_UPSTREAM_REDIRECT');
   }
 
   if (!upRes.ok) {
-    let code = 'VEHICLES_UPSTREAM_ERROR';
+    const status = upRes.status;
+    if (status === 401 || status === 403) {
+      // Origin/tunnel auth failure is a recoverable relay failure, never the viewer's own login expiry.
+      await cancelBody(upRes);
+      return jsonError(502, 'VEHICLES_UPSTREAM_ERROR');
+    }
+    let code: string | null = null;
+    let readTimedOut = false;
     try {
-      const text = await upRes.text();
-      if (text.length <= 4096) {
-        const parsed = JSON.parse(text) as { error?: unknown };
-        if (typeof parsed?.error === 'string' && /^[A-Z0-9_]{1,64}$/.test(parsed.error)) {
-          code = parsed.error;
+      const body = await readResponseTextBytesLimited(upRes, 4096, deadlinePerf);
+      if (!body.tooLarge) {
+        try {
+          const parsed = JSON.parse(body.text) as { error?: unknown };
+          if (typeof parsed?.error === 'string' && VEHICLE_ERROR_ALLOWLIST.has(parsed.error)) {
+            code = parsed.error;
+          }
+        } catch {
+          code = null;
         }
       }
-    } catch {
-      // Never forward upstream error bodies or parse details to clients.
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'TimeoutError') {
+        readTimedOut = true;
+      }
+      code = null;
     }
-    const status = upRes.status >= 400 && upRes.status < 600 ? upRes.status : 502;
-    return new Response(JSON.stringify({ ok: false, error: code }), { status, headers: jsonHeaders });
+    if (readTimedOut) return jsonError(504, 'VEHICLES_TIMEOUT');
+    if (status === 404) {
+      if (code === 'VEHICLES_DISABLED') return jsonError(404, 'VEHICLES_DISABLED');
+      return jsonError(502, 'VEHICLES_UPSTREAM_ERROR');
+    }
+    if ((status === 502 || status === 503 || status === 504) && code && code !== 'VEHICLES_DISABLED') {
+      return jsonError(status, code);
+    }
+    return jsonError(502, 'VEHICLES_UPSTREAM_ERROR');
   }
 
-  const ageRaw = upRes.headers.get('X-Vehicle-Age-Ms');
-  let upstreamAgeMs = ageRaw === null || ageRaw.trim() === '' ? 0 : Number(ageRaw);
-  if (!Number.isFinite(upstreamAgeMs) || upstreamAgeMs < 0) upstreamAgeMs = 0;
-  // Relay elapsed time is added conservatively; snapshot timestamps inside the JSON body are untouched.
+  const originAgeMs = parseVehicleAgeHeader(upRes.headers.get('X-Vehicle-Age-Ms'));
+  if (originAgeMs === null) {
+    await cancelBody(upRes);
+    return jsonError(502, 'VEHICLES_INVALID_AGE_HEADER');
+  }
   const relayElapsedMs = Math.max(0, performance.now() - start);
-  const clientAgeMs = Math.max(0, Math.round(upstreamAgeMs + relayElapsedMs));
+  const clientAgeMs = Math.ceil(originAgeMs + relayElapsedMs);
+  if (!Number.isFinite(clientAgeMs) || !Number.isSafeInteger(clientAgeMs) || clientAgeMs > VEHICLE_AGE_CEILING_MS) {
+    await cancelBody(upRes);
+    return jsonError(503, 'VEHICLES_STALE');
+  }
 
   return new Response(upRes.body, {
     status: 200,

@@ -8,7 +8,9 @@ import {
   VehiclePoller,
   VehicleSyncState,
   buildCarGeometry,
+  computeTrainBodyCenterFromSegments,
   computeVehicleRetryDelayMs,
+  evaluateVehicleEstimateComparison,
   normalizeRouteId,
   parseVehicleSnapshotText,
   resolveCarInterpolation,
@@ -443,4 +445,343 @@ test('vehicle-sync diagnostics are bounded, manual-correspondence only, and comp
   assert.equal(stats.comparison.autoMatchingEnabled, false);
   const exported = JSON.parse(diag.exportJson());
   assert.equal(exported.samples.length, 4);
+});
+
+
+test('V-R01: 3-generation history selects adjacent S0/S1 segment at T=upstream-1500 with continuity and clamps', () => {
+  const T_BASE = 1_800_000_000_000;
+  const speedMps = 120 / 3.6;
+  const makeMoving = (seq, capturedAt) => {
+    const x = ((capturedAt - T_BASE) / 1000) * speedMps;
+    return snapshot({
+      sequence: seq,
+      capturedAt,
+      vehicles: [vehicle('1', [car(0, x, 0, { anchor1: [x, 65, 0], anchor2: [x + 14, 65, 0] })], { speedKmh: 120 })],
+    });
+  };
+  const state = new VehicleSyncState();
+  assert.equal(state.applySnapshot(makeMoving(1, T_BASE), { ageMs: 0, rttMs: 0, nowPerf: 0 }).accepted, true);
+  assert.equal(state.applySnapshot(makeMoving(2, T_BASE + 1000), { ageMs: 0, rttMs: 0, nowPerf: 1000 }).accepted, true);
+  assert.equal(state.applySnapshot(makeMoving(3, T_BASE + 2000), { ageMs: 0, rttMs: 0, nowPerf: 2000 }).accepted, true);
+  assert.equal(state.getEntries().length, 3);
+
+  // estimated upstream time at perf 2000 is capturedAt 2000 -> render T = 500 ms; must select S0/S1, not S1/S2.
+  const interp = state.getInterpolationState(2000);
+  assert.equal(interp.hasPair, true);
+  assert.equal(interp.previous.sequence, 1);
+  assert.equal(interp.next.sequence, 2);
+  assert.equal(interp.alpha, 0.5);
+  const [model] = state.getRenderableVehicles(2000);
+  const anchor1X = model.carSegs[0].cx - 7;
+  assert.ok(Math.abs(anchor1X - (0.5 * speedMps)) < 1e-6, `expected S0/S1 anchor1=16.666 got ${anchor1X}`);
+  assert.equal(model.capturedAt, T_BASE + 2000, 'model metadata capturedAt stays latest');
+  assert.equal(model.renderedAt, T_BASE + 500, 'renderedAt tracks render time separately');
+
+  // Just before next acquisition vs right after it: segment switches S0/S1 -> S1/S2 without artificial jump.
+  const before = state.getRenderableVehicles(2999)[0];
+  assert.equal(state.applySnapshot(makeMoving(4, T_BASE + 3000), { ageMs: 0, rttMs: 0, nowPerf: 3000 }).accepted, true);
+  assert.equal(state.getEntries().length, 3);
+  assert.deepEqual(state.getEntries().map((e) => e.sequence), [2, 3, 4]);
+  const after = state.getRenderableVehicles(3000)[0];
+  assert.ok(Math.abs(after.x - before.x) < 0.08, `expected continuous switch before=${before.x} after=${after.x}`);
+  const interpAfter = state.getInterpolationState(3000);
+  assert.deepEqual([interpAfter.previous.sequence, interpAfter.next.sequence], [2, 3]);
+
+  // Clamp after latest without extrapolation (T=latest capturedAt at perf latest+1500).
+  const clampedAfter = state.getInterpolationState(3000 + 1500);
+  assert.equal(clampedAfter.clamped, 'after_latest');
+  assert.equal(clampedAfter.alpha, 1);
+  assert.equal(state.getInterpolationState(3000 + 2000).alpha, 1, 'no extrapolation beyond latest capture time');
+  // Clamp before oldest (dense 500 ms captures so T=latest-1500 is before oldest).
+  const bstate = new VehicleSyncState();
+  for (let i = 0; i < 3; i++) {
+    bstate.applySnapshot(
+      snapshot({ sequence: i + 1, capturedAt: T_BASE + i * 500, vehicles: [vehicle('1', [car(0, i * 10, 0)], { speedKmh: 120 })] }),
+      { ageMs: 0, rttMs: 0, nowPerf: i * 500 }
+    );
+  }
+  const clampedBefore = bstate.getInterpolationState(1000); // T = T_BASE+1000-1500 = T_BASE-500
+  assert.equal(clampedBefore.clamped, 'before_oldest');
+  assert.equal(clampedBefore.alpha, 0);
+  assert.ok(bstate.getMetrics().interpolationClamps.beforeOldest >= 1);
+  assert.ok(state.getMetrics().interpolationClamps.afterLatest >= 1);
+  assert.equal(state.getMetrics().entries, 3);
+
+  // One and two generation cases.
+  const s1 = new VehicleSyncState();
+  s1.applySnapshot(makeMoving(1, T_BASE), { ageMs: 0, rttMs: 0, nowPerf: 0 });
+  assert.equal(s1.getInterpolationState(0).hasPair, false);
+  assert.ok(s1.getRenderableVehicles(0)[0].carSegs.length === 1);
+  s1.applySnapshot(makeMoving(2, T_BASE + 1000), { ageMs: 0, rttMs: 0, nowPerf: 1000 });
+  assert.equal(s1.getInterpolationState(1000).previous.sequence, 1);
+});
+
+test('V-R01: latest generation governs presence/cars; disappear/new/missing/route change never resurrect or misinterpolate', () => {
+  const T_BASE = 1_800_000_000_000;
+  const mk = (seq, dt, vehicles, extra = {}) => snapshot({ sequence: seq, capturedAt: T_BASE + dt, vehicles, ...extra });
+  const state = new VehicleSyncState();
+  const carA = (x) => car(0, x, 0, { anchor1: [x, 65, 0], anchor2: [x + 14, 65, 0] });
+  state.applySnapshot(mk(1, 0, [
+    vehicle('101', [carA(0)]),
+    vehicle('102', [carA(100)]),
+  ]), { ageMs: 0, rttMs: 0, nowPerf: 0 });
+  // Latest S1 drops B, adds C; S2 keeps A,C (B disappeared must stay gone even when segment is S0/S1).
+  state.applySnapshot(mk(2, 1000, [
+    vehicle('101', [carA(10)]),
+    vehicle('103', [carA(200)]),
+  ]), { ageMs: 0, rttMs: 0, nowPerf: 1000 });
+  state.applySnapshot(mk(3, 2000, [
+    vehicle('101', [carA(20)]),
+    vehicle('103', [carA(210)]),
+  ]), { ageMs: 0, rttMs: 0, nowPerf: 2000 });
+  // At perf 2000 T=500 selects S0/S1: B existed in S0/S1 but latest S2 dropped it -> must not render.
+  const models = state.getRenderableVehicles(2000);
+  assert.deepEqual(models.map((m) => m.vehicleId).sort(), ['101', '103']);
+  const a = models.find((m) => m.vehicleId === '101');
+  const c = models.find((m) => m.vehicleId === '103');
+  // A exists in S0/S1 -> interpolates S0(0)->S1(10) at 0.5 => 5; latest S2(20) metadata still capturedAt 2000.
+  assert.ok(Math.abs((a.carSegs[0].cx - 7) - 5) < 1e-6);
+  // C is new in latest S2 (not in S0/S1) -> snaps to latest raw 210, never older.
+  assert.ok(Math.abs((c.carSegs[0].cx - 7) - 210) < 1e-6);
+
+  // Partial latest losing car 1: only car index 0 rendered, missing car not resurrected from older gens.
+  const pstate = new VehicleSyncState();
+  pstate.applySnapshot(mk(1, 0, [vehicle('101', [carA(0), car(1, 0, 10)])]), { ageMs: 0, rttMs: 0, nowPerf: 0 });
+  pstate.applySnapshot(mk(2, 1000, [vehicle('101', [carA(5), car(1, 5, 10)])]), { ageMs: 0, rttMs: 0, nowPerf: 1000 });
+  pstate.applySnapshot(mk(3, 2000, [vehicle('101', [carA(10)])], { partial: true }), { ageMs: 0, rttMs: 0, nowPerf: 2000 });
+  const partialModels = pstate.getRenderableVehicles(2000);
+  assert.equal(partialModels.length, 1);
+  assert.deepEqual(partialModels[0].carSegs.map((s) => s.index), [0]);
+  assert.equal(partialModels[0].partial, true);
+
+  // Route ID change across selected interval snaps to latest raw rather than blending.
+  const rstate = new VehicleSyncState();
+  rstate.applySnapshot(mk(1, 0, [vehicle('101', [carA(0)], { routeId: '0000000000000001' })]), { ageMs: 0, rttMs: 0, nowPerf: 0 });
+  rstate.applySnapshot(mk(2, 1000, [vehicle('101', [carA(20)], { routeId: '0000000000000002' })]), { ageMs: 0, rttMs: 0, nowPerf: 1000 });
+  rstate.applySnapshot(mk(3, 2000, [vehicle('101', [carA(30)], { routeId: '0000000000000002' })]), { ageMs: 0, rttMs: 0, nowPerf: 2000 });
+  const rmodels = rstate.getRenderableVehicles(2000);
+  assert.ok(Math.abs((rmodels[0].carSegs[0].cx - 7) - 30) < 1e-6);
+  assert.equal(rmodels[0].interpolation.reason, 'route_change');
+});
+
+test('V-R01/R03: stale incoming snapshot does not overwrite fresh generation and stale header/age forms reject', () => {
+  const state = new VehicleSyncState();
+  const T_BASE = 1_800_000_000_000;
+  state.applySnapshot(snapshot({ sequence: 1, capturedAt: T_BASE, sessionId: SESSION_A }), { ageMs: 100, rttMs: 50, nowPerf: 0 });
+  // Next generation with relay age + rtt > 2000 must be rejected before mutating sequence/history/session.
+  const stale = state.applySnapshot(
+    snapshot({ sequence: 2, capturedAt: T_BASE + 1000, sessionId: SESSION_B }),
+    { ageMs: 1900, rttMs: 200, nowPerf: 100 }
+  );
+  assert.equal(stale.accepted, false);
+  assert.equal(stale.reason, 'stale_snapshot');
+  assert.equal(stale.error, 'VEHICLES_STALE');
+  assert.equal(state.getSessionId(), SESSION_A);
+  assert.equal(state.getLatestEntry().sequence, 1);
+  assert.equal(state.isFresh(0), true);
+  // Bad age header forms reject strictly.
+  for (const bad of ['', ' 0', '1.0', '1e3', '+1', '-0', '01', 'NaN', 'Infinity', 1.5, -1, NaN, Infinity]) {
+    const res = state.applySnapshot(snapshot({ sequence: 3, capturedAt: T_BASE + 3000 }), { ageMs: bad, rttMs: 0, nowPerf: 200 });
+    assert.equal(res.accepted, false, `age=${JSON.stringify(bad)}`);
+    assert.equal(res.reason, 'invalid_age_header');
+  }
+  // Zero is valid.
+  const st2 = new VehicleSyncState();
+  const zero = st2.applySnapshot(snapshot({ sequence: 1, capturedAt: T_BASE }), { ageMs: '0', rttMs: 0, nowPerf: 0 });
+  assert.equal(zero.accepted, true);
+  assert.equal(zero.entry.baseAgeMs, 0);
+});
+
+test('V-R02: comparison uses same body-center definition and excludes invalid/partial/ambiguous/consist-mismatch samples', () => {
+  const seg = (x, y = 65, z = 0, index = 0) => ({ index, x1: x - 10, y1: y, z1: z, x2: x + 10, y2: y, z2: z });
+  const real = { uid: 'veh:1', speedKmh: 40, carSegs: [seg(0, 65, 0, 0), seg(20, 65, 0, 1)] };
+  // Estimate x/headPos intentionally different from body-center average to ensure segments are used.
+  const est = { uid: 'R:1', uidAmbiguous: false, speedKmh: 30, x: 999, y: 999, z: 999, carSegs: [seg(0, 65, 0, 0), seg(20, 65, 0, 1)] };
+  const rc = computeTrainBodyCenterFromSegments(real.carSegs);
+  assert.deepEqual([rc.x, rc.y, rc.z], [10, 65, 0]);
+  const same = evaluateVehicleEstimateComparison({ realTrain: real, estimateTrain: est });
+  assert.equal(same.included, true);
+  assert.equal(same.distance3d, 0, 'identical raw body endpoints compare as 0 error despite estimate headPos x');
+  assert.equal(same.horizontalDistance, 0);
+  assert.equal(same.yDiff, 0);
+  assert.equal(same.speedDiffKmh, 10);
+
+  const shifted = { ...est, carSegs: [seg(10, 68, 0, 0), seg(30, 68, 0, 1)] };
+  const known = evaluateVehicleEstimateComparison({ realTrain: real, estimateTrain: shifted });
+  assert.equal(known.included, true);
+  assert.ok(Math.abs(known.distance3d - Math.hypot(10, 3, 0)) < 1e-9);
+  assert.ok(Math.abs(known.horizontalDistance - 10) < 1e-9);
+  assert.equal(known.yDiff, 3);
+
+  assert.equal(evaluateVehicleEstimateComparison({ partial: true, realTrain: real, estimateTrain: est }).reason, 'partial_snapshot');
+  assert.equal(evaluateVehicleEstimateComparison({ realTrain: real, estimateTrain: { ...est, uidAmbiguous: true } }).reason, 'ambiguous_uid');
+  assert.equal(evaluateVehicleEstimateComparison({ realTrain: real, estimateTrain: { ...est, carSegs: [seg(0, 65, 0, 0)] } }).reason, 'consist_mismatch');
+  assert.equal(evaluateVehicleEstimateComparison({ realTrain: real, estimateTrain: { ...est, carSegs: [seg(0, 65, 0, 0), seg(20, 65, 0, 9)] } }).reason, 'consist_mismatch');
+  assert.equal(evaluateVehicleEstimateComparison({ realTrain: real, estimateTrain: { ...est, carSegs: [{ index: 0, x1: NaN, y1: 0, z1: 0, x2: 1, y2: 0, z2: 0 }] } }).reason, 'invalid_coords');
+  assert.equal(evaluateVehicleEstimateComparison({ realTrain: real, estimateTrain: null }).reason, 'out_of_range');
+  assert.equal(evaluateVehicleEstimateComparison({ realTrain: { ...real, carSegs: [] }, estimateTrain: est }).reason, 'invalid_coords');
+});
+
+test('V-R02 diagnostics: excluded reasons deduped, unknown correspondence ignored, max 256 bounded', () => {
+  const diag = new VehicleDiagnostics({ enabled: true, maxSamples: 256 });
+  diag.recordExcluded('partial_snapshot', 1, 'seq:1:partial');
+  diag.recordExcluded('partial_snapshot', 1, 'seq:1:partial');
+  diag.recordExcluded('unmatched', 2, 'seq:1:unmatched');
+  diag.recordUnmatched(1, 'seq:2:unmatched');
+  diag.recordExcluded('consist_mismatch', 1);
+  const stats = diag.getStats();
+  assert.equal(stats.comparison.excluded.partial_snapshot, 1);
+  assert.equal(stats.comparison.excluded.unmatched, 3);
+  assert.equal(stats.comparison.unmatched, 3);
+  assert.equal(stats.comparison.excluded.consist_mismatch, 1);
+  assert.equal(stats.comparison.excludedTotal, 5);
+  for (let i = 0; i < 300; i++) {
+    diag.recordComparison({
+      key: `k${i}`,
+      correspondence: 'manual',
+      capturedAt: T0 + i,
+      vehiclePosition: { x: 0, y: 0, z: 0 },
+      estimatePosition: { x: i, y: 0, z: 0 },
+    });
+  }
+  assert.equal(diag.samples.length, 256);
+  assert.equal(diag.getStats().comparison.distance3d.max, 299);
+});
+
+test('V-R03/R05 browser poller: only explicit 404 VEHICLES_DISABLED is permanent; other 404/errors back off, invalid headers reject', async () => {
+  const makeTimers = () => {
+    const timers = [];
+    return {
+      timers,
+      setTimer: (fn, ms) => {
+        const id = { ms, cleared: false, fired: false, fn: () => { id.fired = true; fn(); } };
+        timers.push(id);
+        return id;
+      },
+      clearTimer: (id) => { if (id) id.cleared = true; },
+    };
+  };
+  const mkState = () => new VehicleSyncState({ nowPerf: () => 0 });
+
+  // Non-disabled 404 is recoverable relay failure (not permanent disabled).
+  {
+    const t = makeTimers();
+    const state = mkState();
+    let calls = 0;
+    const poller = new VehiclePoller({
+      state,
+      nowPerf: () => 0,
+      random: () => 0,
+      setTimer: t.setTimer,
+      clearTimer: t.clearTimer,
+      fetchImpl: async () => {
+        calls++;
+        if (calls === 1) return Response.json({ ok: false, error: 'VEHICLES_UPSTREAM_NOT_FOUND' }, { status: 404 });
+        return Response.json(snapshot(), { status: 200, headers: { 'X-Vehicle-Age-Ms': '0' } });
+      },
+    });
+    let disabledEvents = 0;
+    let errors = 0;
+    poller.onDisabled = () => { disabledEvents++; };
+    poller.onError = () => { errors++; };
+    poller.start(true);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(errors, 1);
+    assert.equal(disabledEvents, 0);
+    assert.equal(state.disabled, false, 'non-disabled 404 must not permanently stop polling');
+    const scheduled = t.timers.filter((x) => !x.cleared && !x.fired && x.ms > 0);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].ms, 1000);
+    scheduled[0].fn();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(state.getLatestEntry().sequence, 1);
+  }
+
+  // Explicit 404 VEHICLES_DISABLED still becomes terminal disabled.
+  {
+    const state = mkState();
+    const poller = new VehiclePoller({
+      state,
+      nowPerf: () => 0,
+      fetchImpl: async () => Response.json({ ok: false, error: 'VEHICLES_DISABLED' }, { status: 404 }),
+    });
+    poller.start(true);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(state.disabled, true);
+  }
+
+  // Invalid age header forms on 200 are failures and do not ingest data.
+  for (const bad of [null, '1e3', '1.0', '-1', 'abc']) {
+    const t = makeTimers();
+    const state = mkState();
+    const poller = new VehiclePoller({
+      state,
+      nowPerf: () => 0,
+      setTimer: t.setTimer,
+      clearTimer: t.clearTimer,
+      fetchImpl: async () => new Response(JSON.stringify(snapshot()), {
+        status: 200,
+        headers: bad === null ? {} : { 'X-Vehicle-Age-Ms': bad },
+      }),
+    });
+    let errCode = null;
+    poller.onError = (e) => { errCode = e.code; };
+    poller.start(true);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(errCode, 'VEHICLES_INVALID_AGE_HEADER', `bad=${bad}`);
+    assert.equal(state.getLatestEntry(), null);
+  }
+
+  // Stale response (age+rtt>2000) does not overwrite fresh existing generation and triggers backoff.
+  {
+    const timers = makeTimers();
+    let now = 0;
+    let call = 0;
+    const state = new VehicleSyncState({ nowPerf: () => now });
+    const poller = new VehiclePoller({
+      state,
+      nowPerf: () => now,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      fetchImpl: async () => {
+        call++;
+        if (call === 1) return Response.json(snapshot({ sequence: 1 }), { headers: { 'X-Vehicle-Age-Ms': '0' } });
+        return Response.json(snapshot({ sequence: 2, capturedAt: T0 + 1000 }), { headers: { 'X-Vehicle-Age-Ms': '1900' } });
+      },
+    });
+    let lastErr = null;
+    poller.onError = (e) => { lastErr = e; };
+    poller.start(true);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(state.getLatestEntry().sequence, 1);
+    now = 1000; // rtt=1000? We'll invoke next immediately without advancing timer time if we set timeout? fetch start now1000 end now1000 rtt0; age1900 <=2000 accepted. Need force rtt >100 via slow clock advance in fetch.
+    // Instead simulate slow response: override now advance while fetch pending.
+    poller.stop();
+    const state2 = new VehicleSyncState({ nowPerf: () => now });
+    let now2 = 0;
+    let call2 = 0;
+    const poller2 = new VehiclePoller({
+      state: state2,
+      nowPerf: () => now2,
+      setTimer: makeTimers().setTimer,
+      clearTimer: makeTimers().clearTimer,
+      fetchImpl: async () => {
+        call2++;
+        if (call2 === 1) return Response.json(snapshot({ sequence: 1 }), { headers: { 'X-Vehicle-Age-Ms': '0' } });
+        now2 += 200; // slow relay RTT included by browser
+        return Response.json(snapshot({ sequence: 2, capturedAt: T0 + 1000 }), { headers: { 'X-Vehicle-Age-Ms': '1900' } });
+      },
+    });
+    let err2 = null;
+    poller2.onError = (e) => { err2 = e; };
+    poller2.start(true);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(state2.getLatestEntry().sequence, 1);
+    assert.equal(state2.getLatestEntry().capturedAt, T0);
+    poller2.refreshNow();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(err2?.code, 'VEHICLES_STALE');
+    assert.equal(state2.getLatestEntry().sequence, 1, 'stale incoming snapshot must not overwrite fresh generation');
+    assert.ok(state2.isFresh(now2), 'fresh prior generation remains valid');
+  }
 });
