@@ -24,7 +24,7 @@ on:
         type: string
         default: ''
       skip-index:
-        description: 'Skip updating sites/index.json portal metadata'
+        description: 'Skip updating portal metadata (sites/_meta/<company>.json)'
         type: boolean
         default: false
       no-delete:
@@ -40,47 +40,60 @@ on:
         type: boolean
         default: false
       dry-run:
-        description: 'Preview changes without uploading or deleting in R2'
+        description: 'Preview changes without uploading or deleting in R2 (works without R2 secrets)'
         type: boolean
         default: false
     secrets:
       R2_ACCOUNT_ID:
-        required: true
+        required: false
       R2_BUCKET:
-        required: true
+        required: false
       R2_ACCESS_KEY_ID:
-        required: true
+        required: false
       R2_SECRET_ACCESS_KEY:
-        required: true
+        required: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve rail-map workflow ref
+        id: wf_ref
+        shell: bash
+        run: |
+          ref="${GITHUB_WORKFLOW_REF#*@}"
+          if [ -z "${ref}" ] || [ "${ref}" = "${GITHUB_WORKFLOW_REF}" ]; then
+            ref="main"
+          fi
+          echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved rail-map checkout ref: ${ref}"
+
       - name: Checkout site repository
         uses: actions/checkout@v4
         with:
           path: site-repo
 
-      - name: Checkout rail-map canonical site sync script
+      - name: Checkout rail-map canonical site sync script (matching workflow ref)
         uses: actions/checkout@v4
         with:
           repository: MCRailwayServer1/rail-map
-          ref: main
+          ref: ${{ steps.wf_ref.outputs.ref }}
           path: rail-map-tools
           sparse-checkout: |
             generator/sync_site_r2.mjs
+            generator/site-sync-deps/package.json
+            generator/site-sync-deps/package-lock.json
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node-version }}
 
-      - name: Install S3 SDK for site sync
+      - name: Install pinned S3 SDK for site sync
         working-directory: rail-map-tools
         run: |
-          printf '{"private":true,"type":"module"}\n' > package.json
-          npm install --no-save --no-audit --no-fund @aws-sdk/client-s3@^3.750.0
+          cp generator/site-sync-deps/package.json generator/site-sync-deps/package-lock.json .
+          npm ci --no-audit --no-fund
 
       - name: Build site
         if: ${{ inputs.build-command != '' }}

@@ -122,7 +122,7 @@
 ## 3. 会社サイト配信ルール・信頼モデル (`/sites/<company>/`)
 - R2 の `sites/<company>/` 配下が `https://<host>/sites/<company>/` として認証付きで配信されます。
 - 全レスポンスに `Cache-Control: private`・`X-Robots-Tag: noindex, nofollow`・`X-Content-Type-Options: nosniff` が付与されます。
-- `/sites/` にアクセスすると、R2 の `sites/index.html`（あれば優先）または `sites/index.json` を使った会社一覧ポータルが表示されます。
+- `/sites/` にアクセスすると、R2 の `sites/index.html`（あれば優先）または会社別の独立メタデータ `sites/_meta/<company>.json`（後方互換で `sites/index.json` にフォールバック）を使った会社一覧ポータルが表示されます。
 - **信頼モデルと公開権限（運用方針）**:
   - `/sites/<company>/` は地図本体と **同一オリジン・同一認証** で動作するため、会社サイトの JavaScript はログイン済み利用者の権限で `/api/live` や `/data/overlay.json` へアクセスできます。
   - 本構成は **`MCRailwayServer1` 内の信頼済みメンバー／管理者レビューを前提としたプライベートリポジトリのみを公開する運用** を前提としています。独立した信頼境界や不特定多数による公開が必要になった場合は、別オリジン配信と必要最小限の公開 API へ分離してください。

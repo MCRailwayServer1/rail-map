@@ -1,0 +1,10 @@
+{
+  "name": "rail-map-site-sync-deps",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Pinned minimal S3 SDK dependency for reusable deploy-site.yml workflow",
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.750.0"
+  }
+}

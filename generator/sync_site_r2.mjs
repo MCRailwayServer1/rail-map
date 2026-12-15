@@ -29,7 +29,6 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   S3Client,
-  GetObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   DeleteObjectsCommand,
@@ -210,14 +209,30 @@ async function listAllObjects(s3, bucket, prefix) {
   return map;
 }
 
-async function readJsonFromR2(s3, bucket, key) {
-  try {
-    const res = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-    const text = await res.Body.transformToString('utf8');
-    return JSON.parse(text);
-  } catch {
-    return {};
-  }
+export function companyMetaKey(basePrefix, company) {
+  return `${basePrefix}/_meta/${company}.json`;
+}
+
+/**
+ * Write this company's independent portal metadata file (`sites/_meta/<company>.json`).
+ * Avoids any shared-file read-modify-write on `sites/index.json`, eliminating concurrent deploy races
+ * and ensuring network/auth errors never overwrite other companies' entries.
+ */
+export async function writeCompanyMeta(s3, bucket, basePrefix, company, { title = '', description = '' } = {}) {
+  const key = companyMetaKey(basePrefix, company);
+  const payload = {
+    title: String(title || company),
+    desc: String(description || ''),
+    updatedAt: new Date().toISOString(),
+  };
+  await s3.send(new PutObjectCommand({
+    Bucket: bucket,
+    Key: key,
+    Body: Buffer.from(JSON.stringify(payload, null, 2), 'utf8'),
+    ContentType: 'application/json; charset=utf-8',
+    CacheControl: 'private, no-cache',
+  }));
+  return key;
 }
 
 async function uploadBatch(s3, bucket, items, concurrency = 12) {
@@ -371,26 +386,14 @@ async function main() {
     await deleteObjectsStrict(s3, bucket, toDelete);
   }
 
-  // Phase 4: Merge portal title & description into sites/index.json when provided via site.config.json
+  // Phase 4: Write this company's independent portal metadata file (sites/_meta/<company>.json)
+  // Never touches shared sites/index.json or other companies' metadata!
   if (!isRootPortal && !args.skipIndex && (resolved.title || resolved.description)) {
-    const idxKey = `${basePrefix}/index.json`;
-    const meta = await readJsonFromR2(s3, bucket, idxKey);
-    const nextEntry = {
-      title: resolved.title || company,
-      desc: resolved.description || '',
-    };
-    const prev = meta[company];
-    if (!prev || prev.title !== nextEntry.title || prev.desc !== nextEntry.desc) {
-      meta[company] = nextEntry;
-      await s3.send(new PutObjectCommand({
-        Bucket: bucket,
-        Key: idxKey,
-        Body: Buffer.from(JSON.stringify(meta, null, 2), 'utf8'),
-        ContentType: 'application/json; charset=utf-8',
-        CacheControl: 'private, no-cache',
-      }));
-      console.log(`[sync_site_r2] Updated portal metadata: ${idxKey} (${company})`);
-    }
+    const metaKey = await writeCompanyMeta(s3, bucket, basePrefix, company, {
+      title: resolved.title,
+      description: resolved.description,
+    });
+    console.log(`[sync_site_r2] Updated company portal metadata: ${metaKey}`);
   }
 
   console.log(`[sync_site_r2] Sync complete -> /sites/${isRootPortal ? '' : `${company}/`}`);

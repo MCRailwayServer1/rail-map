@@ -230,6 +230,18 @@ export class RailMap3D {
     this.maxBldgBytes = 128 * 1024 * 1024; // 128 MiB GPU vertex buffer budget
     this.bldgBytes = 0;
     this._bldgInflight = new Set();
+    this._bldgRetryTimer = 0;
+    this._bldgRetryAt = Infinity;
+    this._onVisChange = () => {
+      if (!this.active) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        if (this._retryTimer) { clearTimeout(this._retryTimer); this._retryTimer = 0; this._retryAt = Infinity; }
+        if (this._bldgRetryTimer) { clearTimeout(this._bldgRetryTimer); this._bldgRetryTimer = 0; this._bldgRetryAt = Infinity; }
+        return;
+      }
+      this._scheduleTerrainRetry();
+      this._scheduleBldgRetry();
+    };
     this.z0TileSet = new Set();
     this.tileExt = 'jxl';
     this.tileVer = '1';
@@ -606,7 +618,64 @@ export class RailMap3D {
     return entry;
   }
 
+  _isBldgRegionVisible(rx, rz) {
+    const crx = Math.floor(this.targetX / 512);
+    const crz = Math.floor(this.targetZ / 512);
+    const rad = this.dist > 1400 ? 2 : 1;
+    return Math.max(Math.abs(rx - crx), Math.abs(rz - crz)) <= rad;
+  }
+
+  _scheduleBldgRetry() {
+    if (!this.active) return;
+    if (typeof document !== 'undefined' && document.hidden) {
+      if (this._bldgRetryTimer) {
+        clearTimeout(this._bldgRetryTimer);
+        this._bldgRetryTimer = 0;
+        this._bldgRetryAt = Infinity;
+      }
+      return;
+    }
+    let earliest = Infinity;
+    for (const [k, v] of this.bldgCache) {
+      if (v.state !== 'err' || !Number.isFinite(v.retryAt)) continue;
+      const [rx, rz] = k.split(',').map(Number);
+      if (!this._isBldgRegionVisible(rx, rz)) continue;
+      if (v.retryAt < earliest) earliest = v.retryAt;
+    }
+    if (!Number.isFinite(earliest)) {
+      if (this._bldgRetryTimer) {
+        clearTimeout(this._bldgRetryTimer);
+        this._bldgRetryTimer = 0;
+        this._bldgRetryAt = Infinity;
+      }
+      return;
+    }
+    if (this._bldgRetryTimer && this._bldgRetryAt <= earliest) return;
+    if (this._bldgRetryTimer) clearTimeout(this._bldgRetryTimer);
+    this._bldgRetryAt = earliest;
+    const delay = Math.max(50, Math.ceil(earliest - performance.now()) + 100);
+    this._bldgRetryTimer = setTimeout(() => {
+      this._bldgRetryTimer = 0;
+      this._bldgRetryAt = Infinity;
+      if (!this.active) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const now = performance.now();
+      let visibleCleared = 0;
+      for (const [k, v] of this.bldgCache) {
+        if (v.state !== 'err' || now < (v.retryAt || 0)) continue;
+        this.bldgCache.delete(k);
+        const [rx, rz] = k.split(',').map(Number);
+        if (this._isBldgRegionVisible(rx, rz)) visibleCleared++;
+      }
+      if (visibleCleared > 0) this.scheduleRender();
+      this._scheduleBldgRetry();
+    }, delay);
+  }
+
   _clearBldgCache() {
+    clearTimeout(this._bldgRetryTimer);
+    this._bldgRetryTimer = 0;
+    this._bldgRetryAt = Infinity;
     for (const [, v] of this.bldgCache) {
       v.abort?.abort();
       if (v.opaqueVbo) this.gl.deleteBuffer(v.opaqueVbo);
@@ -767,6 +836,7 @@ export class RailMap3D {
         this.bldgCache.delete(key);
       } else {
         entry.ts = now;
+        if (entry.state === 'err') this._scheduleBldgRetry();
         return entry;
       }
     }
@@ -809,6 +879,7 @@ export class RailMap3D {
           entry.abort = null;
           entry.state = 'err';
           entry.retryAt = performance.now() + 20_000;
+          this._scheduleBldgRetry();
           return;
         }
         const dv = new DataView(buf);
@@ -817,6 +888,7 @@ export class RailMap3D {
           entry.abort = null;
           entry.state = 'err';
           entry.retryAt = performance.now() + 60_000;
+          this._scheduleBldgRetry();
           return;
         }
         const opCount = dv.getUint32(8, true);
@@ -825,6 +897,7 @@ export class RailMap3D {
           entry.abort = null;
           entry.state = 'err';
           entry.retryAt = performance.now() + 20_000;
+          this._scheduleBldgRetry();
           return;
         }
 
@@ -874,6 +947,7 @@ export class RailMap3D {
           entry.abort = null;
           entry.state = 'err';
           entry.retryAt = performance.now() + 20_000;
+          this._scheduleBldgRetry();
         }
       })
       .finally(() => {
@@ -892,6 +966,10 @@ export class RailMap3D {
     this.resize();
     this._loadBldgIndex();
     this.scheduleRender();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this._onVisChange);
+      document.addEventListener('visibilitychange', this._onVisChange);
+    }
     clearInterval(this.liveTimer);
     this.liveTimer = setInterval(() => {
       if (!this.active || document.hidden || !this.liveProvider) return;
@@ -902,6 +980,9 @@ export class RailMap3D {
 
   close() {
     this.active = false;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this._onVisChange);
+    }
     clearInterval(this.liveTimer);
     this.liveTimer = 0;
     this.container.classList.add('hidden');

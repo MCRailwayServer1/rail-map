@@ -20,10 +20,12 @@ import { checkMissingOptionalLayers, validateDistDir } from '../generator/sync_r
 import { RailMap3D } from '../worker/public/view3d.js';
 import {
   checkSiteMassDelete,
+  companyMetaKey,
   parseArgs as parseSiteArgs,
   partitionSiteUploads,
   resolveSiteConfig,
   validateSiteDir,
+  writeCompanyMeta,
 } from '../generator/sync_site_r2.mjs';
 import {
   SDK_MAJOR,
@@ -771,6 +773,155 @@ test('3D building GPU cache budget: nearest-priority eviction, thrash prevention
   assert.equal(mockView.bldgCache.size, 0);
   assert.equal(mockView.bldgBytes, 0);
   assert.deepEqual(deleted, ['vbo_near', 'vbo_center']);
+});
+
+test('3D building fetch retry: auto-recovers staggered visible errors, ignores offscreen/budget/oversize, pauses in hidden tab, cleans up on close (P3-01)', async () => {
+  const mockView = Object.create(RailMap3D.prototype);
+  mockView.gl = { deleteBuffer: () => {} };
+  mockView.active = true;
+  mockView.targetX = 256; // region (0, 0)
+  mockView.targetZ = 256;
+  mockView.dist = 650; // rad = 1 -> visible [-1..1, -1..1]
+  mockView.bldgBytes = 0;
+  mockView._bldgInflight = new Set();
+  mockView._bldgRetryTimer = 0;
+  mockView._bldgRetryAt = Infinity;
+  let renders = 0;
+  mockView.scheduleRender = () => { renders++; };
+
+  const t0 = performance.now();
+  mockView.bldgCache = new Map([
+    ['0,0', { state: 'err', retryAt: t0 + 30 }],          // visible, due first
+    ['1,0', { state: 'err', retryAt: t0 + 210 }],         // visible, due second (staggered)
+    ['5,5', { state: 'err', retryAt: t0 + 10 }],          // offscreen -> must NOT trigger render
+    ['-1,0', { state: 'budget', retryAt: 0, budgetCam: '0,0,1' }],   // GPU budget skip -> must NOT be retried
+    ['0,-1', { state: 'oversize', retryAt: 0 }],          // oversize -> must NOT be retried
+  ]);
+
+  // 1. Only offscreen error alone must NOT schedule a timer
+  const offOnly = Object.create(RailMap3D.prototype);
+  offOnly.active = true;
+  offOnly.targetX = 256;
+  offOnly.targetZ = 256;
+  offOnly.dist = 650;
+  offOnly._bldgRetryTimer = 0;
+  offOnly._bldgRetryAt = Infinity;
+  offOnly.bldgCache = new Map([['5,5', { state: 'err', retryAt: t0 + 10 }]]);
+  offOnly._scheduleBldgRetry();
+  assert.equal(offOnly._bldgRetryTimer, 0, 'offscreen err must not arm a retry timer');
+
+  // 2. Hidden tab must NOT arm a retry timer
+  const prevDoc = globalThis.document;
+  globalThis.document = { hidden: true };
+  try {
+    mockView._scheduleBldgRetry();
+    assert.equal(mockView._bldgRetryTimer, 0, 'hidden tab must not schedule retry timer');
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+
+  // 3. Visible staggered errors recover sequentially and leave budget/oversize untouched
+  mockView._scheduleBldgRetry();
+  assert.ok(mockView._bldgRetryTimer, 'visible err must arm retry timer');
+  await new Promise((r) => setTimeout(r, 175));
+  assert.equal(mockView.bldgCache.has('0,0'), false, 'first visible err cleared after retryAt');
+  assert.equal(mockView.bldgCache.has('1,0'), true, 'second staggered err still waiting');
+  assert.equal(renders, 1, 'scheduleRender triggered once for first visible recovery');
+  assert.equal(mockView.bldgCache.get('-1,0')?.state, 'budget', 'budget state preserved');
+  assert.equal(mockView.bldgCache.get('0,-1')?.state, 'oversize', 'oversize state preserved');
+
+  await new Promise((r) => setTimeout(r, 220));
+  assert.equal(mockView.bldgCache.has('1,0'), false, 'second staggered err cleared after retryAt');
+  assert.equal(renders, 2, 'scheduleRender triggered again for second staggered recovery');
+  assert.equal(mockView._bldgRetryTimer, 0, 'no dangling timer once visible errors are cleared');
+
+  // 4. _clearBldgCache cancels pending timer on 3D close
+  mockView.bldgCache.set('0,0', { state: 'err', retryAt: performance.now() + 5000 });
+  mockView._scheduleBldgRetry();
+  assert.ok(mockView._bldgRetryTimer);
+  mockView._clearBldgCache();
+  assert.equal(mockView._bldgRetryTimer, 0, 'close must clear retry timer');
+  assert.equal(mockView._bldgRetryAt, Infinity);
+});
+
+test('Company portal metadata (P2-01): concurrent independent writes, error safety, and Worker portal fallback/isolation', async () => {
+  // 1. Concurrent writeCompanyMeta writes independent keys without clobbering
+  const stored = new Map();
+  const mockS3 = {
+    async send(cmd) {
+      const { Key, Body } = cmd.input;
+      if (Key.includes('failco')) throw new Error('AccessDenied');
+      await new Promise((r) => setTimeout(r, Key.includes('shinkyu') ? 20 : 5));
+      stored.set(Key, JSON.parse(Buffer.from(Body).toString('utf8')));
+      return {};
+    },
+  };
+
+  await Promise.all([
+    writeCompanyMeta(mockS3, 'rail-map-sites', 'sites', 'shinkyu', { title: '進急電鉄', description: '本線・空港線' }),
+    writeCompanyMeta(mockS3, 'rail-map-sites', 'sites', 'wasabi', { title: 'わさび鉄道', description: '地方路線' }),
+  ]);
+  assert.equal(stored.get(companyMetaKey('sites', 'shinkyu'))?.title, '進急電鉄');
+  assert.equal(stored.get(companyMetaKey('sites', 'wasabi'))?.title, 'わさび鉄道');
+
+  // 2. Auth/network error propagates loudly and NEVER corrupts other companies' metadata
+  await assert.rejects(
+    () => writeCompanyMeta(mockS3, 'rail-map-sites', 'sites', 'failco', { title: '失敗社' }),
+    /AccessDenied/
+  );
+  assert.equal(stored.get(companyMetaKey('sites', 'shinkyu'))?.title, '進急電鉄');
+  assert.equal(stored.get(companyMetaKey('sites', 'wasabi'))?.title, 'わさび鉄道');
+
+  // 3. Worker /sites/ prefers sites/_meta/<slug>.json, falls back to legacy sites/index.json,
+  //    tolerates malformed per-company JSON, hides _meta from listing, and blocks /sites/_meta/*
+  const secret = 'test-secret-key-at-least-32-bytes-long-0123456789';
+  const objects = new Map([
+    ['sites/shinkyu/index.html', { body: '<h1>Shinkyu</h1>', contentType: 'text/html', etag: '"1"' }],
+    ['sites/legacyco/index.html', { body: '<h1>Legacy</h1>', contentType: 'text/html', etag: '"2"' }],
+    ['sites/brokenco/index.html', { body: '<h1>Broken</h1>', contentType: 'text/html', etag: '"3"' }],
+    ['sites/index.json', { body: JSON.stringify({ shinkyu: { title: '旧進急' }, legacyco: { title: 'レガシー鉄道', desc: '旧形式' } }), contentType: 'application/json', etag: '"4"' }],
+    ['sites/_meta/shinkyu.json', { body: JSON.stringify({ title: '新・進急電鉄', desc: '独立メタデータ' }), contentType: 'application/json', etag: '"5"' }],
+    ['sites/_meta/brokenco.json', { body: '{malformed json', contentType: 'application/json', etag: '"6"' }],
+  ]);
+  const mockBucket = {
+    async get(key) {
+      const it = objects.get(key);
+      if (!it) return null;
+      return { body: it.body, httpEtag: it.etag, httpMetadata: { contentType: it.contentType }, async text() { return it.body; } };
+    },
+    async list({ prefix, delimiter }) {
+      const prefixes = new Set();
+      for (const k of objects.keys()) {
+        if (!k.startsWith(prefix)) continue;
+        const rest = k.slice(prefix.length);
+        const idx = delimiter ? rest.indexOf(delimiter) : -1;
+        if (idx >= 0) prefixes.add(prefix + rest.slice(0, idx + 1));
+      }
+      return { delimitedPrefixes: [...prefixes], objects: [] };
+    },
+  };
+  const env = {
+    AUTH_MODE: 'password',
+    SESSION_SECRET: secret,
+    MAP_PASSWORD: 'pw',
+    MAP_BUCKET: mockBucket,
+    SITES_BUCKET: mockBucket,
+    ASSETS: { fetch: async () => new Response('ok', { status: 200 }) },
+  };
+  const tok = await signSession({ sub: 'u1', name: 'Member', exp: Math.floor(Date.now() / 1000) + 600 }, secret);
+  const authHdr = { Cookie: `rail_map_session=${tok}` };
+
+  const portal = await workerHandler.fetch(new Request('https://map.example.com/sites/', { headers: authHdr }), env);
+  assert.equal(portal.status, 200);
+  const html = await portal.text();
+  assert.match(html, /新・進急電鉄/, 'per-company _meta overrides legacy index.json');
+  assert.match(html, /レガシー鉄道/, 'falls back to legacy index.json when _meta is absent');
+  assert.match(html, /\/sites\/brokenco\//, 'broken _meta does not break portal rendering');
+  assert.doesNotMatch(html, /\/sites\/_meta\//, '_meta directory is never listed as a company');
+
+  const metaBlocked = await workerHandler.fetch(new Request('https://map.example.com/sites/_meta/shinkyu.json', { headers: authHdr }), env);
+  assert.equal(metaBlocked.status, 400, 'direct access to /sites/_meta/* is rejected');
 });
 
 test('Incremental 3D building & natural ground pipeline: skip unchanged, mask/MCA change, missing output recovery, --force, and deletion (R-06)', () => {

@@ -140,15 +140,41 @@ async function handleCompanySites(request: Request, env: Env, url: URL): Promise
       .filter((slug) => SITE_SLUG_RE.test(slug))
       .sort();
 
-    // Optional metadata file sites/index.json: { "shinkyu": { "title": "進急電鉄", "desc": "..." } }
-    let meta: Record<string, { title?: string; desc?: string }> = {};
+    // Optional legacy fallback file sites/index.json + race-free per-company sites/_meta/<slug>.json
+    let legacyMeta: Record<string, { title?: string; desc?: string }> = {};
     const metaObj = await bucket.get(`${basePrefix}/index.json`);
     if (metaObj) {
       try {
-        meta = JSON.parse(await metaObj.text());
+        const parsed = JSON.parse(await metaObj.text());
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          legacyMeta = parsed;
+        }
       } catch {
-        // Ignore malformed optional metadata
+        // Ignore malformed optional legacy metadata
       }
+    }
+
+    const perCompanyMeta = await Promise.all(
+      companies.map(async (slug): Promise<[string, { title?: string; desc?: string } | null]> => {
+        try {
+          const obj = await bucket.get(`${basePrefix}/_meta/${slug}.json`);
+          if (!obj) return [slug, null];
+          const parsed = JSON.parse(await obj.text());
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            return [slug, {
+              title: typeof parsed.title === 'string' ? parsed.title : undefined,
+              desc: typeof parsed.desc === 'string' ? parsed.desc : undefined,
+            }];
+          }
+        } catch {
+          // Malformed or unreadable single-company metadata must not break the portal or other companies
+        }
+        return [slug, null];
+      })
+    );
+    const meta: Record<string, { title?: string; desc?: string }> = { ...legacyMeta };
+    for (const [slug, info] of perCompanyMeta) {
+      if (info) meta[slug] = info;
     }
 
     const cards = companies.length
