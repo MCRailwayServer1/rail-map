@@ -1,5 +1,7 @@
+import { evalPiecewiseKinematicsAtDist } from './network-track.js?v=2';
+
 /**
- * Pure, DOM-independent live snapshot clock synchronization and anti-rewind train motion smoothing.
+ * Pure, DOM-independent live snapshot clock synchronization and accuracy-first train motion smoothing.
  *
  * 1. `computeLiveSnapshotAnchor`:
  *    - Anchors `rel` offsets to `data.serverTime` (MTR4 `cachedResponseTime`) instead of `fetchedAt`,
@@ -136,20 +138,27 @@ export function computeLiveSnapshotAnchor(data, prevSnapshot, prevAnchor, opts =
 }
 
 /**
- * Per-train error-offset smoother prioritizing positional accuracy and relative train ordering:
+ * Per-train error-offset smoother prioritizing positional accuracy and same-route ordering (B-03, L-07):
  *   - Zero lag during steady cruising (`offset === 0`).
  *   - Smoothly eases small/medium snapshot corrections (`<= maxSnapDelta`) exponentially to 0
- *     in BOTH forward and backward directions — whether moving OR stopped (no permanent residual error!).
- *   - Immediately snaps large discontinuities (`> maxSnapDelta`) so train spacing and front/back
- *     ordering never stay inverted or visually overlapped.
+ *     in BOTH forward and backward directions — whether moving OR stopped (no permanent residual error).
+ *   - Immediately snaps large discontinuities (`> maxSnapDelta`), contiguous-run changes (`runId`),
+ *     or ambiguous UIDs (`disableSmoothing: true`) so offset never crosses unresolved gaps or
+ *     transfers between distinct trains.
+ *
+ * Scope & limitations (L-07):
+ *   - `maxSnapDelta = 40` alone does NOT guarantee cross-route train spacing or prevent all
+ *     short-headway ordering inversions; `enforceSameRouteOrdering()` cancels artificial smoother
+ *     inversions within the same `(routeId, runId)` without fabricating raw positions.
+ *   - Cross-route physical spacing, signaling, and overtaking remain Phase 5 (real vehicle telemetry).
  */
 export class TrainVisualSmoother {
   constructor(opts = {}) {
-    this.maxSnapDelta = opts.maxSnapDelta ?? 40;      // snap directly if jump > 40 blocks (preserves spacing & order!)
+    this.maxSnapDelta = opts.maxSnapDelta ?? 40;      // snap directly if jump > 40 blocks
     this.forwardTauSec = opts.forwardTauSec ?? 0.5;   // smooth forward catch-up time constant
-    this.backwardTauSec = opts.backwardTauSec ?? 0.6; // smooth backward convergence time constant (even when stopped!)
+    this.backwardTauSec = opts.backwardTauSec ?? 0.6; // smooth backward convergence time constant (even when stopped)
     this.staleResetMs = opts.staleResetMs ?? 5_000;   // snap after long pauses (e.g. hidden tab)
-    this._state = new Map(); // uid -> { rawDist, offset, lastPerf, lastSeenEpoch }
+    this._state = new Map(); // uid -> { rawDist, offset, lastPerf, lastSeenEpoch, runId }
     this._epoch = 0;
   }
 
@@ -162,15 +171,35 @@ export class TrainVisualSmoother {
     this._epoch++;
   }
 
+  /** Cancel any residual smoother offset for `uid` (used by same-route order guard). */
+  resetOffset(uid) {
+    const st = this._state.get(uid);
+    if (st) st.offset = 0;
+  }
+
   /**
-   * Compute smoothed `centerDist` for train `uid` given its current raw computed `rawDist` (in blocks)
+   * Compute smoothed distance for train `uid` given its current raw computed `rawDist` (in blocks)
    * clamped within `[0, maxDist]`.
+   * Pass `opts.runId` to isolate smoothing per contiguous resolved track run (L-01/L-07),
+   * and `opts.disableSmoothing = true` for ambiguous provisional UIDs (L-06).
    */
-  step(uid, rawDist, nowPerf, maxDist = Infinity) {
+  step(uid, rawDist, nowPerf, maxDist = Infinity, opts = {}) {
     const clampedRaw = Math.max(0, Math.min(maxDist, rawDist));
+    const runId = opts.runId ?? 0;
+    if (opts.disableSmoothing) {
+      this._state.delete(uid);
+      return clampedRaw;
+    }
+
     const prev = this._state.get(uid);
-    if (!prev || !Number.isFinite(prev.rawDist) || (nowPerf - prev.lastPerf) > this.staleResetMs || nowPerf < prev.lastPerf) {
-      this._state.set(uid, { rawDist: clampedRaw, offset: 0, lastPerf: nowPerf, lastSeenEpoch: this._epoch });
+    if (
+      !prev ||
+      !Number.isFinite(prev.rawDist) ||
+      prev.runId !== runId ||
+      (nowPerf - prev.lastPerf) > this.staleResetMs ||
+      nowPerf < prev.lastPerf
+    ) {
+      this._state.set(uid, { rawDist: clampedRaw, offset: 0, lastPerf: nowPerf, lastSeenEpoch: this._epoch, runId });
       return clampedRaw;
     }
 
@@ -180,10 +209,8 @@ export class TrainVisualSmoother {
     const rawDelta = clampedRaw - prev.rawDist;
 
     let offset = prev.offset;
-    // Detect discontinuous jump in raw position vs normal forward integration
     const maxNormalStep = Math.max(0.5, dtSec * 120 + 2.0);
     if (Math.abs(rawDelta) > this.maxSnapDelta) {
-      // Large jump: snap immediately so train ordering and spacing stay faithful
       offset = 0;
     } else if (rawDelta < -0.01 || rawDelta > maxNormalStep) {
       const candidateOffset = prevRendered - clampedRaw;
@@ -201,7 +228,45 @@ export class TrainVisualSmoother {
     prev.offset = rendered - clampedRaw;
     prev.lastPerf = nowPerf;
     prev.lastSeenEpoch = this._epoch;
+    prev.runId = runId;
     return rendered;
+  }
+
+  /**
+   * Same-route, same-contiguous-run ordering guard (L-07).
+   * If smoothing alone causes two trains on the SAME `(routeId, runId)` to invert their raw front/back order,
+   * cancels the offending smoother offsets back to `rawDist` (never alters raw positions and never compares
+   * cumulative distances across different routes).
+   */
+  enforceSameRouteOrdering(entries) {
+    if (!Array.isArray(entries) || entries.length < 2) return;
+    const groups = new Map();
+    for (const ent of entries) {
+      if (!ent || !Number.isFinite(ent.rawDist) || !Number.isFinite(ent.renderedDist)) continue;
+      const key = `${ent.routeId}::${ent.runId ?? 0}`;
+      let arr = groups.get(key);
+      if (!arr) {
+        arr = [];
+        groups.set(key, arr);
+      }
+      arr.push(ent);
+    }
+
+    for (const arr of groups.values()) {
+      if (arr.length < 2) continue;
+      arr.sort((a, b) => a.rawDist - b.rawDist);
+      // Scan for any inversion where a trailing train (smaller rawDist) rendered ahead of a leading train
+      for (let i = 0; i < arr.length - 1; i++) {
+        const behind = arr[i];
+        const ahead = arr[i + 1];
+        if (ahead.rawDist - behind.rawDist > 0.1 && behind.renderedDist > ahead.renderedDist) {
+          behind.renderedDist = behind.rawDist;
+          ahead.renderedDist = ahead.rawDist;
+          this.resetOffset(behind.uid);
+          this.resetOffset(ahead.uid);
+        }
+      }
+    }
   }
 
   /** Prune trains that disappeared from the active snapshot. */
@@ -215,10 +280,19 @@ export class TrainVisualSmoother {
 }
 
 /**
- * Generate a collision-free, snapshot-stable train UID from routeId + scheduled departure epoch (1s resolution).
- * Pass a per-frame `seenCounts` Map so even two departures within the exact same second get distinct `#2`, `#3` UIDs.
+ * Provisional train UID generator (B-05, L-06).
+ *
+ * NOTE: Schedule-based UIDs (`routeId:schedSec`) are PROVISIONAL identifiers until Phase 5
+ * provides persistent MTR4 `vehicleId` values (`veh:<id>`).
+ * - Within a single frame, `seenCounts` guarantees uniqueness (`#2`, `#3` suffix on same-second collisions).
+ * - Across snapshots, same-second duplicates CANNOT be reliably distinguished by array order alone;
+ *   use `assignFrameTrainUids()` to mark those duplicates `ambiguous: true` so smoothing and camera follow
+ *   do not silently attach to a different train.
  */
-export function makeLiveTrainUid(routeId, serverTimeMs, relMs, seenCounts = null) {
+export function makeLiveTrainUid(routeId, serverTimeMs, relMs, seenCounts = null, vehicleId = null) {
+  if (vehicleId !== null && vehicleId !== undefined && String(vehicleId) !== '') {
+    return `veh:${vehicleId}`;
+  }
   const schedSec = Math.round(((Number(serverTimeMs) || 0) + Number(relMs || 0)) / 1000);
   const base = `${routeId}:${schedSec}`;
   if (!seenCounts) return base;
@@ -228,14 +302,68 @@ export function makeLiveTrainUid(routeId, serverTimeMs, relMs, seenCounts = null
 }
 
 /**
- * Derive train display metadata strictly consistent with the post-smoothing rendered `centerDist`.
- * Prevents contradictions such as showing a train mid-segment on the map while its detail card claims "stopped at station".
+ * Assign frame-unique UIDs and explicitly flag same-second duplicates as `ambiguous: true` (L-06).
+ * Input: `entries` = `[{ rel, vehicleId? }, ...]`.
+ * Output: array parallel to `entries` of `{ uid, baseKey, ambiguous, uidSource }`.
  */
-export function deriveTrainStateAtDist(rt, centerDist, rawState, durs, dwells, nHops) {
+export function assignFrameTrainUids(routeId, serverTimeMs, entries) {
+  const baseCounts = new Map();
+  const prelim = entries.map((e) => {
+    if (e?.vehicleId !== null && e?.vehicleId !== undefined && String(e.vehicleId) !== '') {
+      return { baseKey: `veh:${e.vehicleId}`, isVehicleId: true };
+    }
+    const schedSec = Math.round(((Number(serverTimeMs) || 0) + Number(e?.rel || 0)) / 1000);
+    const baseKey = `${routeId}:${schedSec}`;
+    baseCounts.set(baseKey, (baseCounts.get(baseKey) || 0) + 1);
+    return { baseKey, isVehicleId: false };
+  });
+
+  const occ = new Map();
+  return prelim.map((p) => {
+    if (p.isVehicleId) {
+      return { uid: p.baseKey, baseKey: p.baseKey, ambiguous: false, uidSource: 'vehicle_id' };
+    }
+    const total = baseCounts.get(p.baseKey) || 1;
+    const idx = (occ.get(p.baseKey) || 0) + 1;
+    occ.set(p.baseKey, idx);
+    const uid = idx === 1 ? p.baseKey : `${p.baseKey}#${idx}`;
+    return {
+      uid,
+      baseKey: p.baseKey,
+      ambiguous: total > 1,
+      uidSource: total > 1 ? 'schedule_ambiguous' : 'schedule_provisional',
+    };
+  });
+}
+
+/**
+ * Derive train display metadata strictly consistent with the post-smoothing rendered distance (B-07, L-10).
+ * When a piecewise kinematics profile is available for the active hop, uses `evalPiecewiseKinematicsAtDist()`
+ * so rendered map position and detail panel speed/phase/ETA share the exact same kinematic model.
+ *
+ * Accepts either:
+ *   - Network contiguous-run coordinates (`opts.track`, `opts.runId`, `opts.hopProfiles`), OR
+ *   - Legacy continuous `rt._stopDists` coordinates (backwards-compatible with existing tests & fallback).
+ */
+export function deriveTrainStateAtDist(rt, centerDist, rawState, durs, dwells, nHops, opts = {}) {
   const stops = rt?.stops || [];
-  const stopDists = rt?._stopDists;
-  if (!stopDists || stops.length < 2 || nHops <= 0) {
-    return rawState;
+  const track = opts.track || null;
+  const runId = opts.runId ?? -1;
+  const hopProfiles = opts.hopProfiles || null;
+
+  // Determine stop distances along the active coordinate space (run-local or legacy route-global)
+  let hopStart = 0;
+  let hopEnd = nHops - 1;
+  let getHopBounds;
+  if (track && runId >= 0 && track.runs?.[runId]) {
+    const run = track.runs[runId];
+    hopStart = run.startHop;
+    hopEnd = run.endHop;
+    getHopBounds = (h) => ({ d0: track.hops[h].runStartDist, d1: track.hops[h].runEndDist });
+  } else if (rt?._stopDists && stops.length >= 2 && nHops > 0) {
+    getHopBounds = (h) => ({ d0: rt._stopDists[h], d1: rt._stopDists[h + 1] ?? rt._stopDists[h] });
+  } else {
+    return { ...rawState, telemetryEstimated: true };
   }
 
   // If smoother made negligible change (<= 0.5 blocks), raw kinematic state is already exact
@@ -249,58 +377,70 @@ export function deriveTrainStateAtDist(rt, centerDist, rawState, durs, dwells, n
       atStopName: rawState.atStopName,
       nextStopName: rawState.nextStopName,
       etaSec: rawState.etaSec,
+      telemetryEstimated: true,
     };
   }
 
-  // Check if rendered position is right at a stop where the train is actually stopped
-  if (rawState.stopped && rawState.curStopIdx >= 0 && rawState.curStopIdx < stopDists.length) {
-    if (Math.abs(centerDist - stopDists[rawState.curStopIdx]) <= 0.5) {
+  // Locate hop [k, k+1] within active run containing rendered `centerDist`
+  let k = hopStart;
+  for (let h = hopStart; h <= hopEnd; h++) {
+    const { d0 } = getHopBounds(h);
+    if (centerDist >= d0 - 1e-6) k = h;
+    else break;
+  }
+  const { d0, d1 } = getHopBounds(k);
+  const hopDist = Math.max(0, d1 - d0);
+  const localDist = Math.max(0, Math.min(hopDist, centerDist - d0));
+  const hopFrac = hopDist > 1e-4 ? Math.max(0, Math.min(1, localDist / hopDist)) : 0;
+
+  // Check boundary stop conditions (within 0.5 blocks of stop endpoint while raw state is stopped there)
+  if (rawState.stopped) {
+    if (rawState.curStopIdx === k && localDist <= 0.5) {
       return {
         stopped: true,
         speedKmh: 0,
         phase: 'stopped',
-        curStopIdx: rawState.curStopIdx,
+        curStopIdx: k,
         hopFrac: 0,
-        atStopName: rawState.atStopName,
-        nextStopName: rawState.nextStopName,
+        atStopName: (stops[k]?.name || '').split('|')[0],
+        nextStopName: (stops[k + 1]?.name || '終点').split('|')[0],
         etaSec: rawState.etaSec,
+        telemetryEstimated: true,
+      };
+    }
+    if (rawState.curStopIdx === k + 1 && hopDist - localDist <= 0.5) {
+      return {
+        stopped: true,
+        speedKmh: 0,
+        phase: 'stopped',
+        curStopIdx: k + 1,
+        hopFrac: 0,
+        atStopName: (stops[k + 1]?.name || '').split('|')[0],
+        nextStopName: (stops[k + 2]?.name || '終点').split('|')[0],
+        etaSec: rawState.etaSec,
+        telemetryEstimated: true,
       };
     }
   }
 
-  // Locate the hop [k, k+1] containing the rendered centerDist
-  let k = 0;
-  for (let i = 0; i < nHops; i++) {
-    if (centerDist >= stopDists[i] - 1e-6) k = i;
-    else break;
+  // Prefer exact inverse kinematics on the piecewise speed profile when available (L-10)
+  const prof = hopProfiles?.[k];
+  let speedKmh;
+  let phase;
+  let etaSec;
+  if (prof && prof.phases && prof.phases.length > 0 && prof.totalDist > 1e-4) {
+    const inv = evalPiecewiseKinematicsAtDist(prof, localDist);
+    speedKmh = Math.round(inv.speedMps * 3.6);
+    phase = inv.phase === 'stopped' ? (hopFrac > 0.5 ? 'decel' : 'accel') : inv.phase;
+    etaSec = Math.max(0, Math.round(inv.remSec));
+  } else {
+    const hopDurSec = Math.max(1, Number(durs[k] || 1000)) / 1000;
+    const remFrac = Math.max(0, 1 - hopFrac);
+    etaSec = Math.max(0, Math.round(remFrac * hopDurSec));
+    const avgKmh = hopDist > 0 ? Math.round((hopDist / hopDurSec) * 3.6) : 0;
+    speedKmh = rawState.stopped ? Math.max(1, Math.min(avgKmh, 30)) : rawState.speedKmh;
+    phase = rawState.stopped ? (hopFrac > 0.7 ? 'decel' : 'cruise') : rawState.phase;
   }
-  const d0 = stopDists[k];
-  const d1 = stopDists[k + 1] ?? d0;
-  const hopDist = Math.max(0, d1 - d0);
-  const hopFrac = hopDist > 1e-4 ? Math.max(0, Math.min(1, (centerDist - d0) / hopDist)) : 0;
-  const hopDurSec = Math.max(1, Number(durs[k] || 1000)) / 1000;
-
-  // If rendered position is strictly at an endpoint stop (< 0.5m) and speed is ~0
-  if (hopFrac <= 0.001 && rawState.stopped && rawState.curStopIdx === k) {
-    return {
-      stopped: true,
-      speedKmh: 0,
-      phase: 'stopped',
-      curStopIdx: k,
-      hopFrac: 0,
-      atStopName: (stops[k]?.name || '').split('|')[0],
-      nextStopName: (stops[k + 1]?.name || '終点').split('|')[0],
-      etaSec: rawState.etaSec,
-    };
-  }
-
-  const remFrac = Math.max(0, 1 - hopFrac);
-  const etaSec = Math.max(0, Math.round(remFrac * hopDurSec));
-  const avgKmh = hopDist > 0 ? Math.round((hopDist / hopDurSec) * 3.6) : 0;
-  const speedKmh = rawState.stopped ? Math.max(1, Math.min(avgKmh, 30)) : rawState.speedKmh;
-  const phase = rawState.stopped
-    ? (hopFrac > 0.7 ? 'decel' : 'cruise')
-    : rawState.phase;
 
   return {
     stopped: false,
@@ -311,6 +451,7 @@ export function deriveTrainStateAtDist(rt, centerDist, rawState, durs, dwells, n
     atStopName: '',
     nextStopName: (stops[k + 1]?.name || '終点').split('|')[0],
     etaSec,
+    telemetryEstimated: true,
   };
 }
 

@@ -9,17 +9,20 @@
 
 import {
   DEFAULT_LIVE_STALE_MS,
+  assignFrameTrainUids,
   computeLiveSnapshotAnchor,
   deriveTrainStateAtDist,
   inferTrainServiceType,
-  makeLiveTrainUid,
   TrainVisualSmoother,
-} from './routing/live-sync.js?v=3';
+} from './routing/live-sync.js?v=4';
 import {
   buildPiecewiseKinematicsProfile,
   buildRouteTrackFromNetwork,
   evalPiecewiseKinematics,
-} from './routing/network-track.js?v=1';
+  sampleStoppedTrainOnNetworkTrack,
+  sampleTrainOnNetworkTrack,
+  validateOverlayNetworkRouteAlignment,
+} from './routing/network-track.js?v=2';
 import { RailMap3D } from './view3d.js?v=38';
 import {
   prepareLiveSchedules,
@@ -31,7 +34,7 @@ import {
   findMultiRouteCandidates as findMultiRouteCandidatesCore,
   evaluateCandidateRealtime as evaluateCandidateRealtimeCore,
   findMultiRealtimeCandidates as findMultiRealtimeCandidatesCore,
-} from './routing/transit.js?v=2';
+} from './routing/transit.js?v=3';
 
 const appEl = document.getElementById('app');
 const canvas = document.getElementById('map-canvas');
@@ -99,8 +102,13 @@ function getMaxCacheTiles() {
 // Viewer state
 let manifest = null;
 let overlay = null;
-let networkData = null;
 let view3d = null;
+// Network topology load state machine (L-02 & L-09: raw network.json is NEVER retained after building tracks!)
+// 'loading' | 'ready' | 'unavailable_legacy' | 'fetch_error' | 'invalid_schema'
+let networkLoadState = 'loading';
+let networkLoadPromise = null;
+let networkRetryTimer = 0;
+let networkRetryCount = 0;
 const tileSets = new Map();
 const tileCache = new Map();
 let tileExt = 'jxl';
@@ -632,25 +640,16 @@ function buildSpatialIndexes() {
     createAdj.get(b).push([a, d, pts ? pts.slice().reverse() : null]);
   }
 
-  // Precompute routeId lookup + continuous route arc-length & elevation table aligned to exact platform midpoints!
-  // Prefer verified `/data/network.json` physical routes + per-edge speed limits as single source of truth (B-01/B-02),
-  // falling back cleanly to overlay.json geometry only if network.json is unavailable.
-  const netEdgeById = new Map();
-  const netPlatformById = new Map();
-  const netRouteById = new Map();
-  if (networkData && networkData.schemaVersion === 1 && Array.isArray(networkData.edges) && Array.isArray(networkData.routes)) {
-    for (const e of networkData.edges) netEdgeById.set(e.id, e);
-    for (const p of (networkData.platforms || [])) netPlatformById.set(p.id, p);
-    for (const nr of networkData.routes) netRouteById.set(nr.id, nr);
-  }
-
+  // Precompute routeId lookup & baseline Overlay metadata (L-02 & L-09).
+  // Physical train paths are loaded asynchronously from `/data/network.json` via `applyNetworkPayload()`
+  // so initial static map rendering is never blocked and raw Network JSON is never retained in memory.
   routeById.clear();
   for (const rt of (overlay.routes || [])) {
     if (!rt.id) continue;
     const stops = rt.stops || [];
     if (stops.length < 2) continue;
 
-    // Build static non-null station hex IDs & platform names for B-06 static-vs-live verification
+    // Build static non-null station hex IDs & platform names for L-03 / L-08 static-vs-live verification
     const ovStationHexIds = [];
     const ovPlatformNames = [];
     for (let k = 0; k < stops.length; k++) {
@@ -661,73 +660,60 @@ function buildSpatialIndexes() {
       }
     }
 
-    const netRt = netRouteById.get(rt.id);
-    const netTrack = netRt ? buildRouteTrackFromNetwork(netRt, netEdgeById, netPlatformById) : null;
-    if (netTrack && netTrack.stopDists.length === stops.length) {
-      rt._fullPts = netTrack.fullPts;
-      rt._fullCum = netTrack.fullCum;
-      rt._fullYs = netTrack.fullYs;
-      rt._stopDists = netTrack.stopDists;
-      rt._totalArc = netTrack.totalArc;
-      rt._hopResolved = netTrack.hopResolved;
-      rt._hopSegments = netTrack.hopSegments;
-      rt._stationHexIds = netTrack.stationHexIds.length > 0 ? netTrack.stationHexIds : ovStationHexIds;
-      rt._platformNames = netTrack.platformNames.length > 0 ? netTrack.platformNames : ovPlatformNames;
-      rt._pathSource = 'network';
-      rt._title = routeTitleAndSub(rt).title;
-      routeById.set(rt.id, rt);
-      continue;
-    }
-
     const pts = rt.pts || [];
-    if (pts.length < 2) continue;
-
-    const fullCum = new Float64Array(pts.length);
-    let cAcc = 0;
-    for (let j = 1; j < pts.length; j++) {
-      cAcc += Math.hypot(pts[j][0] - pts[j - 1][0], pts[j][1] - pts[j - 1][1]);
-      fullCum[j] = cAcc;
-    }
-
-    const stopDists = new Float64Array(stops.length);
-    const stopPi = new Int32Array(stops.length);
-    for (let k = 0; k < stops.length; k++) {
-      const pi = Math.max(0, Math.min(pts.length - 1, stops[k].pi ?? 0));
-      stopPi[k] = pi;
-      stopDists[k] = fullCum[pi];
-    }
-
-    const fullYs = new Float32Array(pts.length);
-    const hasExactY = pts[0].length >= 3 && Number.isFinite(pts[0][2]);
-    if (hasExactY) {
-      for (let j = 0; j < pts.length; j++) {
-        fullYs[j] = Number.isFinite(pts[j][2]) ? pts[j][2] : (j > 0 ? fullYs[j - 1] : 70);
+    if (pts.length >= 2) {
+      const fullCum = new Float64Array(pts.length);
+      let cAcc = 0;
+      for (let j = 1; j < pts.length; j++) {
+        cAcc += Math.hypot(pts[j][0] - pts[j - 1][0], pts[j][1] - pts[j - 1][1]);
+        fullCum[j] = cAcc;
       }
-    } else {
-      const y0 = mtrStations[stops[0].sid]?.cy ?? 70;
-      for (let j = 0; j <= stopPi[0]; j++) fullYs[j] = y0;
-      for (let k = 0; k < stops.length - 1; k++) {
-        const i0 = stopPi[k], i1 = stopPi[k + 1];
-        const d0 = fullCum[i0], d1 = fullCum[i1];
-        const yA = mtrStations[stops[k].sid]?.cy ?? 70;
-        const yB = mtrStations[stops[k + 1].sid]?.cy ?? 70;
-        const span = Math.max(1e-6, d1 - d0);
-        for (let j = i0; j <= i1; j++) {
-          const frac = (fullCum[j] - d0) / span;
-          fullYs[j] = yA + (yB - yA) * frac;
+
+      const stopDists = new Float64Array(stops.length);
+      const stopPi = new Int32Array(stops.length);
+      for (let k = 0; k < stops.length; k++) {
+        const pi = Math.max(0, Math.min(pts.length - 1, stops[k].pi ?? 0));
+        stopPi[k] = pi;
+        stopDists[k] = fullCum[pi];
+      }
+
+      const fullYs = new Float32Array(pts.length);
+      const hasExactY = pts[0].length >= 3 && Number.isFinite(pts[0][2]);
+      if (hasExactY) {
+        for (let j = 0; j < pts.length; j++) {
+          fullYs[j] = Number.isFinite(pts[j][2]) ? pts[j][2] : (j > 0 ? fullYs[j - 1] : 70);
         }
+      } else {
+        const y0 = mtrStations[stops[0].sid]?.cy ?? 70;
+        for (let j = 0; j <= stopPi[0]; j++) fullYs[j] = y0;
+        for (let k = 0; k < stops.length - 1; k++) {
+          const i0 = stopPi[k], i1 = stopPi[k + 1];
+          const d0 = fullCum[i0], d1 = fullCum[i1];
+          const yA = mtrStations[stops[k].sid]?.cy ?? 70;
+          const yB = mtrStations[stops[k + 1].sid]?.cy ?? 70;
+          const span = Math.max(1e-6, d1 - d0);
+          for (let j = i0; j <= i1; j++) {
+            const frac = (fullCum[j] - d0) / span;
+            fullYs[j] = yA + (yB - yA) * frac;
+          }
+        }
+        const yLast = mtrStations[stops[stops.length - 1].sid]?.cy ?? 70;
+        for (let j = stopPi[stops.length - 1]; j < pts.length; j++) fullYs[j] = yLast;
       }
-      const yLast = mtrStations[stops[stops.length - 1].sid]?.cy ?? 70;
-      for (let j = stopPi[stops.length - 1]; j < pts.length; j++) fullYs[j] = yLast;
+
+      rt._fullPts = pts;
+      rt._fullCum = fullCum;
+      rt._fullYs = fullYs;
+      rt._stopDists = stopDists;
+      rt._totalArc = cAcc;
     }
 
-    rt._fullPts = pts;
-    rt._fullCum = fullCum;
-    rt._fullYs = fullYs;
-    rt._stopDists = stopDists;
-    rt._totalArc = cAcc;
-    rt._hopResolved = new Array(stops.length - 1).fill(true);
+    rt._netTrack = null;
+    rt._trackState = 'pending';
+    rt._trackReason = '';
+    rt._hopResolved = null;
     rt._hopSegments = null;
+    rt._profileCache = null;
     rt._stationHexIds = ovStationHexIds;
     rt._platformNames = ovPlatformNames;
     rt._pathSource = 'overlay';
@@ -789,6 +775,155 @@ function isLiveFresh(nowPerf = performance.now()) {
   return Boolean(liveSnapshot?.ok) && getLiveAgeMs(nowPerf) <= LIVE_STALE_MS;
 }
 
+/**
+ * Apply parsed `/data/network.json` to `routeById` and immediately drop all temporary maps & raw JSON (L-02, L-03, L-09).
+ * When Network is ready, individual routes that are missing, misaligned with Overlay, or fully unresolved
+ * NEVER fall back silently to Overlay geometry.
+ */
+function applyNetworkPayload(parsedNet) {
+  const netEdgeById = new Map();
+  const netPlatformById = new Map();
+  const netRouteById = new Map();
+  for (const e of parsedNet.edges) netEdgeById.set(e.id, e);
+  for (const p of (parsedNet.platforms || [])) netPlatformById.set(p.id, p);
+  for (const nr of parsedNet.routes) netRouteById.set(nr.id, nr);
+
+  let readyCount = 0;
+  let partialCount = 0;
+  let unmappedCount = 0;
+
+  for (const rt of routeById.values()) {
+    const netRt = netRouteById.get(rt.id);
+    if (!netRt) {
+      rt._netTrack = null;
+      rt._trackState = 'missing_in_network';
+      rt._trackReason = 'route_not_found_in_network';
+      rt._pathSource = 'none';
+      unmappedCount++;
+      continue;
+    }
+
+    const align = validateOverlayNetworkRouteAlignment(rt, netRt, mtrStations, netPlatformById);
+    if (!align.ok) {
+      rt._netTrack = null;
+      rt._trackState = 'overlay_mismatch';
+      rt._trackReason = align.reason;
+      rt._pathSource = 'none';
+      unmappedCount++;
+      console.warn(`[rail-map] Network/Overlay mismatch on route ${rt.id} (${rt.name}): ${align.reason}`);
+      continue;
+    }
+
+    const track = buildRouteTrackFromNetwork(netRt, netEdgeById, netPlatformById);
+    if (!track || !track.anyResolved) {
+      rt._netTrack = null;
+      rt._trackState = 'all_unresolved';
+      rt._trackReason = 'all_hops_unresolved';
+      rt._pathSource = 'none';
+      unmappedCount++;
+      continue;
+    }
+
+    rt._netTrack = track;
+    rt._trackState = track.allResolved ? 'ready' : 'partial';
+    rt._trackReason = track.allResolved ? 'ok' : 'partial_unresolved';
+    rt._hopResolved = track.hopResolved;
+    rt._hopSegments = track.hopSegments;
+    rt._profileCache = new Array(track.nHops).fill(null);
+    rt._stationHexIds = track.stationHexIds;
+    rt._platformNames = track.platformNames;
+    rt._pathSource = 'network';
+    // Release legacy overlay arc tables on network-backed routes to minimize retained RAM (L-09)
+    rt._fullPts = null;
+    rt._fullCum = null;
+    rt._fullYs = null;
+    rt._stopDists = null;
+
+    if (track.allResolved) readyCount++;
+    else partialCount++;
+  }
+
+  networkLoadState = 'ready';
+  if (unmappedCount > 0 || partialCount > 0) {
+    console.info(`[rail-map] Network tracks ready: full=${readyCount}, partial=${partialCount}, unmapped=${unmappedCount}`);
+  }
+  if (liveSnapshot?.ok) {
+    precomputeLiveSchedule(liveSnapshot);
+    scheduleRender();
+    ensureLiveAnimLoop();
+  }
+}
+
+/**
+ * Deduplicated, non-blocking `/data/network.json` loader with strict L-02 error classification & bounded retry.
+ */
+function loadNetworkTracksAsync() {
+  if (networkLoadState === 'ready' || networkLoadState === 'unavailable_legacy' || networkLoadState === 'invalid_schema') {
+    return Promise.resolve(networkLoadState);
+  }
+  if (networkLoadPromise) return networkLoadPromise;
+
+  networkLoadState = 'loading';
+  networkLoadPromise = fetch('/data/network.json')
+    .then(async (res) => {
+      if (res.status === 401) {
+        location.href = '/auth/login';
+        return 'auth_redirect';
+      }
+      if (res.status === 404) {
+        // Explicit legacy deployment without network.json -> permit legacy Overlay fallback (L-02)
+        networkLoadState = 'unavailable_legacy';
+        for (const rt of routeById.values()) {
+          rt._trackState = rt._fullPts?.length >= 2 ? 'legacy_overlay' : 'all_unresolved';
+          rt._hopResolved = new Array(Math.max(0, (rt.stops?.length || 1) - 1)).fill(true);
+        }
+        if (liveSnapshot?.ok) {
+          precomputeLiveSchedule(liveSnapshot);
+          scheduleRender();
+          ensureLiveAnimLoop();
+        }
+        return networkLoadState;
+      }
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      let parsed;
+      try {
+        parsed = await res.json();
+      } catch (err) {
+        networkLoadState = 'invalid_schema';
+        console.error('[rail-map] Invalid JSON in /data/network.json:', err);
+        return networkLoadState;
+      }
+      if (!parsed || parsed.schemaVersion !== 1 || !Array.isArray(parsed.edges) || !Array.isArray(parsed.routes)) {
+        networkLoadState = 'invalid_schema';
+        console.error('[rail-map] Unsupported or malformed /data/network.json schemaVersion:', parsed?.schemaVersion);
+        return networkLoadState;
+      }
+      applyNetworkPayload(parsed);
+      return networkLoadState;
+    })
+    .catch((err) => {
+      // Transient fetch/5xx error: do NOT fall back to Overlay; retry safely with bounded backoff (L-02)
+      networkLoadState = 'fetch_error';
+      console.warn('[rail-map] Failed to load /data/network.json (will retry):', err);
+      if (networkRetryCount < 3) {
+        networkRetryCount++;
+        const delayMs = 3000 * networkRetryCount;
+        if (networkRetryTimer) clearTimeout(networkRetryTimer);
+        networkRetryTimer = setTimeout(() => {
+          networkRetryTimer = 0;
+          loadNetworkTracksAsync();
+        }, delayMs);
+      }
+      return networkLoadState;
+    })
+    .finally(() => {
+      networkLoadPromise = null;
+    });
+  return networkLoadPromise;
+}
+
 function precomputeLiveSchedule(snapshot) {
   prepareLiveSchedules(snapshot, routeById);
   if (!snapshot || !snapshot.routes) return;
@@ -800,11 +935,21 @@ function precomputeLiveSchedule(snapshot) {
     const nHops = rLive._nHops || 0;
     const accel = Number(rt.accel || 1.0);
     const decel = Number(rt.decel || 1.3);
+    const cache = rt._profileCache || (rt._profileCache = new Array(nHops).fill(null));
     const profiles = new Array(nHops);
     for (let k = 0; k < nHops; k++) {
       const segs = rt._hopSegments[k];
+      const durMs = Math.max(1, Number(durs[k] || 0));
       if (Array.isArray(segs) && segs.length > 0) {
-        profiles[k] = buildPiecewiseKinematicsProfile(segs, Math.max(1, durs[k]) / 1000, accel, decel);
+        // Reuse cached piecewise profile when hop duration is unchanged across live refreshes (L-09)
+        const cached = cache[k];
+        if (cached && cached.durMs === durMs) {
+          profiles[k] = cached.profile;
+        } else {
+          const prof = buildPiecewiseKinematicsProfile(segs, durMs / 1000, accel, decel);
+          cache[k] = { durMs, profile: prof };
+          profiles[k] = prof;
+        }
       } else {
         profiles[k] = null;
       }
@@ -818,15 +963,28 @@ function computeLiveTrains(nowPerf = performance.now()) {
     trainVisualSmoother.clear();
     return [];
   }
+  // Never draw trains while Network is still loading, errored, or invalid (L-02 & L-09)
+  if (networkLoadState !== 'ready' && networkLoadState !== 'unavailable_legacy') {
+    trainVisualSmoother.clear();
+    return [];
+  }
+
   const dtSinceFetch = liveBaseOffsetMs + Math.max(0, nowPerf - liveFetchedPerf);
-  const out = [];
-  const uidSeen = new Map();
+  const staged = [];
   trainVisualSmoother.beginFrame();
 
   for (const [rid, rLive] of Object.entries(liveSnapshot.routes)) {
     if (rLive._incompatible) continue;
     const rt = routeById.get(rid);
-    if (!rt || !rt._fullPts || rt._fullPts.length < 2) continue;
+    if (!rt) continue;
+    const useNetwork = networkLoadState === 'ready';
+    const track = useNetwork ? rt._netTrack : null;
+    if (useNetwork) {
+      if (!track || (rt._trackState !== 'ready' && rt._trackState !== 'partial')) continue;
+    } else if (!rt._fullPts || rt._fullPts.length < 2) {
+      continue;
+    }
+
     const stops = rt.stops;
     const durs = rLive.durations || [];
     const dwells = rLive.dwells || [];
@@ -839,56 +997,95 @@ function computeLiveTrains(nowPerf = performance.now()) {
     const carLen = Math.max(4, Number(rt.carLen || 20));
     const accel = Number(rt.accel || 1.0);
     const decel = Number(rt.decel || 1.3);
-    const totalTrainLen = carsN * carLen;
     const destName = (stops[stops.length - 1]?.name || '').split('|')[0];
     const stopArrOff = rLive._stopArrOff || new Float64Array(stops.length);
     const stopDepOff = rLive._stopDepOff || new Float64Array(stops.length);
     const hopProfiles = rLive._hopProfiles || null;
-    const hopResolved = rt._hopResolved || null;
 
+    // Collect active departures on this route first so same-second duplicates are reliably detected (L-06)
+    const activeDeps = [];
     const depGroups = rLive.departures || [];
     for (let gi = 0; gi < depGroups.length; gi++) {
       const grp = depGroups[gi];
       const dev = grp.dev || 0;
       for (const rel of (grp.rels || [])) {
-        // elapsed = ms since this train departed stop 0
         const elapsed = dtSinceFetch - (rel + dev);
         if (elapsed < -dwell0 || elapsed > totalDur) continue;
+        activeDeps.push({ rel, dev, elapsed });
+      }
+    }
+    if (activeDeps.length === 0) continue;
 
-        const uid = makeLiveTrainUid(rid, liveSnapshot.serverTime, rel, uidSeen);
-        let rawCenterDist = 0;
-        let stopped = false;
-        let speedKmh = 0;
-        let phase = 'stopped';
-        let curStopIdx = 0;
-        let hopFrac = 0;
-        let atStopName = '';
-        let nextStopName = (stops[1]?.name || '').split('|')[0];
-        let etaSec = 0;
-        let skipUnresolvedHop = false;
+    const uidInfos = assignFrameTrainUids(rid, liveSnapshot.serverTime, activeDeps);
 
-        if (elapsed < 0) {
-          rawCenterDist = rt._stopDists[0];
-          stopped = true;
-          curStopIdx = 0;
-          atStopName = (stops[0].name || '').split('|')[0];
-          etaSec = Math.max(0, Math.round(-elapsed / 1000));
+    for (let di = 0; di < activeDeps.length; di++) {
+      const { dev, elapsed } = activeDeps[di];
+      const { uid, ambiguous: uidAmbiguous, uidSource } = uidInfos[di];
+
+      let rawCenterDist = 0;
+      let runId = 0;
+      let runMax = useNetwork ? 0 : rt._totalArc;
+      let standaloneStopIdx = -1;
+      let stopped = false;
+      let speedKmh = 0;
+      let phase = 'stopped';
+      let curStopIdx = 0;
+      let hopFrac = 0;
+      let atStopName = '';
+      let nextStopName = (stops[1]?.name || '').split('|')[0];
+      let etaSec = 0;
+      let skipUnresolvedHop = false;
+
+      if (elapsed < 0) {
+        stopped = true;
+        curStopIdx = 0;
+        atStopName = (stops[0].name || '').split('|')[0];
+        etaSec = Math.max(0, Math.round(-elapsed / 1000));
+        if (useNetwork) {
+          const st0 = track.stops[0];
+          if (!st0 || st0.missing) {
+            skipUnresolvedHop = true;
+          } else if (st0.runId >= 0) {
+            runId = st0.runId;
+            rawCenterDist = st0.runDist;
+            runMax = track.runs[runId].totalArc;
+          } else {
+            standaloneStopIdx = 0;
+          }
         } else {
-          let rem = elapsed;
-          for (let k = 0; k < nHops; k++) {
-            const hopDur = Math.max(1, durs[k]);
-            if (rem < hopDur) {
-              if (hopResolved && hopResolved[k] === false) {
+          rawCenterDist = rt._stopDists[0];
+        }
+      } else {
+        let rem = elapsed;
+        for (let k = 0; k < nHops; k++) {
+          const hopDur = Math.max(1, durs[k]);
+          if (rem < hopDur) {
+            if (useNetwork) {
+              const netHop = track.hops[k];
+              if (!netHop || !netHop.resolved) {
                 skipUnresolvedHop = true;
                 break;
               }
-              const d0 = rt._stopDists[k];
-              const d1 = rt._stopDists[k + 1];
-              const hopDist = Math.max(0, d1 - d0);
+              const hopDist = netHop.length;
               const prof = hopProfiles?.[k];
               const kin = prof
                 ? evalPiecewiseKinematics(prof, rem / 1000)
                 : evalTrapezoidKinematics(hopDist, hopDur / 1000, accel, decel, rem / 1000);
+              runId = netHop.runId;
+              runMax = track.runs[runId].totalArc;
+              rawCenterDist = netHop.runStartDist + kin.dist;
+              speedKmh = Math.round(kin.speedMps * 3.6);
+              phase = kin.phase;
+              stopped = false;
+              curStopIdx = k;
+              hopFrac = hopDist > 1e-4 ? Math.max(0, Math.min(1, kin.dist / hopDist)) : (rem / hopDur);
+              nextStopName = (stops[k + 1]?.name || '').split('|')[0];
+              etaSec = Math.max(0, Math.round((hopDur - rem) / 1000));
+            } else {
+              const d0 = rt._stopDists[k];
+              const d1 = rt._stopDists[k + 1];
+              const hopDist = Math.max(0, d1 - d0);
+              const kin = evalTrapezoidKinematics(hopDist, hopDur / 1000, accel, decel, rem / 1000);
               rawCenterDist = d0 + kin.dist;
               speedKmh = Math.round(kin.speedMps * 3.6);
               phase = kin.phase;
@@ -897,77 +1094,151 @@ function computeLiveTrains(nowPerf = performance.now()) {
               hopFrac = hopDist > 1e-4 ? Math.max(0, Math.min(1, kin.dist / hopDist)) : (rem / hopDur);
               nextStopName = (stops[k + 1]?.name || '').split('|')[0];
               etaSec = Math.max(0, Math.round((hopDur - rem) / 1000));
-              break;
             }
-            rem -= hopDur;
-            const dw = dwells[k + 1] || 0;
-            if (rem <= dw || k === nHops - 1) {
-              rawCenterDist = rt._stopDists[k + 1];
-              stopped = true;
-              curStopIdx = k + 1;
-              atStopName = (stops[k + 1]?.name || '').split('|')[0];
-              nextStopName = (stops[k + 2]?.name || '終点').split('|')[0];
-              etaSec = Math.max(0, Math.round((dw - rem) / 1000));
-              break;
-            }
-            rem -= dw;
+            break;
           }
+          rem -= hopDur;
+          const dw = dwells[k + 1] || 0;
+          if (rem <= dw || k === nHops - 1) {
+            stopped = true;
+            curStopIdx = k + 1;
+            atStopName = (stops[k + 1]?.name || '').split('|')[0];
+            nextStopName = (stops[k + 2]?.name || '終点').split('|')[0];
+            etaSec = Math.max(0, Math.round((dw - rem) / 1000));
+            if (useNetwork) {
+              const stNext = track.stops[k + 1];
+              if (!stNext || stNext.missing) {
+                skipUnresolvedHop = true;
+              } else if (stNext.runId >= 0) {
+                runId = stNext.runId;
+                rawCenterDist = stNext.runDist;
+                runMax = track.runs[runId].totalArc;
+              } else {
+                standaloneStopIdx = k + 1;
+              }
+            } else {
+              rawCenterDist = rt._stopDists[k + 1];
+            }
+            break;
+          }
+          rem -= dw;
         }
-
-        if (skipUnresolvedHop) continue;
-
-        const centerDist = trainVisualSmoother.step(uid, rawCenterDist, nowPerf, rt._totalArc);
-        const synced = deriveTrainStateAtDist(
-          rt,
-          centerDist,
-          { rawCenterDist, stopped, speedKmh, phase, curStopIdx, hopFrac, atStopName, nextStopName, etaSec },
-          durs,
-          dwells,
-          nHops
-        );
-        const headPos = sampleRouteAtDist(rt, centerDist);
-        // Build articulated per-car segments centered strictly on centerDist (exact platform center when stopped!)
-        const carSegs = [];
-        const gap = Math.min(1.1, carLen * 0.12);
-        const frontMost = centerDist + totalTrainLen * 0.5;
-        for (let ci = 0; ci < carsN; ci++) {
-          const dFront = Math.max(0, Math.min(rt._totalArc, frontMost - ci * carLen));
-          const dBack = Math.max(0, Math.min(rt._totalArc, frontMost - ci * carLen - (carLen - gap)));
-          const pF = sampleRouteAtDist(rt, dFront);
-          const pB = sampleRouteAtDist(rt, dBack);
-          carSegs.push({
-            x1: pF.x, y1: pF.y, z1: pF.z,
-            x2: pB.x, y2: pB.y, z2: pB.z,
-          });
-        }
-
-        out.push({
-          uid,
-          routeId: rid,
-          route: rt,
-          color: rt.color || '#38bdf8',
-          name: rt._title || rt.name,
-          destName,
-          cars: carsN,
-          carLen,
-          carSegs,
-          x: headPos.x, y: headPos.y, z: headPos.z, angle: headPos.angle,
-          stopped: synced.stopped,
-          speedKmh: synced.speedKmh,
-          phase: synced.phase,
-          curStopIdx: synced.curStopIdx,
-          hopFrac: synced.hopFrac,
-          elapsed,
-          stopArrOff,
-          stopDepOff,
-          atStopName: synced.atStopName,
-          nextStopName: synced.nextStopName,
-          etaSec: synced.etaSec,
-          devSec: Math.round(dev / 1000),
-        });
       }
+
+      if (skipUnresolvedHop) continue;
+
+      const renderedDist = standaloneStopIdx >= 0
+        ? 0
+        : trainVisualSmoother.step(uid, rawCenterDist, nowPerf, runMax, {
+            runId,
+            disableSmoothing: uidAmbiguous,
+          });
+
+      staged.push({
+        uid,
+        uidAmbiguous,
+        uidSource,
+        routeId: rid,
+        rt,
+        useNetwork,
+        track,
+        runId,
+        standaloneStopIdx,
+        rawDist: rawCenterDist,
+        renderedDist,
+        rawState: { rawCenterDist, stopped, speedKmh, phase, curStopIdx, hopFrac, atStopName, nextStopName, etaSec },
+        durs,
+        dwells,
+        nHops,
+        hopProfiles,
+        carsN,
+        carLen,
+        destName,
+        elapsed,
+        stopArrOff,
+        stopDepOff,
+        dev,
+      });
     }
   }
+
+  // L-07: Prevent smoothing from inverting train order within the same (routeId, runId)
+  trainVisualSmoother.enforceSameRouteOrdering(staged.filter((s) => s.standaloneStopIdx < 0));
+
+  const out = [];
+  for (let i = 0; i < staged.length; i++) {
+    const s = staged[i];
+    const rt = s.rt;
+    let headPos;
+    let carSegs;
+
+    if (s.useNetwork) {
+      const sampled = s.standaloneStopIdx >= 0
+        ? sampleStoppedTrainOnNetworkTrack(s.track, s.standaloneStopIdx, s.carsN, s.carLen)
+        : sampleTrainOnNetworkTrack(s.track, s.runId, s.renderedDist, s.carsN, s.carLen);
+      if (!sampled) continue;
+      headPos = sampled.headPos;
+      carSegs = sampled.carSegs;
+    } else {
+      headPos = sampleRouteAtDist(rt, s.renderedDist);
+      carSegs = [];
+      const gap = Math.min(1.1, s.carLen * 0.12);
+      const totalTrainLen = s.carsN * s.carLen;
+      const frontMost = s.renderedDist + totalTrainLen * 0.5;
+      for (let ci = 0; ci < s.carsN; ci++) {
+        const dFront = Math.max(0, Math.min(rt._totalArc, frontMost - ci * s.carLen));
+        const dBack = Math.max(0, Math.min(rt._totalArc, frontMost - ci * s.carLen - (s.carLen - gap)));
+        const pF = sampleRouteAtDist(rt, dFront);
+        const pB = sampleRouteAtDist(rt, dBack);
+        carSegs.push({ x1: pF.x, y1: pF.y, z1: pF.z, x2: pB.x, y2: pB.y, z2: pB.z });
+      }
+    }
+
+    const synced = s.standaloneStopIdx >= 0
+      ? { ...s.rawState, telemetryEstimated: true }
+      : deriveTrainStateAtDist(rt, s.renderedDist, s.rawState, s.durs, s.dwells, s.nHops, {
+          track: s.track,
+          runId: s.runId,
+          hopProfiles: s.hopProfiles,
+        });
+
+    out.push({
+      uid: s.uid,
+      uidAmbiguous: s.uidAmbiguous,
+      uidSource: s.uidSource,
+      routeId: s.routeId,
+      route: rt,
+      color: rt.color || '#38bdf8',
+      name: rt._title || rt.name,
+      destName: s.destName,
+      cars: s.carsN,
+      carLen: s.carLen,
+      carSegs,
+      x: headPos.x, y: headPos.y, z: headPos.z, angle: headPos.angle,
+      stopped: synced.stopped,
+      speedKmh: synced.speedKmh,
+      phase: synced.phase,
+      curStopIdx: synced.curStopIdx,
+      hopFrac: synced.hopFrac,
+      telemetryEstimated: synced.telemetryEstimated,
+      elapsed: s.elapsed,
+      stopArrOff: s.stopArrOff,
+      stopDepOff: s.stopDepOff,
+      atStopName: synced.atStopName,
+      nextStopName: synced.nextStopName,
+      etaSec: synced.etaSec,
+      devSec: Math.round(s.dev / 1000),
+    });
+  }
+
+  // Release camera follow safely if the followed train became an ambiguous duplicate (L-06)
+  if (followTrainUid) {
+    const followed = out.find((t) => t.uid === followTrainUid);
+    if (followed && followed.uidAmbiguous) {
+      setFollowTrain(null);
+    }
+  }
+
   trainVisualSmoother.endFrame();
   return out;
 }
@@ -2134,8 +2405,8 @@ function renderTrainTab() {
         ? `約+${Math.round(tr.devSec / 60)}分遅れ`
         : (tr.devSec >= 10 ? `+${tr.devSec}秒遅れ` : 'ほぼ定刻');
       const phaseJa = tr.stopped
-        ? `${tr.atStopName} 停車中（発車まで ${tr.etaSec}秒）`
-        : `${tr.speedKmh} km/h・${tr.phase === 'accel' ? '加速中' : (tr.phase === 'brake' ? '減速中' : '巡航中')}`;
+        ? `${tr.atStopName} 停車中（発車まで推定 ${tr.etaSec}秒）`
+        : `推定 ${tr.speedKmh} km/h・${tr.phase === 'accel' ? '加速中' : ((tr.phase === 'brake' || tr.phase === 'decel') ? '減速中' : '巡航中')}`;
 
       // JR East-style car consist diagram (Car 1 on left = lead car)
       let carsHtml = '';
@@ -4603,25 +4874,15 @@ async function bootstrap() {
   resize();
   window.addEventListener('resize', resize);
 
-  const [mRes, oRes, nRes, supportsJxl] = await Promise.all([
+  // L-09: Load only manifest + overlay before first paint; load network.json asynchronously without blocking initial map!
+  const [mRes, oRes, supportsJxl] = await Promise.all([
     fetch('/manifest.json'),
     fetch('/data/overlay.json'),
-    fetch('/data/network.json').catch(() => null),
     detectJxlSupport(),
   ]);
   if (mRes.status === 401 || oRes.status === 401) { location.href = '/auth/login'; return; }
   manifest = await mRes.json();
   overlay = await oRes.json();
-  if (nRes && nRes.ok) {
-    try {
-      const parsedNet = await nRes.json();
-      if (parsedNet?.schemaVersion === 1 && Array.isArray(parsedNet.edges) && Array.isArray(parsedNet.routes)) {
-        networkData = parsedNet;
-      }
-    } catch {
-      networkData = null;
-    }
-  }
 
   const availableExts = Array.isArray(manifest.availableExts) && manifest.availableExts.length
     ? manifest.availableExts
@@ -4654,6 +4915,8 @@ async function bootstrap() {
 
   hudCoords.textContent = `準備完了 | MTR駅:${mtrStations.length} Create駅:${createStations.length} 路線:${overlay.routes.length} | 駅クリックで詳細・乗換案内`;
 
+  // Start non-blocking Network topology load and LIVE polling in parallel
+  loadNetworkTracksAsync();
   pollLiveMtr();
   setInterval(pollLiveMtr, 15_000);
 }

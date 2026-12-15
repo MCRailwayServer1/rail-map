@@ -656,10 +656,26 @@ def main():
         s["id"] = idx
 
     def find_station_for_point(x, z):
-        # Prefer bounding box containment (with 4-block pad), else nearest within 160 blocks
+        # Prefer exact bounding box containment (smallest area, matching MTR4 & extract_network.py),
+        # then 4-block pad (smallest area), else nearest within 160 blocks.
+        best_id, best_area = None, float("inf")
+        for s in stations:
+            if s["x1"] <= x <= s["x2"] and s["z1"] <= z <= s["z2"]:
+                area = max(1, (s["x2"] - s["x1"]) * (s["z2"] - s["z1"]))
+                if area < best_area:
+                    best_area = area
+                    best_id = s["id"]
+        if best_id is not None:
+            return best_id
+        best_id, best_area = None, float("inf")
         for s in stations:
             if s["x1"] - 4 <= x <= s["x2"] + 4 and s["z1"] - 4 <= z <= s["z2"] + 4:
-                return s["id"]
+                area = max(1, (s["x2"] - s["x1"]) * (s["z2"] - s["z1"]))
+                if area < best_area:
+                    best_area = area
+                    best_id = s["id"]
+        if best_id is not None:
+            return best_id
         best_id, best_d = None, 160.0
         for s in stations:
             d = math.hypot(s["cx"] - x, s["cz"] - z)

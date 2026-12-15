@@ -124,7 +124,7 @@ export async function buildLiveMtrSnapshot() {
   const timings = {};
   for (const [rid, meta] of routesMeta.entries()) {
     if (meta.durations.length > 0) {
-      timings[rid] = { d: meta.durations, w: meta.dwells, s: meta.stationIds };
+      timings[rid] = { d: meta.durations, w: meta.dwells, s: meta.stationIds, p: meta.platformNames };
     }
   }
 

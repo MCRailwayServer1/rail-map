@@ -84,52 +84,111 @@ export function buildThroughIndex(routes, throughLinks) {
   return out;
 }
 
+function arraysEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
- * Verify that live MTR4 schedule data (`rLive`) is structurally compatible with static route `rt`.
- * Rejects stale/edited routes where:
- *   - live `durations` has fewer hops than static `stops.length - 1`
- *   - live `stationIds` (when provided) differs in length or order from static non-null station hex IDs
- *   - live `platformNames` (when provided) differs from static platform names
- * Note: MTR4 may append extra inter-route depot transition durations after the route's own hops,
- * so `durations.length >= expectedHops` is valid when stationIds match.
+ * Verify that live MTR4 schedule data (`rLive`, from either `snapshot.routes[rid]` or `snapshot.timings[rid]`)
+ * is structurally compatible with static route `rt` (L-03 & L-08).
+ *
+ * Rejects:
+ *   - non-finite or negative `durations` / `dwells`
+ *   - `durations.length < expectedHops` (MTR4 may append extra inter-route depot transitions, so `>= expectedHops` is valid)
+ *   - `stationIds` (`stationIds` / `s`) length or sequence mismatch against `rt._stationHexIds`
+ *   - `platformNames` (`platformNames` / `p`) length mismatch OR non-empty platform name mismatch against `rt._platformNames`
+ * Returns `{ ok, verified, reason, nHops }`.
  */
 export function validateLiveRouteCompatibility(rt, rLive) {
   const stops = rt?.stops;
   if (!Array.isArray(stops) || stops.length < 2) {
-    return { ok: false, reason: 'no_static_stops', nHops: 0 };
+    return { ok: false, verified: false, reason: 'no_static_stops', nHops: 0 };
   }
   const expectedHops = stops.length - 1;
-  const durs = rLive?.durations || rLive?.d || [];
+  const durs = rLive?.durations || rLive?.d || null;
   if (!Array.isArray(durs) || durs.length < expectedHops) {
-    return { ok: false, reason: 'duration_count_mismatch', nHops: 0 };
+    return { ok: false, verified: false, reason: 'duration_count_mismatch', nHops: 0 };
+  }
+  for (let i = 0; i < expectedHops; i++) {
+    const v = Number(durs[i]);
+    if (!Number.isFinite(v) || v < 0) {
+      return { ok: false, verified: false, reason: 'invalid_duration_value', nHops: 0 };
+    }
+  }
+  const dwells = rLive?.dwells || rLive?.w || null;
+  if (Array.isArray(dwells)) {
+    const dwLimit = Math.min(dwells.length, stops.length);
+    for (let i = 0; i < dwLimit; i++) {
+      const v = Number(dwells[i]);
+      if (!Number.isFinite(v) || v < 0) {
+        return { ok: false, verified: false, reason: 'invalid_dwell_value', nHops: 0 };
+      }
+    }
   }
 
   const liveSids = Array.isArray(rLive?.stationIds)
     ? rLive.stationIds
     : (Array.isArray(rLive?.s) ? rLive.s : null);
   const staticSids = Array.isArray(rt?._stationHexIds) ? rt._stationHexIds : null;
+  let verifiedStations = false;
+
   if (liveSids && staticSids && staticSids.length > 0) {
     if (liveSids.length !== staticSids.length) {
-      return { ok: false, reason: 'station_count_mismatch', nHops: 0 };
+      return { ok: false, verified: false, reason: 'station_count_mismatch', nHops: 0 };
     }
     for (let i = 0; i < staticSids.length; i++) {
       if (liveSids[i] !== staticSids[i]) {
-        return { ok: false, reason: 'station_sequence_mismatch', nHops: 0 };
+        return { ok: false, verified: false, reason: 'station_sequence_mismatch', nHops: 0 };
       }
     }
+    verifiedStations = true;
   }
 
-  const livePfs = Array.isArray(rLive?.platformNames) ? rLive.platformNames : null;
+  const livePfs = Array.isArray(rLive?.platformNames)
+    ? rLive.platformNames
+    : (Array.isArray(rLive?.p) ? rLive.p : null);
   const staticPfs = Array.isArray(rt?._platformNames) ? rt._platformNames : null;
-  if (livePfs && staticPfs && livePfs.length === staticPfs.length && staticPfs.length > 0) {
+  if (livePfs && staticPfs && staticPfs.length > 0) {
+    if (livePfs.length !== staticPfs.length) {
+      return { ok: false, verified: false, reason: 'platform_count_mismatch', nHops: 0 };
+    }
     for (let i = 0; i < staticPfs.length; i++) {
       if (livePfs[i] && staticPfs[i] && livePfs[i] !== staticPfs[i]) {
-        return { ok: false, reason: 'platform_mismatch', nHops: 0 };
+        return { ok: false, verified: false, reason: 'platform_mismatch', nHops: 0 };
       }
     }
   }
 
-  return { ok: true, reason: 'ok', nHops: expectedHops };
+  return {
+    ok: true,
+    verified: verifiedStations,
+    reason: verifiedStations ? 'ok' : 'legacy_unverified',
+    nHops: expectedHops,
+  };
+}
+
+/** Check whether `routes[rid]` and `timings[rid]` contradict each other for the same route (L-08). */
+export function hasLiveTimingRouteConflict(rLive, tm, expectedHops) {
+  if (!rLive || !tm) return false;
+  const rDurs = rLive.durations;
+  const tDurs = tm.d;
+  if (Array.isArray(rDurs) && Array.isArray(tDurs)) {
+    const n = Math.min(expectedHops, rDurs.length, tDurs.length);
+    for (let i = 0; i < n; i++) {
+      if (Number(rDurs[i]) !== Number(tDurs[i])) return true;
+    }
+  }
+  if (Array.isArray(rLive.stationIds) && Array.isArray(tm.s) && !arraysEqual(rLive.stationIds, tm.s)) {
+    return true;
+  }
+  if (Array.isArray(rLive.platformNames) && Array.isArray(tm.p) && !arraysEqual(rLive.platformNames, tm.p)) {
+    return true;
+  }
+  return false;
 }
 
 /** Precompute cumulative stop offsets and sorted departure lists on a liveSnapshot. */
@@ -139,9 +198,16 @@ export function prepareLiveSchedules(snapshot, routeById) {
     const rt = routeById.get(rid);
     if (!rt || !rt.stops) continue;
     const compat = validateLiveRouteCompatibility(rt, rLive);
-    if (!compat.ok) {
+    const tm = snapshot.timings?.[rid];
+    const tmCompat = tm ? validateLiveRouteCompatibility(rt, tm) : null;
+    const conflict = tm ? hasLiveTimingRouteConflict(rLive, tm, Math.max(0, rt.stops.length - 1)) : false;
+
+    if (!compat.ok || (tmCompat && !tmCompat.ok) || conflict) {
       rLive._incompatible = true;
-      rLive._incompatibleReason = compat.reason;
+      rLive._incompatibleReason = !compat.ok
+        ? compat.reason
+        : (conflict ? 'timings_routes_conflict' : tmCompat.reason);
+      rLive._verified = false;
       rLive._nHops = 0;
       rLive._totalDur = 0;
       rLive._depList = [];
@@ -149,6 +215,7 @@ export function prepareLiveSchedules(snapshot, routeById) {
     }
     rLive._incompatible = false;
     rLive._incompatibleReason = '';
+    rLive._verified = compat.verified;
     const durs = rLive.durations || [];
     const dwells = rLive.dwells || [];
     const nHops = compat.nHops;
@@ -196,12 +263,22 @@ export function getRouteTiming(rt, liveSnapshot = null) {
   if (!rt) return null;
   if (rt.id && liveSnapshot?.ok) {
     const tm = liveSnapshot.timings?.[rt.id];
-    if (tm && Array.isArray(tm.d) && tm.d.length > 0 && validateLiveRouteCompatibility(rt, tm).ok) {
-      return { d: tm.d, w: (Array.isArray(tm.w) && tm.w.length > 0) ? tm.w : (rt.dwells || []), source: 'live' };
-    }
     const lr = liveSnapshot.routes?.[rt.id];
-    if (lr && !lr._incompatible && Array.isArray(lr.durations) && lr.durations.length > 0 && validateLiveRouteCompatibility(rt, lr).ok) {
-      return { d: lr.durations, w: (Array.isArray(lr.dwells) && lr.dwells.length > 0) ? lr.dwells : (rt.dwells || []), source: 'live' };
+    const expectedHops = Math.max(0, (rt.stops?.length || 0) - 1);
+
+    // Unified L-08 check: never bypass an incompatible `routes[id]` via `timings[id]`,
+    // and reject when `routes[id]` and `timings[id]` contradict each other!
+    const lrBad = lr && (lr._incompatible || !validateLiveRouteCompatibility(rt, lr).ok);
+    const tmBad = tm && !validateLiveRouteCompatibility(rt, tm).ok;
+    const conflict = hasLiveTimingRouteConflict(lr, tm, expectedHops);
+
+    if (!lrBad && !tmBad && !conflict) {
+      if (tm && Array.isArray(tm.d) && tm.d.length > 0) {
+        return { d: tm.d, w: (Array.isArray(tm.w) && tm.w.length > 0) ? tm.w : (rt.dwells || []), source: 'live' };
+      }
+      if (lr && Array.isArray(lr.durations) && lr.durations.length > 0) {
+        return { d: lr.durations, w: (Array.isArray(lr.dwells) && lr.dwells.length > 0) ? lr.dwells : (rt.dwells || []), source: 'live' };
+      }
     }
   }
   if (Array.isArray(rt.estDurs) && rt.estDurs.length > 0) {
