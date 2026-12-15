@@ -102,8 +102,9 @@
 }
 ```
 
-- `rel`（ms）は `serverTime` 基準の「始発駅発車までの相対時間」（負ならすでに発車済み）、`dev`（ms）は現在の遅延時間です。
-- 取得経過補正 `dtSinceFetch = max(0, Date.now() - fetchedAt)` を用いると、始発駅発車からの経過時間は `elapsed = dtSinceFetch - (rel + dev)` になります。
+- `rel`（ms）は `serverTime` 基準の始発駅の**予定発車**までの相対時間です。MTR `/map/departures` の終点予定発から、駅間走行時間と始発以外の停車時間を差し引いています。負でも遅延によってはまだ発車していません。
+- `dev`（ms）は遅延時間です。`/map/arrivals` の実時間情報と一意に照合できた場合だけ補正し、欠損・取得失敗時は `/map/departures` の値を使います。列車の座標は実測値ではありません。
+- 始発駅発車からの推定経過時間は `elapsed = dtSinceFetch - (rel + dev)` です。`dtSinceFetch` は `fetchedAt` ではなく `serverTime` からの経過時間です。SDK の `fetchLive()` は `X-Server-Time` と通信時間を使って補正します。
 - サーバ停止時は `{ "ok": false, "routes": {}, "players": [] }` が返ります。
 
 ### `GET /data/overlay.json`
