@@ -249,6 +249,7 @@ URL に `?vehicleDiag=1` を付けた場合のみ有効になります。通常�
 - Node の single-flight は MOD へのアクセスを集約しますが、Worker↔ブラウザ間の通信量は減らしません。4 Hz の上流取得は 4 Hz の公開配信を意味しません。
 - 初期実装は Edge Cache 不使用。利用者数に比例する Worker/Tunnel 通信量を測定し、必要時のみ別途配信方式を検討します。プラン変更・有料リソース・本番デプロイは運用者承認後に行います。
 - 停止時通信抑制と SSE / WebSocket の設計・比較案は [phase7-transport-efficiency-design.md](./phase7-transport-efficiency-design.md) にまとめています（未実装・未採用、Phase 7 の設計課題）。
+- Phase 7 の観測補正型推定（Hybrid）と SSE の実装・契約・検証は [phase7-hybrid-train-and-sse.md](./phase7-hybrid-train-and-sse.md) / [phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md) を参照。既存 `?trainMode=hybrid|estimate|measured` の明示切替で選択でき、既定動作・既存 HTTP 契約は維持しています。
 - 2026-12-16 の Cloudflare 試験環境（分離した origin/Tunnel/Worker `rail-map-staging`）での実通信検証結果は [phase6-integration-verification.md](./phase6-integration-verification.md) 10章、手動試験・撤去手順は [phase6-manual-test-guide.md](./phase6-manual-test-guide.md) を参照してください。
 - 上流の対象は `TRAIN && getIsOnRoute()`。車庫留置や非対象交通機関は含まれない前提です。アンカーは台車中心/周辺サンプルであり車体端点・進行方向・ロール角を示しません。
 

@@ -1,5 +1,7 @@
 # Phase 7 設計比較案: 停止時通信抑制と SSE / WebSocket 配信
 
+> 更新注記（2026-12-16 夜）: 後続の Phase 7 実装指示書で「SSE を採用する方針」「15秒周期固定」「Hybrid 候補」が確定しました。実装・契約・検証は [phase7-hybrid-train-and-sse.md](./phase7-hybrid-train-and-sse.md) と [phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md) を参照してください。本資料は比較検討の経緯資料として保持し、SSE/WebSocket の採否や15秒周期に関する記載は後続文書を優先します。
+
 > 状態: **設計・調査・比較案のみ（2026-12-16）**。配信方式の変更は実装しておらず、SSE / WebSocket のどちらも採用していません。現行の HTTP ポーリングと `/api/live` は変更しません。正式な採用判断は、本設計に基づく計測・検証と運用者承認の後に行います。
 
 ## 1. 目的と前提
