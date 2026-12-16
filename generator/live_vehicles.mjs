@@ -440,6 +440,30 @@ export function createLiveVehiclesClient(options = {}) {
     };
   }
 
+  function currentVisibilityMeta(config) {
+    const now = nowPerf();
+    const generatedAtMs = Date.now();
+    if (config?.visibility === 'public' && visibilityState.allowlist && Number.isFinite(visibilityState.validUntilPerf)) {
+      const remainingMs = Math.max(0, visibilityState.validUntilPerf - now);
+      return {
+        visibilityMode: 'public',
+        visibilityGeneration: visibilityState.generation,
+        visibilityEpoch: visibilityState.epoch,
+        generatedAtMs,
+        visibilityValidUntilMs: generatedAtMs + remainingMs,
+        visibilityValidForMs: remainingMs,
+      };
+    }
+    return {
+      visibilityMode: config?.visibility || 'public',
+      visibilityGeneration: 0,
+      visibilityEpoch: 0,
+      generatedAtMs,
+      visibilityValidUntilMs: null,
+      visibilityValidForMs: null,
+    };
+  }
+
   async function fetchJsonWithTimeout(url, config, extraHeaders = {}) {
     const controller = new AbortController();
     let timedOut = false;
@@ -880,6 +904,7 @@ export function createLiveVehiclesClient(options = {}) {
           category: 'cache',
           snapshot: cached.snapshot,
           ageMs,
+          ...currentVisibilityMeta(config),
         };
       }
       cacheValidUntilPerf = -Infinity;
@@ -936,6 +961,7 @@ export function createLiveVehiclesClient(options = {}) {
           sessionId: entry.sessionId,
           payloadBytes: stats.lastPayloadBytes,
           rttMs: stats.lastRttMs,
+          ...currentVisibilityMeta(config),
         };
       })
       .catch((err) => {

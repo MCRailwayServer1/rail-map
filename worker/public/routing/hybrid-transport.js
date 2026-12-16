@@ -300,6 +300,7 @@ export class HybridStreamTransport {
     this._setState('connect_sse');
     const ac = new AbortController();
     this._abortController = ac;
+    const connectStartedPerf = this.nowPerf();
     let headerTimer = null;
     const headerTimeoutMs = Math.max(10, this.opts.sseHeaderTimeoutMs);
     headerTimer = this.setTimer(() => {
@@ -338,6 +339,7 @@ export class HybridStreamTransport {
         this._enterFallback(`sse_http_${res.status}`);
         return;
       }
+      const connectLatencyMs = Math.max(0, this.nowPerf() - connectStartedPerf);
       this._streamOpened = true;
       this._fallbackActive = false;
       this._failureCount = 0;
@@ -356,7 +358,7 @@ export class HybridStreamTransport {
             if (err?.code === 'SSE_EVENT_TOO_LARGE') this._stats.eventTooLarge++;
             throw err;
           }
-          for (const frame of frames) this._dispatchFrame(frame);
+          for (const frame of frames) this._dispatchFrame(frame, connectLatencyMs);
         }
       } catch (err) {
         if (this._abortController === ac && (this._active && this._running)) {
@@ -373,10 +375,11 @@ export class HybridStreamTransport {
     });
   }
 
-  _dispatchFrame(frame) {
+  _dispatchFrame(frame, connectLatencyMs = 0) {
     this._stats.sseEvents++;
     this._lastEventId = frame.id ?? this._lastEventId;
     const type = frame.event || (typeof frame.data === 'object' ? frame.data?.type : 'message') || 'message';
+    const receivedPerf = this.nowPerf();
     this.onEvent({ type, data: frame.data, id: frame.id });
     if (type === 'heartbeat' || type === 'status' || type === 'error' || type === 'invalidate') return;
     if (type === 'live') {
@@ -386,6 +389,7 @@ export class HybridStreamTransport {
           source: 'sse', eventType: type, eventId: frame.id,
           emittedAtMs: frame.data.emittedAtMs, liveRevision: frame.data.liveRevision,
           serverTime: frame.data.serverTime,
+          receivedPerf,
         });
       }
       return;
@@ -393,12 +397,21 @@ export class HybridStreamTransport {
     if (type === 'vehicles') {
       const p = frame.data?.payload;
       if (p && typeof p === 'object') {
+        const eventAllowance = Number(frame.data.deliveryAllowanceMs);
+        const latency = Math.max(0, Number(connectLatencyMs) || 0);
+        // Conservative SSE delivery allowance: server-provided margin + measured stream
+        // connection latency (header round trip) for this connection.
+        const deliveryAllowanceMs = Number.isFinite(eventAllowance) && eventAllowance >= 0 && Number.isFinite(connectLatencyMs)
+          ? eventAllowance + latency : NaN;
         this.onVehicles(p, {
           source: 'sse', eventType: type, eventId: frame.id,
           emittedAtMs: frame.data.emittedAtMs,
           ageUpperMs: frame.data.ageUpperMs,
           visibility: frame.data.visibility,
-          deliveryAllowanceMs: frame.data.deliveryAllowanceMs,
+          deliveryAllowanceMs,
+          rawDeliveryAllowanceMs: frame.data.deliveryAllowanceMs,
+          connectLatencyMs: Number.isFinite(connectLatencyMs) ? latency : null,
+          receivedPerf,
         });
       }
     }
@@ -534,20 +547,36 @@ export class HybridStreamTransport {
       try { json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf))); } catch { json = null; }
       if (!res.ok || !json) {
         this._stats.fallbackErrors++;
-        this._finishFallback(kind, false, { status: res.status });
+        const code = typeof json?.error === 'string' && /^[A-Z0-9_]{3,64}$/.test(json.error) ? json.error : null;
+        this._finishFallback(kind, false, { status: res.status, code });
         return;
       }
       const now = this.nowPerf();
+      const visibility = (() => {
+        const header = (name) => {
+          const v = res.headers?.get?.(name);
+          return (v === null || v === undefined || v === '') ? null : String(v);
+        };
+        const g = header('x-vehicle-visibility-generation');
+        const e = header('x-vehicle-visibility-epoch');
+        const uStr = header('x-vehicle-visibility-valid-until-ms');
+        const fStr = header('x-vehicle-visibility-valid-for-ms');
+        if (g === null && e === null && uStr === null && fStr === null) return undefined;
+        const u = uStr !== null ? Number(uStr) : NaN;
+        const f = fStr !== null ? Number(fStr) : NaN;
+        return {
+          generation: g,
+          epoch: e,
+          validUntilMs: Number.isFinite(u) && u > 0 ? u : undefined,
+          validForMs: Number.isFinite(f) && f >= 0 ? f : undefined,
+        };
+      })();
       const meta = {
         source: 'http-fallback', status: res.status,
         ageHeaderMs: res.headers?.get?.('x-vehicle-age-ms') ?? null,
         xServerTime: res.headers?.get?.('x-server-time') ?? null,
         receivedPerf: now, plannedPerf, rttMs: Math.max(0, now - requestStartedPerf),
-        visibility: (() => {
-          const g = res.headers?.get?.('x-vehicle-visibility-generation');
-          const u = Number(res.headers?.get?.('x-vehicle-visibility-valid-until-ms'));
-          return (g || Number.isFinite(u) && u > 0) ? { generation: g || null, validUntilMs: Number.isFinite(u) && u > 0 ? u : undefined } : undefined;
-        })(),
+        visibility,
       };
       this._failureCount = 0;
       if (kind === 'live') {
@@ -565,7 +594,10 @@ export class HybridStreamTransport {
     if (kind === 'live') this._pendingLive = false; else this._pendingVehicles = false;
     if (!ok) {
       this._failureCount++;
-      this.onError({ scope: 'http-fallback', kind, reason: meta?.reason || 'request_failed', status: meta?.status ?? null });
+      this.onError({
+        scope: 'http-fallback', kind, reason: meta?.reason || 'request_failed',
+        status: meta?.status ?? null, code: meta?.code ?? null,
+      });
     }
     if (this._fallbackActive && this._active && this._running) {
       const now = this.nowPerf();

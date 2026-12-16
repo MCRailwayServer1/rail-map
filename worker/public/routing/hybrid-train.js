@@ -389,7 +389,14 @@ export function projectObservationToTrack(vehicle, track, opts = {}) {
 
 /** Event envelope validation helper for HTTP fallback and SSE events. */
 export function resolveObservationAgeUpperMs(meta = {}) {
-  if (finite(meta.ageUpperMs) && meta.ageUpperMs >= 0) return meta.ageUpperMs;
+  if (finite(meta.ageUpperMs) && meta.ageUpperMs >= 0) {
+    let age = meta.ageUpperMs;
+    if (meta.deliveryAllowanceMs !== undefined) {
+      if (!finite(meta.deliveryAllowanceMs) || meta.deliveryAllowanceMs < 0) return null;
+      age += meta.deliveryAllowanceMs;
+    }
+    return age;
+  }
   const age = finite(meta.ageMs) ? meta.ageMs : (finite(meta.relayAgeMs) ? meta.relayAgeMs : NaN);
   const rtt = finite(meta.rttMs) ? Math.max(0, meta.rttMs) : 0;
   if (!finite(age) || age < 0) return null;
@@ -414,12 +421,14 @@ export class HybridTrainEngine {
     this._lastInvalidation = extra.reason || null;
     this._authExpired = Boolean(extra.authExpired);
     this._visibility = { generation: null, validUntilPerf: Infinity };
+    this._visibilityStale = false;
     this._stats = {
       snapshotsAccepted: 0, snapshotsRejected: 0, observationsProcessed: 0,
       confirmed: 0, tentative: 0, unmatched: 0,
       rejectReasons: {}, associationReasons: {}, presenceRemovals: 0,
       duplicateSequences: 0, sequenceGaps: 0, staleSequences: 0,
       correctionsApplied: 0, maxHistoryEntries: 0,
+      visibilityInvalidations: 0, visibilityRecoveries: 0,
     };
     this._resetReason = extra.reason || 'init';
   }
@@ -447,21 +456,28 @@ export class HybridTrainEngine {
   invalidateVisibility(reason = 'visibility_invalidated', meta = {}) {
     if (meta.generation !== undefined) this._visibility.generation = meta.generation;
     if (finite(meta.validUntilPerf)) this._visibility.validUntilPerf = meta.validUntilPerf;
+    this._visibilityStale = true;
+    this._stats.visibilityInvalidations++;
     return this._invalidate(reason);
   }
 
   setVisibilityPolicy(policy = {}) {
     if (policy.generation !== undefined) this._visibility.generation = policy.generation;
     if (finite(policy.validUntilPerf)) this._visibility.validUntilPerf = policy.validUntilPerf;
-    if (policy.invalidate === true) return this._invalidate(policy.reason || 'visibility_changed');
+    if (policy.invalidate === true) return this.invalidateVisibility(policy.reason || 'visibility_changed');
     return { ok: true };
   }
 
   _checkVisibilityExpiry(nowPerf) {
     if (finite(this._visibility.validUntilPerf) && nowPerf > this._visibility.validUntilPerf) {
-      this.invalidateVisibility('visibility_expired');
+      if (!this._visibilityStale) {
+        this._visibilityStale = true;
+        this._stats.visibilityInvalidations++;
+        this._invalidate('visibility_expired');
+      }
       return false;
     }
+    if (this._visibilityStale) return false;
     return true;
   }
 
@@ -508,7 +524,8 @@ export class HybridTrainEngine {
   ingestSnapshot(snapshot, meta = {}) {
     const nowPerf = finite(meta.nowPerf) ? meta.nowPerf : this._nowPerf();
     if (this._authExpired) return this._rejectSnapshot('auth_expired');
-    if (!this._checkVisibilityExpiry(nowPerf)) return this._rejectSnapshot('visibility_expired');
+    const hadExpired = finite(this._visibility.validUntilPerf) && nowPerf > this._visibility.validUntilPerf;
+    if (hadExpired) this._checkVisibilityExpiry(nowPerf);
     const ageUpperMs = resolveObservationAgeUpperMs(meta);
     if (!finite(ageUpperMs) || ageUpperMs < 0) return this._rejectSnapshot('invalid_age');
     if (ageUpperMs > this.opts.maxObservationAgeMs) {
@@ -521,10 +538,46 @@ export class HybridTrainEngine {
     if (!Number.isSafeInteger(snapshot.capturedAt) || snapshot.capturedAt <= 0) return this._rejectSnapshot('invalid_captured_at');
     if (typeof snapshot.partial !== 'boolean' || !Array.isArray(snapshot.vehicles)) return this._rejectSnapshot('invalid_payload');
 
+    let incomingVisibility = null;
     if (meta.visibility && typeof meta.visibility === 'object') {
-      if (meta.visibility.generation !== undefined) this._visibility.generation = meta.visibility.generation;
-      if (finite(meta.visibility.validUntilPerf)) this._visibility.validUntilPerf = meta.visibility.validUntilPerf;
-      if (meta.visibility.invalidate === true) this._invalidate(meta.visibility.reason || 'visibility_changed');
+      const v = meta.visibility;
+      if (v.invalidate === true) {
+        this.invalidateVisibility(v.reason || 'visibility_changed', { generation: v.generation, validUntilPerf: v.validUntilPerf });
+      } else {
+        if (Number.isFinite(v.validUntilPerf) && v.validUntilPerf <= nowPerf) {
+          this.invalidateVisibility('visibility_expired', { generation: v.generation, validUntilPerf: v.validUntilPerf });
+          this._visibilityStale = true;
+          return this._rejectSnapshot('visibility_expired');
+        }
+        if (v.generation !== undefined || finite(v.validUntilPerf)) incomingVisibility = v;
+      }
+    }
+    if (this._visibilityStale) {
+      // Recovery after public-policy expiry requires a fresh observation carrying authoritative,
+      // not-yet-expired visibility metadata. Missing/expired metadata stays fail-closed.
+      if (!incomingVisibility || !finite(incomingVisibility.validUntilPerf)) {
+        return this._rejectSnapshot('visibility_stale');
+      }
+      if (incomingVisibility.validUntilPerf <= nowPerf) {
+        return this._rejectSnapshot('visibility_expired');
+      }
+      const prevGen = this._visibility.generation;
+      this._visibility = {
+        generation: incomingVisibility.generation !== undefined ? incomingVisibility.generation : prevGen,
+        validUntilPerf: incomingVisibility.validUntilPerf,
+      };
+      this._visibilityStale = false;
+      this._stats.visibilityRecoveries++;
+      this._resetReason = 'visibility_recovered';
+    } else if (incomingVisibility) {
+      if (incomingVisibility.generation !== undefined
+        && this._visibility.generation !== null
+        && incomingVisibility.generation !== this._visibility.generation) {
+        this._stats.visibilityInvalidations++;
+        this._invalidate('visibility_generation_changed');
+      }
+      if (incomingVisibility.generation !== undefined) this._visibility.generation = incomingVisibility.generation;
+      if (finite(incomingVisibility.validUntilPerf)) this._visibility.validUntilPerf = incomingVisibility.validUntilPerf;
     }
 
     let sessionChanged = false;
@@ -1064,7 +1117,8 @@ export class HybridTrainEngine {
       resetReason: this._resetReason,
       lastInvalidation: this._lastInvalidation,
       authExpired: this._authExpired,
-      visibility: { ...this._visibility },
+      visibility: { ...this._visibility, stale: this._visibilityStale },
+      visibilityStale: this._visibilityStale,
       trackCount: this._tracks.size,
       stats: {
         ...this._stats,

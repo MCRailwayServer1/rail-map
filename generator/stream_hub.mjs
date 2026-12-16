@@ -111,12 +111,20 @@ export class SharedStreamHub {
     if (this._lastVehicleEmission) {
       const elapsed = Math.max(0, this.nowMonoMs() - this._lastVehicleEmission.emittedMono);
       const age = this._lastVehicleEmission.ageUpperMs + Math.ceil(elapsed);
-      if (age <= 2000) {
+      const storedVis = this._lastVehicleEmission.visibility || {};
+      const cachedValidFor = Number.isFinite(storedVis.validUntilMs)
+        ? Math.max(0, storedVis.validUntilMs - this.nowMs())
+        : null;
+      if (age <= 2000 && !(Number.isFinite(cachedValidFor) && cachedValidFor <= 0)) {
         this._sendTo(entry, 'vehicles', {
           schema: SCHEMA, type: 'vehicles', vehiclesRevision: this._lastVehicleEmission.revision,
           eventId: `vehicles-${this._lastVehicleEmission.revision}`, emittedAtMs: this.nowMs(),
           ageUpperMs: age, deliveryAllowanceMs: this.opts.sseDeliveryAllowanceMs,
-          visibility: this._lastVehicleEmission.visibility, cached: true,
+          visibility: {
+            ...storedVis,
+            ...(Number.isFinite(cachedValidFor) ? { validForMs: cachedValidFor } : {}),
+          },
+          cached: true,
           payload: this._lastVehicleEmission.snapshot,
         });
       }
@@ -425,7 +433,10 @@ export class SharedStreamHub {
           // Normal zero is not stopped; record distinction while keeping running state semantics.
           if (this._state.state === 'running') this._state.normalZero = true;
         }
-        const ageUpperMs = Math.max(0, Math.ceil(Number(result.ageMs) || 0));
+        const emittedAtMs = this.nowMs();
+        const emittedMono = this.nowMonoMs();
+        const generatedAtMs = Number.isFinite(result.generatedAtMs) ? result.generatedAtMs : emittedAtMs;
+        const ageUpperMs = Math.max(0, Math.ceil(Number(result.ageMs) || 0) + Math.max(0, emittedAtMs - generatedAtMs));
         const eventId = `vehicles-${this._vehiclesRevision}`;
         const newGeneration = result.visibilityGeneration !== undefined && result.visibilityGeneration !== null
           ? `g${result.visibilityGeneration}` : `v${this._vehiclesRevision}`;
@@ -433,20 +444,29 @@ export class SharedStreamHub {
             && !String(this._lastVehicleEmission.visibility.generation || '').startsWith('v')) {
           this._broadcast('invalidate', {
             schema: SCHEMA, type: 'invalidate', reason: 'visibility_generation_changed',
-            generation: newGeneration, emittedAtMs: this.nowMs(),
+            generation: newGeneration, emittedAtMs,
           });
         }
+        // Link event expiry to the actual allowlist validity returned by the origin; only
+        // fall back to a bounded TTL when an injected/test fetcher omits expiry metadata.
+        const actualValidUntilMs = Number.isFinite(result.visibilityValidUntilMs)
+          ? result.visibilityValidUntilMs
+          : null;
+        const validUntilMs = actualValidUntilMs !== null ? actualValidUntilMs : emittedAtMs + this.opts.liveVisibilityTtlMs;
+        const validForMs = Math.max(0, validUntilMs - emittedAtMs);
         const visibility = {
           generation: newGeneration,
-          validUntilMs: this.nowMs() + this.opts.liveVisibilityTtlMs,
+          epoch: result.visibilityEpoch ?? null,
+          validUntilMs,
+          validForMs,
         };
         this._lastVehicleEmission = {
           revision: this._vehiclesRevision, ageUpperMs, visibility, snapshot,
-          emittedMono: this.nowMonoMs(),
+          emittedMono,
         };
         this._broadcast('vehicles', {
           schema: SCHEMA, type: 'vehicles', vehiclesRevision: this._vehiclesRevision,
-          eventId, emittedAtMs: this.nowMs(),
+          eventId, emittedAtMs,
           ageUpperMs,
           deliveryAllowanceMs: this.opts.sseDeliveryAllowanceMs,
           visibility,

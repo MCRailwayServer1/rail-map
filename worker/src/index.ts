@@ -528,14 +528,23 @@ async function handleVehiclesRoute(request: Request, env: Env): Promise<Response
     return jsonError(503, 'VEHICLES_STALE');
   }
 
-  return new Response(upRes.body, {
-    status: 200,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'private, no-store',
-      'X-Vehicle-Age-Ms': String(clientAgeMs),
-    },
-  });
+  const responseHeaders: Record<string, string> = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'private, no-store',
+    'X-Vehicle-Age-Ms': String(clientAgeMs),
+  };
+  // Forward public-allowlist validity metadata (never secrets); HTTP fallback uses the same
+  // generation/expiry policy as the SSE vehicles event.
+  for (const [upName, outName] of [
+    ['X-Vehicle-Visibility-Generation', 'X-Vehicle-Visibility-Generation'],
+    ['X-Vehicle-Visibility-Epoch', 'X-Vehicle-Visibility-Epoch'],
+    ['X-Vehicle-Visibility-Valid-Until-Ms', 'X-Vehicle-Visibility-Valid-Until-Ms'],
+    ['X-Vehicle-Visibility-Valid-For-Ms', 'X-Vehicle-Visibility-Valid-For-Ms'],
+  ]) {
+    const value = upRes.headers.get(upName);
+    if (value !== null) responseHeaders[outName] = value;
+  }
+  return new Response(upRes.body, { status: 200, headers: responseHeaders });
 }
 
 function streamError(status: number, code: string, extraHeaders: Record<string, string> = {}): Response {

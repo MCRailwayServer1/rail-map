@@ -18,6 +18,7 @@ import http from 'node:http';
 import { getLiveMtrSnapshot } from './live_mtr.mjs';
 import { getLiveVehiclesResponse, getLiveVehiclesDiagnostics } from './live_vehicles.mjs';
 import { SharedStreamHub } from './stream_hub.mjs';
+import { createMcwwStatusProbe } from './mcww_status_probe.mjs';
 
 const HOST = process.env.LIVE_HOST || '127.0.0.1';
 const PORT = Number(process.env.LIVE_PORT || 8789);
@@ -41,13 +42,24 @@ function verifySecret(provided, expected) {
   return crypto.timingSafeEqual(ha, hb);
 }
 
+const statusProbe = process.env.LIVE_STATUS_PROBE_DISABLED === 'true'
+  ? null
+  : createMcwwStatusProbe({
+      command: process.env.MCWW_BIN || undefined,
+      server: process.env.MCWW_SERVER || 'rail',
+      timeoutMs: Number(process.env.MCWW_STATUS_TIMEOUT_MS || 3000),
+    });
 const streamHub = new SharedStreamHub({
+  statusProbe,
   fetchLive: () => getLiveMtrSnapshot(CACHE_TTL_MS),
   fetchVehicles: async () => {
     const result = await getLiveVehiclesResponse();
     if (result?.ok) {
       const diag = getLiveVehiclesDiagnostics();
-      return { ...result, visibilityGeneration: diag.visibilityGeneration ?? null };
+      return {
+        ...result,
+        visibilityGeneration: result.visibilityGeneration ?? diag.visibilityGeneration ?? null,
+      };
     }
     return result;
   },
@@ -86,6 +98,18 @@ const server = http.createServer(async (req, res) => {
       };
       if (result.ok) {
         headers['X-Vehicle-Age-Ms'] = String(Math.max(0, Math.round(result.ageMs)));
+        if (result.visibilityGeneration !== undefined && result.visibilityGeneration !== null) {
+          headers['X-Vehicle-Visibility-Generation'] = String(result.visibilityGeneration);
+        }
+        if (result.visibilityEpoch !== undefined && result.visibilityEpoch !== null) {
+          headers['X-Vehicle-Visibility-Epoch'] = String(result.visibilityEpoch);
+        }
+        if (Number.isFinite(result.visibilityValidUntilMs)) {
+          headers['X-Vehicle-Visibility-Valid-Until-Ms'] = String(Math.round(result.visibilityValidUntilMs));
+        }
+        if (Number.isFinite(result.visibilityValidForMs)) {
+          headers['X-Vehicle-Visibility-Valid-For-Ms'] = String(Math.max(0, Math.round(result.visibilityValidForMs)));
+        }
         res.writeHead(200, headers);
         res.end(JSON.stringify(result.snapshot));
       } else {

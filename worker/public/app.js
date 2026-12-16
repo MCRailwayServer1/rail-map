@@ -1455,18 +1455,20 @@ function handleHybridLive(data, meta = {}) {
 function handleHybridVehicles(snapshot, meta = {}) {
   if (!hybridEngine) return;
   const nowPerf = performance.now();
+  const localElapsed = Number.isFinite(meta.receivedPerf) ? Math.max(0, nowPerf - meta.receivedPerf) : 0;
   let ageUpperMs;
   if (meta.source === 'sse') {
     const eventAge = Number(meta.ageUpperMs);
     const allowance = Number(meta.deliveryAllowanceMs);
-    // SSE must provide an explicit conservative delivery allowance; otherwise fail closed.
+    // SSE must provide an explicit conservative delivery allowance (server margin +
+    // measured connection latency); otherwise fail closed.
     ageUpperMs = Number.isFinite(eventAge) && Number.isFinite(allowance) && allowance >= 0
-      ? eventAge + allowance : Infinity;
+      ? eventAge + allowance + localElapsed : Infinity;
   } else {
     const ageHeader = Number(meta.ageHeaderMs);
     const rtt = Number(meta.rttMs);
     ageUpperMs = Number.isFinite(ageHeader) && Number.isFinite(rtt)
-      ? ageHeader + Math.max(0, rtt) : NaN;
+      ? ageHeader + Math.max(0, rtt) + localElapsed : NaN;
   }
   const capturedAt = snapshot?.capturedAt;
   let baselineAtObservation = [];
@@ -1480,14 +1482,23 @@ function handleHybridVehicles(snapshot, meta = {}) {
   let visibility = null;
   if (meta.visibility && typeof meta.visibility === 'object') {
     const v = meta.visibility;
-    let validUntilPerf = hybridVisibility.validUntilPerf;
-    if (Number.isFinite(v.validUntilMs)) {
+    let remainingMs = null;
+    if (Number.isFinite(v.validForMs)) {
+      remainingMs = v.validForMs;
+    } else if (Number.isFinite(v.validUntilMs)) {
       const emittedAt = Number.isFinite(meta.emittedAtMs) ? meta.emittedAtMs : Date.now();
-      const remaining = Math.max(0, v.validUntilMs - emittedAt);
-      validUntilPerf = nowPerf + remaining;
+      remainingMs = v.validUntilMs - emittedAt;
     }
-    visibility = { generation: v.generation ?? hybridVisibility.generation, validUntilPerf };
-    hybridVisibility = visibility;
+    if (remainingMs !== null) {
+      // Conservatively subtract delivery/transport delay so the client never outlives
+      // the origin allowlist validity window.
+      const transportDeduction = meta.source === 'sse'
+        ? Math.max(0, Number(meta.deliveryAllowanceMs) || 0)
+        : Math.max(0, Number(meta.rttMs) || 0);
+      const validUntilPerf = nowPerf + Math.max(0, remainingMs - transportDeduction - localElapsed);
+      visibility = { generation: v.generation ?? hybridVisibility.generation, validUntilPerf };
+      hybridVisibility = visibility;
+    }
   }
   const result = hybridEngine.ingestSnapshot(snapshot, {
     nowPerf,
@@ -1520,6 +1531,15 @@ function initHybridMode() {
         hybridTransportStatus = ev.data || null;
       } else if (ev.type === 'error') {
         hybridTransportError = ev.data || { code: 'STREAM_ERROR' };
+        const code = ev.data?.code;
+        if (ev.data?.scope === 'vehicles' && ['VEHICLES_VISIBILITY_UNAVAILABLE', 'VEHICLES_VISIBILITY_CHANGED', 'VEHICLES_VISIBILITY_EXPIRED', 'VEHICLES_CONFIG_ERROR'].includes(code)) {
+          hybridEngine?.invalidateVisibility(code);
+          hybridLastSummary = { confirmed: 0, corrected: 0, lost: 0, expired: 0, excluded: 0 };
+          const nowPerf = performance.now();
+          liveTrainsCache = getRenderableTrains(nowPerf);
+          updateLiveBadge(nowPerf, liveTrainsCache);
+          scheduleRender();
+        }
       } else if (ev.type === 'invalidate') {
         hybridEngine?.invalidateVisibility(ev.data?.reason || 'server_invalidate');
         hybridLastSummary = { confirmed: 0, corrected: 0, lost: 0, expired: 0, excluded: 0 };
@@ -1535,7 +1555,18 @@ function initHybridMode() {
       hybridEngine?.markAuthExpired('stream_auth_expired');
       if (typeof location !== 'undefined') location.href = '/auth/login';
     },
-    onError: (info) => { hybridTransportError = info; },
+    onError: (info) => {
+      hybridTransportError = info;
+      if (info?.scope === 'http-fallback' && info?.kind === 'vehicles'
+        && ['VEHICLES_VISIBILITY_UNAVAILABLE', 'VEHICLES_VISIBILITY_CHANGED', 'VEHICLES_VISIBILITY_EXPIRED', 'VEHICLES_CONFIG_ERROR'].includes(info.code)) {
+        hybridEngine?.invalidateVisibility(info.code);
+        hybridLastSummary = { confirmed: 0, corrected: 0, lost: 0, expired: 0, excluded: 0 };
+        const nowPerf = performance.now();
+        liveTrainsCache = getRenderableTrains(nowPerf);
+        updateLiveBadge(nowPerf, liveTrainsCache);
+        scheduleRender();
+      }
+    },
     onStateChange: (state) => { hybridTransportState = state; },
   });
   document.addEventListener('visibilitychange', () => {
