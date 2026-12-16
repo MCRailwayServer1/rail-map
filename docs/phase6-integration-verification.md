@@ -1,7 +1,7 @@
 # Phase 6 横断結合検証記録（MTR Utilities External API v1 → 2D/3D 地図）
 
 
-> 最終更新注記（2026-12-16 16:45 JST）: 本文 1〜5章は初回時点の記録、6〜9章は実機 MOD・直接 Node origin・headless Chromium の記録です。最新の Cloudflare 試験環境実通信（CF-01〜10）、Workers redirect 修正、P6-01〜19 の最新状態と総合判定は **2.1・3・10章** を参照してください。手動試験案内は [phase6-manual-test-guide.md](./phase6-manual-test-guide.md)、Phase 7 設計比較は [phase7-transport-efficiency-design.md](./phase7-transport-efficiency-design.md) です。
+> 最終更新注記（2026-12-16 17:45 JST）: 本文 1〜5章は初回時点の記録、6〜9章は実機 MOD・直接 Node origin・headless Chromium の記録です。最新の Cloudflare 試験環境実通信（CF-01〜10）、Workers redirect 修正、試験 Tunnel 復旧、P6-01〜19 の最新状態と総合判定は **2.1・3・10章**、実座標補間スキップ不具合の調査・修正・実ブラウザ比較は **11章** を参照してください。手動試験案内は [phase6-manual-test-guide.md](./phase6-manual-test-guide.md)、Phase 7 設計比較は [phase7-transport-efficiency-design.md](./phase7-transport-efficiency-design.md) です。
 
 ## 1. 対象・実行環境・変更範囲
 
@@ -298,7 +298,7 @@
 
 | ID | 最終状態 | 根拠・条件 |
 | --- | --- | --- |
-| P6-01 | PASS（自動・実ブラウザ回帰） | rail-map 101/101・typecheck（Workers redirect 回帰 1 件追加）、mtr-utilities Java 21 自己テスト 17 グループ+子 JVM 4 モード（変更なし）、実ブラウザ機能回帰（UI エラー 0） |
+| P6-01 | PASS（自動・実ブラウザ回帰） | rail-map 103/103・typecheck（Workers redirect 回帰 1 件＋補間・描画時刻回帰 2 件追加）、mtr-utilities Java 21 自己テスト 17 グループ+子 JVM 4 モード（変更なし）、実ブラウザ機能回帰（UI エラー 0） |
 | P6-02 | PASS（mock・偽時計） | V-R08 期限切れ・更新失敗・並行・TTL・all/public 分離試験 |
 | P6-03 | PASS（自動 + 実ブラウザ自動） | V-R09 状態試験、headless Chromium の 3D 診断 ON/OFF 画像差分 8.02%、鮮度切れ後の消去・復旧 |
 | P6-04 | PASS（自動・コード根拠） | JSON Worker 公平性・BoundedFailureLogger 60 秒制限 |
@@ -311,11 +311,11 @@
 | P6-11 | PASS（正常 TPS・有界キュー）/ NOT_RUN（低 TPS・過負荷） | 実機 8Hz×5 秒・4Hz×10 秒で capturedAt 間隔 median 250ms（約 4Hz）、1 in-flight、2 worker/キュー 16/backlog 16 を確認。低 TPS・遅い接続・過負荷計測は未実施 |
 | P6-12 | PASS（ローカル結合・実 Node origin 直接・実ブラウザ・Cloudflare 試験環境実経路） | 分離した試験 Worker `rail-map-staging`→quick Tunnel→試験 Node origin 8790→8888/8890 で `/api/live`・`/api/vehicles` の実通信を確認（10章 CF-01）。本番 origin/Tunnel/Worker は未変更・本番未反映 |
 | P6-13 | PASS（MOD/Node/ブラウザ境界・Cloudflare 試験環境実境界） | 401/403/405、固定エラーコード、鮮度、公開範囲、秘密非漏洩、ブラウザ障害遷移を確認。試験 Worker の通常・version preview・alias URL の認証境界、origin/Tunnel のシークレット境界、実経路の障害・鮮度・公開フィルタを確認（10章 CF-02〜08）。本番 Worker/Tunnel は未変更 |
-| P6-14 | PASS（実ブラウザ自動操作・実データ）/ NOT_RUN（人手目視・物理 GPU） | headless Chromium 156 で 2D/3D 切替・選択・追尾・詳細・編成/向き不明表示・地図操作を確認、詳細と編成の整合、WebGL glError 0、UI エラー 0。Cloudflare 試験環境 URL と手順を用意済み。人手による目視・物理 GPU は未実施（[phase6-manual-test-guide.md](./phase6-manual-test-guide.md) 3章） |
+| P6-14 | PASS（実ブラウザ自動操作・実データ）/ NOT_RUN（人手目視・物理 GPU） | headless Chromium 156 で 2D/3D 切替・選択・追尾・詳細・編成/向き不明表示・地図操作を確認、詳細と編成の整合、WebGL glError 0、UI エラー 0。人手試験で発見した実座標走行の約1秒飛びを補間・描画時刻修正（11章、実ブラウザ補間成功率 62.67%→99.79%、5m超フレーム変位 622→1）し、試験 Worker に反映済み。Cloudflare 試験環境 URL と手順を用意済み。修正後の人手による目視・物理 GPU 確認は再実施待ち（[phase6-manual-test-guide.md](./phase6-manual-test-guide.md) 3章） |
 | P6-15 | PASS（実ブラウザ合成障害・Node 実再起動・Cloudflare 実経路合成障害）/ NOT_RUN（実機意図障害の実ブラウザ） | 通信断/502、503、鮮度超過、遅延タイムアウト、0 本、partial、セッション変更、旧応答遅延、タブ非表示・復帰、再起動後復旧。Cloudflare 実経路でも合成 fault server で 502/503/504/503 stale と復旧、0 本/partial を確認（10章 CF-06）。実 Minecraft の意図障害は未実施 |
 | P6-16 | PASS（自動 + 実ブラウザ回帰）/ NOT_RUN（物理 GPU 人手確認） | 発車標 6 件、経路探索 LIVE 候補、駅/路線詳細、SDK 200・18 exports、推定表示、地図操作、既存テスト 101/101。Cloudflare 試験環境は実座標用と推定のみ補助の両 URL を用意（[phase6-manual-test-guide.md](./phase6-manual-test-guide.md) 3章） |
 | P6-17 | PASS（実データ同時刻比較・除外集計・JSON 出力）/ 参考（人手目視未実施） | 実ブラウザ `?vehicleDiag=1` で手動対応 2 行（一意な路線名ラベルの自動補助選択）・同一 capturedAt 比較 18 サンプル、除外集計 unmatched=776、JSON 出力 18 件、生データ非保存。人手による地図目視対応・真値照合は未実施、停止状態は同一ラベル対応なしのため N/A。Cloudflare 試験環境の `?vehicleDiag=1` と手順を用意（[phase6-manual-test-guide.md](./phase6-manual-test-guide.md) 5章） |
-| P6-18 | PASS（参考：headless Chromium ブラウザ性能 + Node 合成 + Cloudflare 実経路実測）/ NOT_RUN（物理 GPU・長時間・本番負荷・許容判断） | 2D/3D の FPS/フレーム時間、heap、レンダラー task 比率、API 頻度/サイズ、補間クランプ 0、推定表示比較を取得（SwiftShader 制約あり）。Cloudflare 実経路で RTT・CPU・RSS・圧縮前後サイズ・Free 使用量を取得（10章 CF-09）。長時間稼働・本番相当負荷・物理 GPU での運用者許容判断は未実施（比較用手順と推定専用補助 URL を用意） |
+| P6-18 | PASS（参考：headless Chromium ブラウザ性能 + Node 合成 + Cloudflare 実経路実測）/ NOT_RUN（物理 GPU・長時間・本番負荷・許容判断） | 2D/3D の FPS/フレーム時間、heap、レンダラー task 比率、API 頻度/サイズ、補間クランプ 0、推定表示比較を取得（SwiftShader 制約あり）。Cloudflare 実経路で RTT・CPU・RSS・圧縮前後サイズ・Free 使用量を取得（10章 CF-09）、実座標補間のフレーム間変位・成功率を修正前後で計測（11章）。長時間稼働・本番相当負荷・物理 GPU での運用者許容判断は未実施（比較用手順と推定専用補助 URL を用意） |
 | P6-19 | PASS（手順・非破壊復元確認・自動無効化経路・試験環境撤去手順）/ NOT_RUN（実変更後の実ロールバック・試験環境撤去） | v0.2.1 バックアップ・SHA-256・復元シミュレーション、8890/8888 追加設定のロールバック手順、disabled 404・旧セッション拒否を確認。試験環境の停止・撤去手順を [phase6-manual-test-guide.md](./phase6-manual-test-guide.md) 8章に整備（手動試験用に環境は維持、撤去未実施）。実機ロールバックは未実施 |
 
 ---
@@ -343,6 +343,7 @@
 6. **実機未確認（残課題・重大度: リリース判定ブロッカー）**: 旧 Forge/MTR クライアント互換、物理 GPU での実ブラウザ人手操作・性能・長時間安定性、人手位置精度、本番相当負荷・許容判断。Cloudflare 試験環境の実通信経路（実 Tunnel/Worker 相当）は 10章で確認済みだが、本番反映は未承認。
 7. **Workers 互換不具合（修正済み・重大度: 中〜高）**: Worker の `/api/vehicles` が `redirect: 'error'` で上流 fetch していたため、`compatibility_date = "2026-01-01"` の Cloudflare Workers ではリクエスト送信前に `TypeError` となり、正常な origin でも 502 `VEHICLES_UPSTREAM_ERROR` になっていた。`redirect: 'manual'` に変更し、3xx 応答を明示的にキャンセルして 502 `VEHICLES_UPSTREAM_REDIRECT` を返すよう修正（`c70c5fb`）。回帰テスト追加。試験 Worker は修正後コードでデプロイし、本番 Worker は未再デプロイ。
 8. **Free 枠・既存契約の確認事項（要確認）**: Workers はアカウント `standard` / Teams Free Base（price 0）で Free 枠内。一方、アカウントには 2026-12-12 作成の既存 R2 Paid サブスクリプション（price 0 の pay-as-you-go）が元から存在し、今回の作業で契約・課金変更や R2 書き込みは行っていない。R2 は無料枠内（Storage 10GB、Class A 1M/月、Class B 10M/月）だが、運用者が必要に応じて契約状態を確認する項目として記録する。
+9. **実座標走行の約1秒飛び（修正済み・重大度: 高）**: 1Hz スナップショットで列車が車体アンカー間隔（実測 13.5〜18.1m）以上移動すると、直接対応と反転対応の誤差距離がほぼ同値になり、微小な曲線差で反転対応が誤選択されていた。軸が反転して `sharp_turn` が誤発火し、編成全体が最新スナップショットへスナップしていた（修正前の実ブラウザ補間成功率 62.67%、5m超フレーム変位 622 件、最大 93.9m）。また、受信ごとの描画時刻が ageHeader/RTT の変動で微小に非単調になる問題と、スナップ先が選択区間の次世代ではなく未来の最新スナップショットになっていた問題も合わせて修正（11章、コード `ae306b6`）。修正後は補間成功率 99.79%、`sharp_turn` 0、描画時刻後退 0、5m超フレーム変位 1 件（最大 6.1m、主に新規出現・路線変更）。
 
 ### 計測結果サマリ（実測と机上の区別）
 
@@ -365,6 +366,8 @@
 | Cloudflare 試験 `/api/live` | 36,250〜36,521 bytes、Brotli 7,465 bytes（約20.6%）；routes/timings 47、serverTime 一致、到着補正 47路線中7路線（trip 7件）変化を確認 | 実測（Cloudflare 試験環境） |
 | Cloudflare 試験 Node origin リソース | 約7秒・8リクエストで CPU 約142ms（1コア約2.0%）、RSS 76.3→85.2MB、HWM 85.8MB、cgroup MemoryCurrent 21.8→29.1MB、MemoryPeak 32.8MB；Tunnel RSS 約44.6MB | 実測（補助計測・本番容量ではない） |
 | Cloudflare 試験 静的アセット圧縮 | root HTML 22,339→7,194B（32.2%）、app.js 231,423→61,619B（26.6%）、manifest.json 7,171→2,233B（31.1%）、タイル 69,174B（JXL） | 実測（Brotli、`run_worker_first` の Worker request 対象） |
+| Cloudflare 実経路 実ブラウザ補間（修正前→後） | 編成単位補間成功率 62.67%→99.79%、skip理由: 修正前 sharp_turn 33,813 / missing_vehicle 170 / route_change 153、修正後 sharp_turn 0 / missing_vehicle 138 / route_change 67（20秒・headless Chromium 156・1Hz）。フレーム間変位 p99 1.142→0.928m、>5m 622→1 件、最大 93.925→6.123m。描画時刻後退 3→0、最大ステップ誤差 25.2→4.2ms | 実測（Cloudflare 試験環境・修正前後比較） |
+| 実データ段階比較（MOD/Node/Worker/ブラウザ） | MOD raw 4Hz capturedAt 間隔 median 250ms（245〜255ms）・sequence 欠番 0。Node public 20 unique snaps（約500ms間隔）で修正前 sharp_turn 159/1,494 pairs（10.6%）、修正後 0/1,141 pair（new_vehicle 6 のみ）。Worker→ブラウザ 20 snaps/20s（median 1,000ms、age median 180ms、RTT median 83.5ms）、source は全フレーム `vehicle`（切替 0）、履歴 3 世代・reset 0 | 実測（短時間・参考値） |
 
 ## 4. 運用者への承認依頼（未実行・実行計画）
 
@@ -747,3 +750,71 @@ rail-map-staging-live.service (separate Node origin, 127.0.0.1:8790)
   - `rail-map-staging-estimate`: 未認証 `/api/vehicles` 401、ログイン後 `/api/vehicles` 404 `{"ok":false,"error":"VEHICLES_DISABLED"}`、`/api/live` 200・`ok=true`・47 routes。
   - Cloudflare API の設定読み取りで、main は `LIVE_UPSTREAM_URL` と `LIVE_VEHICLES_UPSTREAM_URL` が新 URL、estimate は `LIVE_UPSTREAM_URL` のみ新 URL であることを確認しました。本番環境・Minecraft は変更していません（`mcww` は runtime running、online 1、autostop enabled のまま）。
 - 手動試験案内 8章を systemd 管理・URL 変更時ヘルパー（`update-staging-workers.sh`）・停止撤去手順に合わせて更新しました。
+
+---
+
+## 11. 実座標走行の約1秒飛び（補間スキップ）調査・修正（2026-12-16 17:15〜17:45 JST）
+
+### 11.1 症状と調査結果（原因）
+
+人手試験で、実座標方式の走行時に約1秒周期で列車位置が飛び、ときどき滑らかに移動する事象（2D/3D 共通、地図描画は正常）が確認されました。調査対象ごとの結果は次のとおりです。
+
+- **原因（アンカー対応の誤反転 → `sharp_turn` 誤発火）**: `resolveCarInterpolation` は前後スナップショットの車両アンカー（bogie 位置）対応を、直接対応 `directError = |pa1-na1| + |pa2-na2|` と反転対応 `swappedError = |pa1-na2| + |pa2-na1|` の単純比較で `swappedError < directError - 1e-6` のときに反転と判定していました。列車が 1 スナップショット間にアンカー間隔（実測 13.5〜18.1m）以上移動すると、直線では `directError == swappedError` となり、微小な曲線・浮動小数点差で反転が誤選択されます。反転すると車両軸方向がほぼ逆転（内積 -0.94〜-1）し、`maxTurnCos=0.2` の `sharp_turn` が誤発火します。その後、編成単位で「1両でも snap なら全車を最新スナップショットへ snap」する処理により、**走行中の編成全体が約1秒ごとに最新位置へ飛ぶ**状態でした。速度が約49km/h 未満（1秒移動 < アンカー間隔）の列車では直接対応が選ばれ滑らかに動くため、「ときどき正常に滑る」症状になっていました。
+- **速度・距離判定**: `speedKmh / 3.6` で m/s に変換しており単位は正しく、`allowedMove = max(10, maxSpeedMps * dtSec * 1.5 + 10)` も通常走行では十分な余裕がありました（実測 4Hz/1Hz の `move/allowed` 最大 0.58）。`discontinuity` の誤発火は確認されませんでした。
+- **実データ比較（MOD → Node → Worker → ブラウザ）**:
+  - **MOD 生 API（4Hz 直接取得、40 サンプル・約9.75秒）**: `capturedAt` 間隔 median 250ms（min 245 / p95 252 / max 255ms）、`sequence` 欠番 0、90 台。4Hz でも高速度車両では同じ誤反転が起こり得て、修正前ロジックで 62/3,510 車両ペア（1.8%）が `sharp_turn`。
+  - **Node public origin（同時間帯、unique snapshot 20・約500ms 間隔）**: 78〜79 台。修正前ロジックで 159/1,494 車両ペア（10.6%）が `sharp_turn`。修正後ロジック（15秒・1Hz 取得、1,141 車両ペア）では **snapped 0、interpolated 1,141、new_vehicle 6** でした。
+  - **Worker → 実ブラウザ（20 秒・1Hz）**: 20 スナップショット（`capturedAt` 間隔 median 1,000ms / p95 1,259ms）、age header median 180ms、RTT median 83.5ms、HTTP 200 のみ。1Hz 取得周期・2 秒鮮度上限は変更していません。
+- **修正前の編成単位スキップ率（実ブラウザ 20 秒・headless Chromium 156・1440×900、Cloudflare 実経路）**: 車両フレーム 91,436 のうち **補間成功 57,300（62.67%）、スキップ 34,136（37.33%）**。理由別: `sharp_turn` 33,813（36.98%）、`missing_vehicle` 170、`route_change` 153。`consist_change`・`discontinuity`・`session_change` は 0。49 台で計 622 件のフレーム間変位 >5m（最大 93.925m、>2m 627 件、>20m 405 件）が発生し、到着フレームの p95 41.078m / 最大 93.925m でした。フレーム時間は median 16.7ms で描画ループ自体は正常でした。
+- **スナップショット受信前後の描画時刻（項目5）**: 修正前は `getEstimatedUpstreamTimeMs` が `latest.capturedAt + (ageHeader + RTT) + elapsed` を直接使用していたため、受信ごとの ageHeader/RTT 変動が描画時刻の前後ジャンプになり得ました。実測 20 秒では後退 3 回（最大 7.6ms）、最大ステップ誤差 25.2ms。通信遅延を変動させた回帰テストではさらに大きな段差が生じるため、鮮度判定と分離した連続描画時計へ修正しました。
+- **区間外クランプ・履歴不足・取得間隔（項目6）**: 修正前ブラウザは履歴 3 世代を常に保持（min=max=3、single_generation 0、reset 0）、新規クランプ 0、`capturedAt` 間隔 865〜1,251ms で取得ギャップによる履歴リセットなし。取得周期は 1Hz のままで問題ありませんでした。
+- **実座標・推定の意図しない切替（項目8）**: 修正前後の実ブラウザ計測とも 1,201/1,201 フレームが `vehicle`（実座標）で、source 遷移 0、リセット 0、UI エラー 0。推定への切替は発生していませんでした。
+
+### 11.2 修正内容（コード `ae306b6`）
+
+1. **アンカー対応の曖昧時タイブレーク**: `resolveCarInterpolation` で、誤差距離の差が十分大きければ従来どおり小さい方（反転含む）を採用し、ほぼ同値（相対 5% 以内）の場合は「前回の車両軸方向との内積が大きい対応」を優先するようにしました。高速直進（直接対応で内積 +1、反転で −1）では直接対応を維持し、アンカーラベルが実際に入れ替わった場合（反転対応で内積 +1）は反転を維持します。真の急旋回（約90°）は引き続き `sharp_turn` で編成ごと snap します。高速度で反転したラベル、瞬間移動、編成変更、セッション変更の安全処理は維持しています。
+2. **スナップ先を「選択区間の次世代」に統一**: `interpolateDisplayVehicles` で、スナップが必要な場合（`route_change`・`discontinuity`・`sharp_turn` 等）に未来の最新スナップショット（`latestVehicle`）ではなく、描画時刻が属する選択区間の `pairNext`（`nextVehicle`）の生位置へスナップするよう変更しました（routeId が最新と一致する場合のみ。異なる場合は安全側で最新 raw を使用）。新規出現車両も、選択区間の次世代に存在すればその raw 位置を保持し、補間開始時に後方へ飛ばないようにしました。これによりスナップ時も描画時刻との整合を保ち、旧路線・旧セッションの混在を防止します。
+3. **鮮度と分離した単調・連続描画時計**: `VehicleSyncState` に `_renderClock` を追加し、スナップショット受信時は新しい `capturedAt + baseAge` との誤差を即時ジャンプさせず、フレームごとに経過時間の最大 25%（`renderClockCorrectionRate`）で滑らかに補正するようにしました。描画時刻は後退しません。セッション変更・履歴リセット時は初期化します。**鮮度判定（`ageHeader + RTT <= 2000ms`、古いスナップショット拒否、2 秒超過で推定へ）は従来の保守的な値をそのまま維持**し、緩和していません。取得周期 1Hz も変更していません。
+4. **回帰テスト追加**:
+   - 高速直進のほぼ同値ケース（曲線微小差で `swappedError` がわずかに小さい）で反転せず `interpolated` になること、高速でラベル反転した場合は `interpolated_flipped` になること、真の 90° 旋回は `sharp_turn` で snap することを検証。
+   - 通信遅延（age/RTT）が変動する 5 スナップショット・312 連続フレームの回帰試験で、描画時刻後退 0、最大ステップ誤差 <10ms、フレーム間車両変位 <0.7m、鮮度計算は従来どおりであることを検証。
+   - 既存の瞬間移動 `discontinuity`、新規・消滅・partial、route_change、セッション変更・古い応答破棄、鮮度・認証・公開範囲テストを維持。`npm test` **103/103 pass**、`npm run typecheck` 成功。
+
+### 11.3 修正後の実ブラウザ比較結果
+
+同一の Cloudflare 試験環境（`rail-map-staging`・実 MOD/MTR データ）で、修正前バージョンと修正後バージョンを同じ headless Chromium 156・1440×900・20 秒・1Hz で計測しました（秘密値・生座標・実車両 ID は保存せず集計のみ）。修正前は旧 Worker version `dbe05fde-5d4f-4c23-b036-5ff117a0d6e8`、修正後は `6947bd09-29b0-4156-99df-b9680426254e` です。
+
+| 指標（20秒・実ブラウザ） | 修正前 | 修正後 |
+|---|---:|---:|
+| 車両フレームサンプル | 91,436 | 98,480 |
+| 編成単位 補間成功率 | 62.67% | **99.79%** |
+| 編成単位 スキップ率 | 37.33% | **0.21%** |
+| skip理由 `sharp_turn` | 33,813 | **0** |
+| skip理由 `missing_vehicle` | 170 | 138 |
+| skip理由 `route_change` | 153 | 67 |
+| フレーム間変位 median / p95 / p99 | 0 / 0.576 / 1.142m | 0.271 / 0.760 / 0.928m |
+| フレーム間変位 最大 | 93.925m | 6.123m |
+| >2m / >5m / >10m / >20m フレーム | 627 / 622 / 603 / 405 | 19 / 1 / 0 / 0 |
+| 到着フレーム変位 p95 / 最大 | 41.078 / 93.925m | 1.036 / 6.123m |
+| 描画時刻の後退回数 / 最大後退 | 3 / 7.6ms | **0 / 0ms** |
+| 描画時刻ステップ誤差 最大 | 25.2ms | **4.2ms** |
+| source 遷移（実座標→推定等） | 0 | 0 |
+| 履歴世代数 min / max・reset | 3 / 3・0 | 3 / 3・0 |
+| API 応答（20秒） | 200 のみ・UIエラー 0 | 200 のみ・UIエラー 0 |
+
+- 追加の 10 秒詳細計測（修正後）では補間成功率 99.83%、フレーム間変位最大 1.451m、>2m フレーム 0、jump 0、描画時刻後退 0 でした。20 秒計測の残る 0.21% は新規出現（`missing_vehicle`）と路線変更（`route_change`）で、通常走行の `sharp_turn` は 0 になりました。真の瞬間移動・折返し・編成変更・セッション変更の安全側スナップは維持しています。
+- 検証結果ローカル保存（秘密・生座標なし）: `~/minecraft/phase6-20261216/results/interp-browser-before.json`、`interp-browser-after.json`、`~/minecraft/phase6-20261216/cloudflare-staging/interp-fix-worker-check.json`。
+
+### 11.4 試験 Worker 反映・動作確認（本番未変更）
+
+- 修正版を `rail-map-staging`（version `6947bd09-29b0-4156-99df-b9680426254e`）と `rail-map-staging-estimate`（version `cb2e4252-edcc-422e-a03f-c9da2bdb5374`）の両方へ再デプロイしました。静的ファイル `/routing/vehicle-sync.js` の配信 SHA-256 はローカル修正版と一致（`cfe51b5edee36144144ad286b54175be15b2fa818c959ddb1897553f6e584078`、両 Worker で確認）。
+- 確認結果:
+  - `rail-map-staging`: 未認証 `/api/vehicles` 401・`/` 302、認証後 `/api/vehicles` 200（79 台、`partial=false`、age 132ms、`private, no-store`）、`/api/live` 200（`ok=true`、`source=mtr4`、47 routes）。
+  - `rail-map-staging-estimate`: 未認証 `/api/vehicles` 401、認証後 **404 `VEHICLES_DISABLED`** を維持、`/api/live` 200（47 routes）。
+  - Cloudflare API の設定読み取りで、両 Worker の upstream は現在の quick Tunnel URL、estimate には `LIVE_VEHICLES_UPSTREAM_URL` なしを確認。
+  - 本番環境・Minecraft は未変更（本番 Worker/Node/Tunnel/R2 への操作なし、`mcww` は runtime running・online 1・autostop enabled のまま）。試験 URL・認証方法は変わらないため、運用者はブラウザでページを再読み込み（`Cache-Control: max-age=0, must-revalidate` のため新しい `vehicle-sync.js` を取得）して実座標の滑らかな走行を再確認できます。
+
+### 11.5 制約・残課題
+
+- 実ブラウザ比較は headless Chromium 156・SwiftShader 環境の参考値であり、物理 GPU・人手による最終確認は未実施です。短時間（10〜20秒）の実データ計測であり、長時間安定性・低 TPS・高負荷は未検証です。取得周期 1Hz、鮮度上限 2000ms、MOD 4Hz 仕様、公開範囲フィルタは変更していません。
+- 修正により通常走行の誤スナップは解消しましたが、真の路線変更・新規出現・瞬間移動・編成変更・セッション変更時の安全なスナップは意図的に残しています。これらは通常走行の補間成功率とは区別して評価します。

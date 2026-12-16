@@ -10,6 +10,7 @@
 | 推定のみ表示（性能比較用の補助） | `https://rail-map-staging-estimate.liquidcatmofu.workers.dev` | 試験専用 Worker `rail-map-staging-estimate`。`/api/vehicles` は認証後に `404 VEHICLES_DISABLED` を返し、ブラウザは推定表示のみ。`/api/live` と静的ファイル・認証は実座標用と同一の試験用 upstream／R2 参照。同じパスワードでログイン。 |
 
 - ログイン方法: 上記 URL を開くと `/auth/login` にリダイレクトされます。同ファイルに記載の試験専用パスワードを入力してください。ログイン後 1 時間でセッションが切れるため、その場合は再ログインします。
+- **最新修正の反映（2026-12-16 17:45 JST）**: 実座標走行の約1秒飛び（補間スキップ）修正版を `rail-map-staging` / `rail-map-staging-estimate` に反映済みです。既に開いているページはブラウザで再読み込みしてから再確認してください。詳細は [phase6-integration-verification.md](./phase6-integration-verification.md) 11章。
 - **秘密値の取扱い**: `operator-manual-test-credentials.txt` の内容・パスワードを、報告書・チャット・Issue・Git・スクリーンショットへ記載しないでください。共有端末ではファイルをコピー・共有しないでください。
 - 試験環境の実データ: 実機 MOD v0.3.0 の公開車両のみ（`LIVE_VEHICLES_VISIBILITY=public`）、実 MTR `/api/live`、既存 R2 `rail-map-tiles` の読み取りのみ。R2 への書き込み・削除は行いません。
 - 既知の制約: 試験用 Tunnel は一時的な quick tunnel（`trycloudflare.com`）で、systemd ユーザーサービス `rail-map-staging-tunnel.service` が管理します。Node origin は `127.0.0.1:8790`、Worker は `workers.dev` URL のみ（カスタムドメイン・DNS レコードは未作成）。現在の Tunnel URL は `~/minecraft/phase6-20261216/cloudflare-staging/tunnel-url.txt` に保存されます。quick Tunnel を再起動すると URL が変わるため、その場合は両 Worker の upstream を更新して再デプロイが必要です（8.2）。Worker の version preview／alias URL は最終設定で無効化済み（有効化時に認証境界を検証済み）。

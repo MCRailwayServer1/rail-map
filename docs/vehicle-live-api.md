@@ -181,7 +181,7 @@ single-flight とバックオフ:
 - `validateVehicleSnapshot` / `parseVehicleSnapshotText`: schemaVersion、sessionId、安全整数 `sequence`/`capturedAt`、対象 dimension、有限 XYZ、正の length/width、非負速度、整数 index、重複 ID / index、4 MiB 上限を検証。`deviationMillis` と `realTimeSchedule` は時刻表なしを表す `null` を許容し、`0`/`false` へ変換しない（MOD の `ApiJsonSerializer` 出力と契約一致）。無効応答は全体拒否。
 - 履歴は最大 **3 世代**。同一セッションの小さい `sequence` は無視、同一 `sequence` の再送は鮮度・補間アンカーをリセットしない（欠番は許容）。旧セッション ID を覚え、新しいセッション後の遅延応答で巻き戻さない。リクエスト世代も併用し、停止・再開時の古い応答を破棄。
 - `capturedAt` 逆行・同値・過大間隔（暫定 5000 ms 超）では補間履歴をリセットし、リセット後は 1 世代から開始。
-- 受信時の年齢は `X-Vehicle-Age-Ms + RTT` を加算し、以後 `performance.now()` の差分のみ加算。`X-Server-Time` を Worker 現在時刻の代わりには使わない。
+- 受信時の年齢は `X-Vehicle-Age-Ms + RTT` を加算し、以後 `performance.now()` の差分のみ加算。`X-Server-Time` を Worker 現在時刻の代わりには使わない。鮮度判定はこの保守的な値（+RTT 後 2000ms 上限）のままとし、描画時刻は別の単調な連続描画時計（受信ごとの age/RTT 変動を経過時間の最大 25% で滑らかに補正）で管理する。
 - 受信した `X-Vehicle-Age-Ms` は Worker と同じく厳密な 10 進非負安全整数のみ有効。年齢 + RTT が 2000 ms を超える受信は既存の新鮮な世代・セッション状態を上書きせず失敗（バックオフ）として扱う。
 
 ### 4.2 ポーリング
@@ -197,7 +197,7 @@ single-flight とバックオフ:
 - 号車は `index` の一致でのみ対応。アンカー A/B の X/Y/Z を線形補間。
 - 描画時刻 `T` = 最新受信アンカーから算出した上流時刻 − 補間遅延 1500 ms。最大 3 世代 `S0,S1,S2`（`capturedAt` 昇順）から `T` を含む隣接 2 世代だけを選び（`S0/S1` または `S1/S2`）、係数を `clamp((T-A)/(B-A),0,1)` とする。1 世代のみなら当該世代、`T` が最古以前なら最古、最新以後なら最新にクランプし外挿しない。最新の S2 を古い区間の補間終点に混ぜない。
 - 車両の存在と号車 `index` 集合は最新の正常なスナップショットを正とし、消滅車両・欠落号車を古い世代から復活させない。選択区間の両端で同一車両・同一号車 `index` を確認できない場合や路線変更時は最新の有効位置へスナップし、別の車両・号車を対応付けない。位置モデルは最新メタデータの `capturedAt` を保持し、内部の描画時刻を `renderedAt` として区別する。区間外クランプ回数を診断用に集計する。
-- アンカー順序反転は直接対応と反転対応の距離誤差が小さい方を採用。同一点アンカー、急な向き変更（暫定 約78°超）、寸法変更、編成（号車 index 集合）変更、速度・経過時間に基づく飛び越え閾値（`速度×Δt×1.5 + 10m`）超過は補間せず最新スナップショットへスナップ。
+- アンカー順序反転は直接対応と反転対応の距離誤差が明確に小さい方を採用し、誤差がほぼ同値（相対5%以内）の場合は前回の車両軸方向との内積が大きい対応を優先する（1Hz でアンカー間隔以上移動する高速走行時の誤反転防止）。同一点アンカー、急な向き変更（暫定 約78°超）、寸法変更、編成（号車 index 集合）変更、速度・経過時間に基づく飛び越え閾値（`速度×Δt×1.5 + 10m`）超過は補間せず、描画時刻が属する選択区間の次世代スナップショット（routeId が最新と一致する場合は `pairNext`、そうでない場合は安全側で最新）へスナップする。新規出現車両も次世代に存在すればその raw 位置を保持し、補間開始時の後方ジャンプを防ぐ。真の瞬間移動・折返し・編成変更・セッション変更の安全側スナップは維持する。
 - 新規・消滅車両、欠落号車は補間せず、最新スナップショットに存在する有効号車のみ描画。
 - 車体形状: `center=(A+B)/2`, `u=normalize(B-A)`, `end1/end2=center∓u*L/2`。軸長がほぼ 0 なら正規化せず `directionUnknown` として中心マーカー（2D 円 / 3D は車体ボックス省略）。Y はアンカーのまま保持し地形標高へ置換しない。
 - 既存 `carSegs` には端点ではなく算出した `end1/end2`、号車ごとの `width`/`length` を渡す。2D は号車別幅で描画、3D は号車別 `width/2` とアンカー Y を使用。
@@ -277,7 +277,7 @@ node --expose-gc generator/bench_vehicles.mjs
 - `test/vehicle-worker.test.mjs`: Worker 認証・405・無効時 404・ストリーム転送・中継経過加算・ヘッダー除去・固定エラー。
 - `test/vehicle-sync.test.mjs`: ブラウザ状態の検証/世代/鮮度/補間/形状/ソース選択/ポーリング/診断上限。V-R08 の偽時計・期限切れ境界・並行取得・`all`/`public` キャッシュ分離、V-R09 の鮮度/失敗/復旧/セッション/認証/無効時オーバーレイ制御も含みます。
 - `test/vehicle-integration.test.mjs`: MOD の本番シリアライザー `ApiJsonSerializer.serializeVehicles` で生成した合成 fixture（`mod-serializer-*.json`、実 API 録画ではない）を、mock HTTP origin → Node `live_server`（`public` フィルタ）→ Worker handler → `VehicleSyncState` まで結合し、ID 文字列・号車 index 欠番・Y 座標・partial・HTTP 本文非漏洩を検証します。MTR 4.0.5 の `RouteSchema.hidden` 契約も確認します。
-- V-R01〜V-R08 の自動テスト（3 世代区間選択・連続性、raw/同時刻診断と除外、Worker/Node/browser の鮮度検証、`public`/`all` 公開制御と HTTP 本文非漏洩、Worker の 4096 バイト有界エラー読取とコード許可リスト、公開判定境界の再検証）を含みます。2026-12-16 時点で 101/101 成功・型検査成功（Workers redirect 回帰 1 件追加）。
+- V-R01〜V-R08 の自動テスト（3 世代区間選択・連続性、raw/同時刻診断と除外、Worker/Node/browser の鮮度検証、`public`/`all` 公開制御と HTTP 本文非漏洩、Worker の 4096 バイト有界エラー読取とコード許可リスト、公開判定境界の再検証）を含みます。2026-12-16 時点で 103/103 成功・型検査成功（Workers redirect 回帰 1 件、補間ペアリング・通信遅延変動下の連続描画回帰 2 件を追加）。
 - 既存テスト（`/api/live`、SDK、経路検索、L-01〜L-11、B-01〜B-08 等）も継続実行。
 - `generator/bench_vehicles.mjs` は Node 上の合成データによる補間/モデル生成のマイクロベンチです（ブラウザ 2D/3D や実機 MSPT の代替ではありません）。
 
