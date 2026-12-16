@@ -63,6 +63,7 @@ export class SharedStreamHub {
       fetchLive: 0, fetchVehicles: 0, statusProbes: 0,
       eventsBroadcast: 0, heartbeats: 0, errors: 0,
       liveErrors: 0, vehicleErrors: 0, eventsSentBytes: 0,
+      maxQueuedBytesObserved: 0, maxQueueLengthObserved: 0,
     };
   }
 
@@ -76,6 +77,17 @@ export class SharedStreamHub {
       timerActive: this._timerId !== null,
       heartbeatActive: this._heartbeatId !== null,
       revisions: { live: this._liveRevision, vehicles: this._vehiclesRevision },
+      limits: {
+        intervalMs: this.opts.intervalMs,
+        heartbeatMs: this.opts.heartbeatMs,
+        statusProbeStoppedMs: this.opts.statusProbeStoppedMs,
+        statusProbeStartingMs: this.opts.statusProbeStartingMs,
+        statusProbeRunningMs: this.opts.statusProbeRunningMs,
+        maxClients: this.opts.maxClients,
+        maxQueueBytes: this.opts.maxQueueBytes,
+        maxEventBytes: this.opts.maxEventBytes,
+        sseDeliveryAllowanceMs: this.opts.sseDeliveryAllowanceMs,
+      },
       stats: { ...this.stats },
     };
   }
@@ -353,6 +365,8 @@ export class SharedStreamHub {
     }
     entry.queue.push({ frame, bytes });
     entry.queuedBytes += bytes;
+    if (entry.queuedBytes > this.stats.maxQueuedBytesObserved) this.stats.maxQueuedBytesObserved = entry.queuedBytes;
+    if (entry.queue.length > this.stats.maxQueueLengthObserved) this.stats.maxQueueLengthObserved = entry.queue.length;
     this._flushClient(entry);
   }
 

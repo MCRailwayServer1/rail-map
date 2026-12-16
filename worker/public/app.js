@@ -3578,7 +3578,7 @@ function renderTrainTab() {
           <div class="jr-card-head">
             <div class="jr-badges">
               <span class="jr-type" style="background:${svc.bg}">${escHtml(svc.label)}</span>
-              <span class="jr-source-badge estimate">${escHtml(VEHICLE_BADGE_LABELS.estimate)}</span>
+              <span class="jr-source-badge estimate">${escHtml(trainSourceBadgeText(tr))}</span>
               <span class="jr-delay ${delayCls}">${delayTxt}</span>
               <span class="dist-val">${tr.cars}両編成 (${Math.round(tr.cars * tr.carLen)}m)</span>
             </div>

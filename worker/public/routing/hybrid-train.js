@@ -45,6 +45,18 @@ export const HYBRID_DEFAULTS = Object.freeze({
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+
+/** Canonicalize visibility generation tokens across SSE (`g0`) and HTTP headers (`0`). */
+export function normalizeVisibilityGeneration(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return `g${Math.trunc(value)}`;
+  if (typeof value === 'string') {
+    const v = value.trim();
+    if (!v) return null;
+    if (/^\d+$/.test(v)) return `g${v}`;
+    return v;
+  }
+  return value === undefined ? undefined : null;
+}
 function median(values) {
   const a = values.filter(finite).sort((x, y) => x - y);
   if (!a.length) return NaN;
@@ -456,7 +468,9 @@ export class HybridTrainEngine {
 
   /** Public visibility invalidation / allowlist change: clear observation-derived tracks immediately. */
   invalidateVisibility(reason = 'visibility_invalidated', meta = {}) {
-    if (meta.generation !== undefined) this._visibility.generation = meta.generation;
+    if (meta.generation !== undefined && meta.generation !== null) {
+      this._visibility.generation = normalizeVisibilityGeneration(meta.generation);
+    }
     if (finite(meta.validUntilPerf)) this._visibility.validUntilPerf = meta.validUntilPerf;
     this._visibilityStale = true;
     this._stats.visibilityInvalidations++;
@@ -464,7 +478,9 @@ export class HybridTrainEngine {
   }
 
   setVisibilityPolicy(policy = {}) {
-    if (policy.generation !== undefined) this._visibility.generation = policy.generation;
+    if (policy.generation !== undefined && policy.generation !== null) {
+      this._visibility.generation = normalizeVisibilityGeneration(policy.generation);
+    }
     if (finite(policy.validUntilPerf)) this._visibility.validUntilPerf = policy.validUntilPerf;
     if (policy.invalidate === true) return this.invalidateVisibility(policy.reason || 'visibility_changed');
     return { ok: true };
@@ -540,18 +556,43 @@ export class HybridTrainEngine {
     if (!Number.isSafeInteger(snapshot.capturedAt) || snapshot.capturedAt <= 0) return this._rejectSnapshot('invalid_captured_at');
     if (typeof snapshot.partial !== 'boolean' || !Array.isArray(snapshot.vehicles)) return this._rejectSnapshot('invalid_payload');
 
+    // Reject delayed/stale snapshots before mutating visibility policy or clearing current tracks.
+    // A delayed old event (old sequence/session or non-increasing capturedAt) must not roll back
+    // the current visibility generation or invalidate newer confirmed observations.
+    const sessionChangedCandidate = Boolean(this._sessionId && snapshot.sessionId !== this._sessionId);
+    if (sessionChangedCandidate && this._supersededSessions.has(snapshot.sessionId)) {
+      return this._rejectSnapshot('stale_session');
+    }
+    if (!sessionChangedCandidate && this._sessionId) {
+      if (this._lastSequence >= 0 && snapshot.sequence < this._lastSequence) {
+        this._stats.staleSequences++;
+        return this._rejectSnapshot('stale_sequence');
+      }
+      if (this._lastSequence >= 0 && snapshot.sequence === this._lastSequence) {
+        this._stats.duplicateSequences++;
+        return this._rejectSnapshot('duplicate_sequence', { duplicate: true });
+      }
+      if (this._lastCapturedAt !== null && snapshot.capturedAt <= this._lastCapturedAt) {
+        return this._rejectSnapshot('captured_at_not_increasing');
+      }
+    }
+
     let incomingVisibility = null;
     if (meta.visibility && typeof meta.visibility === 'object') {
       const v = meta.visibility;
+      const generation = v.generation !== undefined && v.generation !== null
+        ? normalizeVisibilityGeneration(v.generation) : undefined;
       if (v.invalidate === true) {
-        this.invalidateVisibility(v.reason || 'visibility_changed', { generation: v.generation, validUntilPerf: v.validUntilPerf });
+        this.invalidateVisibility(v.reason || 'visibility_changed', { generation, validUntilPerf: v.validUntilPerf });
       } else {
         if (Number.isFinite(v.validUntilPerf) && v.validUntilPerf <= nowPerf) {
-          this.invalidateVisibility('visibility_expired', { generation: v.generation, validUntilPerf: v.validUntilPerf });
+          this.invalidateVisibility('visibility_expired', { generation, validUntilPerf: v.validUntilPerf });
           this._visibilityStale = true;
           return this._rejectSnapshot('visibility_expired');
         }
-        if (v.generation !== undefined || finite(v.validUntilPerf)) incomingVisibility = v;
+        if (generation !== undefined || finite(v.validUntilPerf)) {
+          incomingVisibility = { ...v, generation };
+        }
       }
     }
     if (this._visibilityStale) {
@@ -1168,6 +1209,16 @@ export class HybridTrainEngine {
       visibility: { ...this._visibility, stale: this._visibilityStale },
       visibilityStale: this._visibilityStale,
       holdout,
+      limits: {
+        observationIntervalMs: this.opts.observationIntervalMs,
+        maxObservationAgeMs: this.opts.maxObservationAgeMs,
+        observationLossMs: this.opts.observationLossMs,
+        stateRetentionMs: this.opts.stateRetentionMs,
+        historyMs: this.opts.historyMs,
+        maxHistoryEntries: this.opts.maxHistoryEntries,
+        maxTracks: this.opts.maxTracks,
+        holdoutSamplesMax: 512,
+      },
       trackCount: this._tracks.size,
       stats: {
         ...this._stats,

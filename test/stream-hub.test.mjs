@@ -195,6 +195,10 @@ test('SSE hub independent schedules, no overlap/burst, slow client bounded close
   assert.equal(info.clientCount, 0);
   assert.equal(info.timerActive, false);
   assert.equal(info.heartbeatActive, false);
+  assert.equal(info.limits.maxQueueBytes, 300);
+  assert.equal(info.limits.intervalMs, 500);
+  assert.ok(info.stats.maxQueuedBytesObserved <= info.limits.maxQueueBytes);
+  assert.ok(info.stats.maxQueueLengthObserved >= 0);
   const before = info.stats.fetchLive + info.stats.fetchVehicles;
   await sched3.advance(60000);
   const after = h3.getInfo().stats.fetchLive + h3.getInfo().stats.fetchVehicles;

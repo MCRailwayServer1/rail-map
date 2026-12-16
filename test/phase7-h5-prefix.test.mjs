@@ -512,3 +512,97 @@ test('pre-fix: live_server /api/stream-stats is secret-protected and exposes onl
   }
 });
 
+test('H6-03 delayed old snapshots cannot roll back visibility generation or clear current tracks', () => {
+  const track = makeTrack();
+  const baseline = makeBaselineModel(track);
+  const engine = new HybridTrainEngine({ nowPerf: () => 0, routeTrackProvider: () => track, alphaS: 1 });
+  let r = engine.ingestSnapshot(snapshot(1, T0 + 15000, 150), {
+    nowPerf: 15000, ageUpperMs: 100, baselineAtObservation: [baseline],
+    visibility: { generation: 'g1', validUntilPerf: 60000 },
+  });
+  assert.equal(r.accepted, true);
+  r = engine.ingestSnapshot(snapshot(2, T0 + 30000, 300), {
+    nowPerf: 30000, ageUpperMs: 100, baselineAtObservation: [baseline],
+    visibility: { generation: 'g2', validUntilPerf: 90000 },
+  });
+  assert.equal(r.accepted, true);
+  assert.equal(engine.getTracks().length, 1);
+  assert.equal(engine.getMetrics().visibility.generation, 'g2');
+  const invalidationsBefore = engine.getMetrics().stats.visibilityInvalidations;
+  // Delayed old observation with older sequence/older generation: rejected WITHOUT mutating current state.
+  r = engine.ingestSnapshot(snapshot(1, T0 + 15000, 150), {
+    nowPerf: 31000, ageUpperMs: 100, baselineAtObservation: [baseline],
+    visibility: { generation: 'g1', validUntilPerf: 95000 },
+  });
+  assert.equal(r.accepted, false);
+  assert.equal(r.reason, 'stale_sequence');
+  assert.equal(engine.getTracks().length, 1);
+  assert.equal(engine.getMetrics().visibility.generation, 'g2');
+  assert.equal(engine.getMetrics().stats.visibilityInvalidations, invalidationsBefore);
+  assert.equal(engine.predict(32000, { upstreamNowMs: T0 + 32000 }).tracks.length, 1);
+  // Duplicate sequence with a different generation: rejected without invalidation/rollback.
+  r = engine.ingestSnapshot(snapshot(2, T0 + 30000, 300), {
+    nowPerf: 32000, ageUpperMs: 100, baselineAtObservation: [baseline],
+    visibility: { generation: 'g3', validUntilPerf: 120000 },
+  });
+  assert.equal(r.accepted, false);
+  assert.equal(r.reason, 'duplicate_sequence');
+  assert.equal(engine.getTracks().length, 1);
+  assert.equal(engine.getMetrics().visibility.generation, 'g2');
+  assert.equal(engine.getMetrics().stats.visibilityInvalidations, invalidationsBefore);
+  // Switch session, then delayed old-session observation with old generation must not touch new session state.
+  r = engine.ingestSnapshot(snapshot(1, T0 + 45000, 450, 'sess-B'), {
+    nowPerf: 45000, ageUpperMs: 100, baselineAtObservation: [baseline],
+    visibility: { generation: 'g4', validUntilPerf: 120000 },
+  });
+  assert.equal(r.accepted, true);
+  assert.equal(r.sessionChanged, true);
+  assert.equal(engine.getTracks().length, 1);
+  const genAfterB = engine.getMetrics().visibility.generation;
+  const invAfterB = engine.getMetrics().stats.visibilityInvalidations;
+  r = engine.ingestSnapshot(snapshot(99, T0 + 60000, 600, 'sess-A'), {
+    nowPerf: 60000, ageUpperMs: 100, baselineAtObservation: [baseline],
+    visibility: { generation: 'g9', validUntilPerf: 180000 },
+  });
+  assert.equal(r.accepted, false);
+  assert.equal(r.reason, 'stale_session');
+  assert.equal(engine.getTracks().length, 1);
+  assert.equal(engine.getTracks()[0].sessionId, 'sess-B');
+  assert.equal(engine.getMetrics().visibility.generation, genAfterB);
+  assert.equal(engine.getMetrics().stats.visibilityInvalidations, invAfterB);
+});
+
+test('H6-03 visibility generation normalizes SSE/HTTP token forms (g0 and 0) without spurious invalidation', () => {
+  const track = makeTrack();
+  const baseline = makeBaselineModel(track);
+  const engine = new HybridTrainEngine({ nowPerf: () => 0, routeTrackProvider: () => track, alphaS: 1 });
+  let r = engine.ingestSnapshot(snapshot(1, T0 + 15000, 150), {
+    nowPerf: 15000, ageUpperMs: 100, baselineAtObservation: [baseline],
+    visibility: { generation: 'g0', validUntilPerf: 90000 },
+  });
+  assert.equal(r.accepted, true);
+  r = engine.ingestSnapshot(snapshot(2, T0 + 30000, 300), {
+    nowPerf: 30000, ageUpperMs: 100, baselineAtObservation: [baseline],
+    visibility: { generation: '0', validUntilPerf: 90000 },
+  });
+  assert.equal(r.accepted, true);
+  assert.equal(engine.getMetrics().stats.visibilityInvalidations, 0);
+  assert.equal(engine.getMetrics().visibility.generation, 'g0');
+  assert.equal(engine.getTracks().length, 1);
+  assert.equal(engine.getTracks()[0].correctionCount, 2);
+  // Numeric HTTP header "1" is canonical g1 and equals SSE "g1" after change.
+  r = engine.ingestSnapshot(snapshot(3, T0 + 45000, 450), {
+    nowPerf: 45000, ageUpperMs: 100, baselineAtObservation: [baseline],
+    visibility: { generation: '1', validUntilPerf: 120000 },
+  });
+  assert.equal(r.accepted, true);
+  assert.equal(engine.getMetrics().stats.visibilityInvalidations, 1);
+  assert.equal(engine.getMetrics().visibility.generation, 'g1');
+  r = engine.ingestSnapshot(snapshot(4, T0 + 60000, 600), {
+    nowPerf: 60000, ageUpperMs: 100, baselineAtObservation: [baseline],
+    visibility: { generation: 'g1', validUntilPerf: 120000 },
+  });
+  assert.equal(r.accepted, true);
+  assert.equal(engine.getMetrics().stats.visibilityInvalidations, 1);
+});
+
