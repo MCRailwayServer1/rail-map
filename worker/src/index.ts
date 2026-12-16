@@ -460,7 +460,9 @@ async function handleVehiclesRoute(request: Request, env: Env): Promise<Response
     upRes = await fetch(vehiclesUpstreamUrl, {
       method: 'GET',
       headers,
-      redirect: 'error',
+      // Workers with compatibility_date before 2026-12-22 reject redirect:'error'
+      // before sending; use manual and reject 3xx explicitly below.
+      redirect: 'manual',
       signal: AbortSignal.timeout(2000),
     });
   } catch (err) {

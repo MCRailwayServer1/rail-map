@@ -113,11 +113,21 @@ test('Worker /api/vehicles: streams JSON, adds relay age, caches nothing, forwar
   assert.deepEqual(await res.json(), payload, 'body/timestamps must pass through untouched');
   assert.equal(observedUrl, 'https://tunnel.example.test/api/vehicles');
   assert.equal(observedInit.method, 'GET');
-  assert.equal(observedInit.redirect, 'error');
+  assert.equal(observedInit.redirect, 'manual');
   assert.equal(observedInit.headers['X-Live-Secret'], 'shared-tunnel-secret');
   assert.equal(observedInit.headers.Accept, 'application/json');
   assert.equal(Object.keys(observedInit.headers).some((k) => /custom|cookie/i.test(k)), false);
   assert.equal(fetchMock.mock.callCount(), 1);
+});
+
+test('Worker /api/vehicles: manual redirect responses are rejected without following', async (t) => {
+  const headers = await authHeader();
+  withMockFetch(t, async () => new Response('redirect body', { status: 302, headers: { Location: 'https://evil.example/' } }));
+  const res = await workerHandler.fetch(new Request('https://map.example.test/api/vehicles', { headers }), makeEnv());
+  assert.equal(res.status, 502);
+  assert.equal(res.headers.get('Cache-Control'), 'private, no-store');
+  assert.deepEqual(await res.json(), { ok: false, error: 'VEHICLES_UPSTREAM_REDIRECT' });
+  assert.equal(res.headers.get('Location'), null);
 });
 
 test('Worker /api/vehicles: upstream failures are fixed non-cached codes with no secret/body leak', async (t) => {
