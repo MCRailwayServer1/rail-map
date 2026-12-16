@@ -12,7 +12,7 @@
 - ログイン方法: 上記 URL を開くと `/auth/login` にリダイレクトされます。同ファイルに記載の試験専用パスワードを入力してください。ログイン後 1 時間でセッションが切れるため、その場合は再ログインします。
 - **秘密値の取扱い**: `operator-manual-test-credentials.txt` の内容・パスワードを、報告書・チャット・Issue・Git・スクリーンショットへ記載しないでください。共有端末ではファイルをコピー・共有しないでください。
 - 試験環境の実データ: 実機 MOD v0.3.0 の公開車両のみ（`LIVE_VEHICLES_VISIBILITY=public`）、実 MTR `/api/live`、既存 R2 `rail-map-tiles` の読み取りのみ。R2 への書き込み・削除は行いません。
-- 既知の制約: 試験用 Tunnel は一時的な quick tunnel（`trycloudflare.com`）で、Node origin は `127.0.0.1:8790`、Worker は `workers.dev` URL のみ（カスタムドメイン・DNS レコードは未作成）。Worker の version preview／alias URL は最終設定で無効化済み（有効化時に認証境界を検証済み）。
+- 既知の制約: 試験用 Tunnel は一時的な quick tunnel（`trycloudflare.com`）で、systemd ユーザーサービス `rail-map-staging-tunnel.service` が管理します。Node origin は `127.0.0.1:8790`、Worker は `workers.dev` URL のみ（カスタムドメイン・DNS レコードは未作成）。現在の Tunnel URL は `~/minecraft/phase6-20261216/cloudflare-staging/tunnel-url.txt` に保存されます。quick Tunnel を再起動すると URL が変わるため、その場合は両 Worker の upstream を更新して再デプロイが必要です（8.2）。Worker の version preview／alias URL は最終設定で無効化済み（有効化時に認証境界を検証済み）。
 
 ### 1.1 Free 枠・リクエスト見込み
 
@@ -106,37 +106,32 @@
 
 すべてのコマンドはユーザーシェルで実行します。本番の `rail-map` Worker・`rail-map-live.service`（8789）・`rail-map-tunnel.service`・本番 DNS・本番 R2 には触れないでください。
 
-### 8.1 現在の稼働状態（2026-12-16 16:40 JST 時点）
+### 8.1 現在の稼働状態（2026-12-16 17:10 JST 時点）
 
 - 試験 Node origin: `rail-map-staging-live.service` active（`127.0.0.1:8790`、`~/.config/rail-map/staging-live.env` 0600）
-- 試験 quick Tunnel: `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8790` 稼働中（PID は `~/minecraft/phase6-20261216/cloudflare-staging/tunnel.pid`、URL は同 `tunnel-url.txt`）
-- 試験 Worker: `rail-map-staging`（実座標）、`rail-map-staging-estimate`（推定のみ補助）。どちらも Cloudflare 上の `liquidcatmofu.workers.dev`
+- 試験 quick Tunnel: `rail-map-staging-tunnel.service` active / enabled（`~/minecraft/phase6-20261216/cloudflare-staging/run-staging-tunnel.sh` が `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8790` を管理）。現在の URL は `~/minecraft/phase6-20261216/cloudflare-staging/tunnel-url.txt`
+- 試験 Worker: `rail-map-staging`（実座標）、`rail-map-staging-estimate`（推定のみ補助）。どちらも Cloudflare 上の `liquidcatmofu.workers.dev`、upstream は現在の quick Tunnel URL に更新済み
 - 自動ポーリング・合成障害用プロセス・一時 tail は停止済みです。
 
 ### 8.2 状態確認・再起動
 
 ```sh
-systemctl --user status rail-map-staging-live.service --no-pager
+systemctl --user status rail-map-staging-live.service rail-map-staging-tunnel.service --no-pager
 curl -sS --max-time 10 http://127.0.0.1:8790/healthz
-cat ~/minecraft/phase6-20261216/cloudflare-staging/tunnel.pid
-ps -p "$(cat ~/minecraft/phase6-20261216/cloudflare-staging/tunnel.pid)" -o pid,stat,args=
 cat ~/minecraft/phase6-20261216/cloudflare-staging/tunnel-url.txt
+journalctl --user -u rail-map-staging-tunnel.service -n 50 --no-pager
 ```
 
 - origin の停止・起動: `systemctl --user stop rail-map-staging-live.service` / `systemctl --user start rail-map-staging-live.service`
-- quick Tunnel の停止: `kill "$(cat ~/minecraft/phase6-20261216/cloudflare-staging/tunnel.pid)"`
-- quick Tunnel の再起動（URL が変わります）:
+- quick Tunnel の停止・起動: `systemctl --user stop rail-map-staging-tunnel.service` / `systemctl --user start rail-map-staging-tunnel.service`
+- quick Tunnel を再起動すると **新しい trycloudflare URL が発行されます**（`run-staging-tunnel.sh` が起動時に `tunnel-url.txt` を更新します）。新しい URL が発行された場合は、下記ヘルパーで両 Worker の upstream を更新して再デプロイしてください。推定専用 Worker には `LIVE_VEHICLES_UPSTREAM_URL` を渡さず、車両 API 無効（404 `VEHICLES_DISABLED`）を維持します。
 
 ```sh
-STAGE="$HOME/minecraft/phase6-20261216/cloudflare-staging"
-nohup setsid "$HOME/.local/bin/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:8790 \
-  > "$STAGE/tunnel.log" 2>&1 < /dev/null &
-echo $! > "$STAGE/tunnel.pid"
-chmod 600 "$STAGE/tunnel.pid" "$STAGE/tunnel.log"
-# tunnel.log に表示された https://<...>.trycloudflare.com を tunnel-url.txt に保存する
+# 新しい URL が tunnel-url.txt に書き込まれてから実行
+~/minecraft/phase6-20261216/cloudflare-staging/update-staging-workers.sh
 ```
 
-- quick Tunnel を再起動して URL が変わった場合は、両 Worker の upstream URL を新しい URL に更新して再デプロイが必要です（`worker/wrangler.staging.toml` とローカル secrets ファイル `~/minecraft/phase6-20261216/cloudflare-staging/staging-worker-secrets.json` を使用。秘密値はコマンドラインに直接書かない）:
+- 上記スクリプトは `worker/wrangler.staging.toml` とローカル secrets ファイル `~/minecraft/phase6-20261216/cloudflare-staging/staging-worker-secrets.json` を使用し、秘密値をコマンドライン引数に直接書きません。手動で行う場合のコマンドは次を参照（現在の URL を `NEW_URL` に入れる）:
 
 ```sh
 cd ~/src/rail-map
@@ -151,13 +146,13 @@ npx wrangler deploy --config worker/wrangler.staging.toml --name rail-map-stagin
   --secrets-file "$STAGE/staging-worker-secrets.json"
 ```
 
+- 注意: quick Tunnel は URL が毎回変わるため、`rail-map-staging-tunnel.service` はあえて `Restart=no` としています（セッション終了では停止せず systemd 管理下で維持されますが、異常終了時は自動再起動で URL が変わり Worker 設定と不整合になるのを避けるためです）。異常終了時は `systemctl --user start rail-map-staging-tunnel.service` の後に上記ヘルパーを実行し、新しい URL を両 Worker に反映してください。
+
 ### 8.3 試験終了後の停止（手動確認を終えたら実施）
 
 ```sh
+systemctl --user stop rail-map-staging-tunnel.service
 systemctl --user stop rail-map-staging-live.service
-if [ -f "$HOME/minecraft/phase6-20261216/cloudflare-staging/tunnel.pid" ]; then
-  kill "$(cat "$HOME/minecraft/phase6-20261216/cloudflare-staging/tunnel.pid")" 2>/dev/null || true
-fi
 ```
 
 - Worker 自体は残す場合でも、不要なアクセスを止めるには上記で origin/Tunnel を停止するか、下記の撤去で Worker を削除します。
@@ -177,7 +172,9 @@ npx wrangler delete rail-map-staging-estimate --force
 3. 試験用 systemd unit・env・ローカル成果物・認証情報を削除:
 
 ```sh
-systemctl --user disable rail-map-staging-live.service 2>/dev/null || true
+systemctl --user disable --now rail-map-staging-tunnel.service 2>/dev/null || true
+systemctl --user disable --now rail-map-staging-live.service 2>/dev/null || true
+rm -f "$HOME/.config/systemd/user/rail-map-staging-tunnel.service"
 rm -f "$HOME/.config/systemd/user/rail-map-staging-live.service"
 systemctl --user daemon-reload
 rm -f "$HOME/.config/rail-map/staging-live.env"
