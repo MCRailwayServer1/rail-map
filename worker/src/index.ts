@@ -367,11 +367,11 @@ async function serveIndexWithRuntimeConfig(
 ): Promise<Response> {
   const assetRes = await env.ASSETS.fetch(request);
   if (!assetRes.ok || request.method === 'HEAD') return assetRes;
-  const html = await assetRes.text();
   const scripts: string[] = [];
   if (config.defaultMode) scripts.push(`window.__RAIL_MAP_DEFAULT_TRAIN_MODE=${JSON.stringify(config.defaultMode)};`);
   if (config.disabledModes.length) scripts.push(`window.__RAIL_MAP_DISABLED_TRAIN_MODES=${JSON.stringify(config.disabledModes)};`);
   if (!scripts.length) return assetRes;
+  const html = await assetRes.text();
   const configScript = `<script>${scripts.join('')}</script>`;
   const injected = html.includes('</head>')
     ? html.replace('</head>', `${configScript}\n</head>`)
