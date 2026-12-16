@@ -16,7 +16,8 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { getLiveMtrSnapshot } from './live_mtr.mjs';
-import { getLiveVehiclesResponse } from './live_vehicles.mjs';
+import { getLiveVehiclesResponse, getLiveVehiclesDiagnostics } from './live_vehicles.mjs';
+import { SharedStreamHub } from './stream_hub.mjs';
 
 const HOST = process.env.LIVE_HOST || '127.0.0.1';
 const PORT = Number(process.env.LIVE_PORT || 8789);
@@ -39,6 +40,19 @@ function verifySecret(provided, expected) {
   const hb = crypto.createHash('sha256').update(String(expected)).digest();
   return crypto.timingSafeEqual(ha, hb);
 }
+
+const streamHub = new SharedStreamHub({
+  fetchLive: () => getLiveMtrSnapshot(CACHE_TTL_MS),
+  fetchVehicles: async () => {
+    const result = await getLiveVehiclesResponse();
+    if (result?.ok) {
+      const diag = getLiveVehiclesDiagnostics();
+      return { ...result, visibilityGeneration: diag.visibilityGeneration ?? null };
+    }
+    return result;
+  },
+  sseDeliveryAllowanceMs: Math.max(0, Number(process.env.LIVE_SSE_DELIVERY_ALLOWANCE_MS || 250)),
+});
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
@@ -107,10 +121,57 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/api/stream') {
+    if (req.method !== 'GET') {
+      res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', Allow: 'GET' });
+      res.end('{"ok":false,"error":"METHOD_NOT_ALLOWED"}');
+      return;
+    }
+    if (!verifySecret(req.headers['x-live-secret'], SECRET)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end('{"error":"Forbidden"}');
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders?.();
+    let closed = false;
+    const clientId = streamHub.addClient({
+      write(chunk) {
+        if (closed || res.writableEnded) return false;
+        try { return res.write(chunk); } catch { return false; }
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        try { if (!res.writableEnded) res.end(); } catch { /* ignore */ }
+      },
+    });
+    if (clientId === null) {
+      closed = true;
+      res.end('event: error\ndata: {"schema":"rail-map.sse/1","type":"error","code":"SSE_CLIENT_LIMIT"}\n\n');
+      return;
+    }
+    res.on('drain', () => streamHub.notifyDrain(clientId));
+    const cleanup = () => {
+      closed = true;
+      streamHub.removeClient(clientId);
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    req.on('error', cleanup);
+    res.on('error', cleanup);
+    return;
+  }
+
   res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Not Found');
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`[live_server] Listening on http://${HOST}:${PORT}/api/live,/api/vehicles (secret=${SECRET ? 'enabled' : 'INSECURE'})`);
+  console.log(`[live_server] Listening on http://${HOST}:${PORT}/api/live,/api/vehicles,/api/stream (secret=${SECRET ? 'enabled' : 'INSECURE'})`);
 });

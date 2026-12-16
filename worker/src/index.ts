@@ -11,6 +11,8 @@ export interface Env extends AuthEnv {
   LIVE_UPSTREAM_SECRET?: string; // Optional shared header secret for tunnel origin
   LIVE_CACHE_SECONDS?: string;   // Edge cache TTL for /api/live (default 10s)
   LIVE_VEHICLES_UPSTREAM_URL?: string; // Optional Tunnel URL serving Node origin /api/vehicles
+  LIVE_STREAM_UPSTREAM_URL?: string; // Optional SSE endpoint (test-only named tunnel in H5)
+  STREAM_MAX_LIFETIME_SECONDS?: string; // Max SSE relay connection lifetime before re-auth (default 3600)
 }
 
 const TILE_RE = /^\/tiles\/(\d+)\/(-?\d+)\/(-?\d+)\.(jxl|webp|auto)$/;
@@ -536,6 +538,90 @@ async function handleVehiclesRoute(request: Request, env: Env): Promise<Response
   });
 }
 
+function streamError(status: number, code: string, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify({ ok: false, error: code }), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'private, no-store',
+      ...extraHeaders,
+    },
+  });
+}
+
+async function handleStreamRoute(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'GET') return streamError(405, 'METHOD_NOT_ALLOWED', { Allow: 'GET' });
+  const upstreamUrl = (env.LIVE_STREAM_UPSTREAM_URL || '').trim();
+  if (!upstreamUrl) return streamError(404, 'STREAM_DISABLED');
+  const headers: Record<string, string> = { Accept: 'text/event-stream' };
+  if (env.LIVE_UPSTREAM_SECRET) headers['X-Live-Secret'] = env.LIVE_UPSTREAM_SECRET;
+  let upRes: Response;
+  try {
+    upRes = await fetch(upstreamUrl, { method: 'GET', headers, redirect: 'manual' });
+  } catch {
+    return streamError(502, 'STREAM_UPSTREAM_ERROR');
+  }
+  if (upRes.redirected || (upRes.status >= 300 && upRes.status < 400)) {
+    await cancelBody(upRes);
+    return streamError(502, 'STREAM_UPSTREAM_REDIRECT');
+  }
+  if (!upRes.ok || !upRes.body) {
+    await cancelBody(upRes);
+    return streamError(502, 'STREAM_UPSTREAM_ERROR');
+  }
+  const ctype = String(upRes.headers.get('content-type') || '');
+  if (!ctype.includes('text/event-stream')) {
+    await cancelBody(upRes);
+    return streamError(502, 'STREAM_INVALID_CONTENT_TYPE');
+  }
+  // Relay with bounded session lifetime: clients reconnect and re-authenticate; never
+  // extend a connection beyond the configured auth/session horizon.
+  const configuredMax = Number(env.STREAM_MAX_LIFETIME_SECONDS || env.SESSION_TTL_SECONDS || 3600);
+  const maxMs = Math.max(1, Number.isFinite(configuredMax) ? configuredMax : 3600) * 1000;
+  const reader = upRes.body.getReader();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+  const clear = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      timer = setTimeout(() => {
+        if (closed) return;
+        closed = true;
+        timer = null;
+        try { controller.close(); } catch { /* ignore */ }
+        try { reader.cancel('stream_max_lifetime').catch(() => {}); } catch { /* ignore */ }
+      }, maxMs);
+    },
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          clear();
+          if (!closed) { closed = true; try { controller.close(); } catch { /* ignore */ } }
+          return;
+        }
+        if (!closed && value) controller.enqueue(value);
+      } catch (err) {
+        clear();
+        if (!closed) { closed = true; try { controller.error(err); } catch { /* ignore */ } }
+      }
+    },
+    async cancel(reason) {
+      clear();
+      closed = true;
+      try { await reader.cancel(reason); } catch { /* ignore */ }
+    },
+  });
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'private, no-store, no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+    },
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -550,6 +636,10 @@ export default {
 
     const denied = await requireAuth(request, env);
     if (denied) return denied;
+
+    if (url.pathname === '/api/stream') {
+      return handleStreamRoute(request, env);
+    }
 
     if (url.pathname === '/sites' || url.pathname.startsWith('/sites/')) {
       return handleCompanySites(request, env, url);

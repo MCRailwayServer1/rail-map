@@ -35,6 +35,8 @@ import {
   evaluateVehicleEstimateComparison,
   normalizeRouteId,
 } from './routing/vehicle-sync.js?v=1';
+import { HybridTrainEngine } from './routing/hybrid-train.js?v=1';
+import { HybridStreamTransport, parseTrainMode } from './routing/hybrid-transport.js?v=1';
 import {
   prepareLiveSchedules,
   getRouteTiming as getRouteTimingCore,
@@ -177,6 +179,16 @@ let liveFreshTimer = 0;
 // Phase 5 real vehicle coordinates state (independent of /api/live and network.json)
 // Display labels from vehicle-sync.js: 実座標 / 実座標（一部欠損） / 推定 / 取得停止
 const vehicleState = new VehicleSyncState();
+let trainMode = 'legacy'; // legacy(default Phase6) | estimate | measured | hybrid (?trainMode=...)
+let hybridEngine = null;
+let hybridTransport = null;
+let hybridLastSummary = null;
+let hybridLastIngest = null;
+let hybridTransportState = null;
+let hybridTransportStatus = null;
+let hybridTransportError = null;
+let hybridDiagEnabled = false;
+let hybridVisibility = { generation: null, validUntilPerf: Infinity };
 let vehiclePoller = null;
 let activeRenderSource = 'none';
 let activeRenderSourceStatus = 'none';
@@ -1098,7 +1110,7 @@ function computeLiveTrains(nowPerf = performance.now(), opts = {}) {
     const uidInfos = assignFrameTrainUids(rid, liveSnapshot.serverTime, activeDeps);
 
     for (let di = 0; di < activeDeps.length; di++) {
-      const { dev, elapsed } = activeDeps[di];
+      const { rel, dev, elapsed } = activeDeps[di];
       const { uid, ambiguous: uidAmbiguous, uidSource } = uidInfos[di];
 
       let rawCenterDist = 0;
@@ -1237,6 +1249,10 @@ function computeLiveTrains(nowPerf = performance.now(), opts = {}) {
         stopArrOff,
         stopDepOff,
         dev,
+        rel,
+        dwell0,
+        totalDur,
+        routeLive: rLive,
       });
     }
   }
@@ -1310,6 +1326,38 @@ function computeLiveTrains(nowPerf = performance.now(), opts = {}) {
       nextStopName: synced.nextStopName,
       etaSec: synced.etaSec,
       devSec: Math.round(s.dev / 1000),
+      // Non-UI metadata for Phase 7 hybrid predictions/diagnostics (does not change existing rendering).
+      runId: s.runId,
+      standaloneStopIdx: s.standaloneStopIdx,
+      rawDist: s.rawDist,
+      renderedDist: s.renderedDist,
+      track: s.track,
+      rawState: s.rawState,
+      durs: s.durs,
+      dwells: s.dwells,
+      nHops: s.nHops,
+      hopProfiles: s.hopProfiles,
+      relay: s.rel,
+      dev: s.dev,
+      useNetwork: s.useNetwork,
+      baselineDescriptor: {
+        routeId: s.routeId,
+        rt,
+        routeLive: s.routeLive,
+        track: s.track,
+        useNetwork: s.useNetwork,
+        durs: s.durs,
+        dwells: s.dwells,
+        nHops: s.nHops,
+        dwell0: s.dwell0,
+        totalDur: s.totalDur,
+        rel: s.rel,
+        dev: s.dev,
+        serverTimeMs: liveSnapshot.serverTime,
+        hopProfiles: s.hopProfiles,
+        carsN: s.carsN,
+        carLen: s.carLen,
+      },
     });
   }
 
@@ -1323,6 +1371,191 @@ function computeLiveTrains(nowPerf = performance.now(), opts = {}) {
 
   if (!skipSmoother) trainVisualSmoother.endFrame();
   return out;
+}
+
+function getLiveUpstreamNowMs(nowPerf = performance.now()) {
+  if (!liveSnapshot?.ok || !Number.isFinite(liveBaseOffsetMs)) return null;
+  return liveSnapshot.serverTime + liveBaseOffsetMs + Math.max(0, nowPerf - liveFetchedPerf);
+}
+
+function materializeHybridTrain(model, track) {
+  const desc = track.baselineDescriptor || model.baselineDescriptor || null;
+  const trackData = desc?.track || model.track || null;
+  const runId = track.runId;
+  const sRender = track.renderState?.s ?? track.s;
+  let sampled = null;
+  if (trackData && trackData.runs?.[runId]) {
+    sampled = sampleTrainOnNetworkTrack(trackData, runId, sRender, model.cars, model.carLen);
+  }
+  if (!sampled) return model; // safe fallback to baseline estimate if geometry cannot be resolved
+  const rawState = {
+    ...(model.rawState || {}),
+    ...(track.rawState || {}),
+    rawCenterDist: sRender,
+    stopped: track.stopped,
+    speedKmh: Math.max(0, Math.round(track.v * 3.6)),
+  };
+  let synced = rawState;
+  if (desc?.rt && desc.track) {
+    synced = deriveTrainStateAtDist(desc.rt, sRender, rawState, desc.durs, desc.dwells, desc.nHops, {
+      track: desc.track, runId, hopProfiles: desc.hopProfiles,
+    });
+  }
+  return {
+    ...model,
+    source: 'estimate',
+    hybrid: true,
+    hybridStatus: track.status,
+    hybridCorrected: track.status === 'observation_corrected',
+    hybridObservationAgeMs: track.observationAgeMs,
+    speedKmh: Math.max(0, Math.round(track.v * 3.6)),
+    stopped: Boolean(track.stopped),
+    phase: track.stopped ? 'stopped' : (synced?.phase || track.phase || 'cruise'),
+    curStopIdx: synced?.curStopIdx ?? model.curStopIdx,
+    hopFrac: synced?.hopFrac ?? model.hopFrac,
+    telemetryEstimated: true,
+    atStopName: synced?.atStopName || track.rawState?.atStopName || model.atStopName || '',
+    nextStopName: synced?.nextStopName || track.rawState?.nextStopName || model.nextStopName || '',
+    etaSec: synced?.etaSec ?? model.etaSec ?? null,
+    rawDist: track.s,
+    renderedDist: sRender,
+    x: sampled.headPos.x, y: sampled.headPos.y, z: sampled.headPos.z, angle: sampled.headPos.angle,
+    carSegs: sampled.carSegs.map((seg, ci) => ({ ...seg, index: ci })),
+  };
+}
+
+function computeHybridTrains(nowPerf = performance.now()) {
+  if (!hybridEngine) return [];
+  if (!liveSnapshot?.ok || !isLiveFresh(nowPerf)) return [];
+  if (networkLoadState !== 'ready' && networkLoadState !== 'unavailable_legacy') return [];
+  const baseline = computeLiveTrains(nowPerf, { skipSmoother: true, skipFollow: true });
+  const upstreamNowMs = getLiveUpstreamNowMs(nowPerf);
+  if (!Number.isFinite(upstreamNowMs)) return baseline;
+  const prediction = hybridEngine.predict(nowPerf, { upstreamNowMs });
+  hybridLastSummary = prediction.summary;
+  const correctedByUid = new Map();
+  for (const tr of prediction.tracks) {
+    if (tr.baselineUid && !correctedByUid.has(tr.baselineUid)) correctedByUid.set(tr.baselineUid, tr);
+  }
+  return baseline.map((model) => {
+    const tr = correctedByUid.get(model.uid);
+    return tr ? materializeHybridTrain(model, tr) : model;
+  });
+}
+
+function handleHybridLive(data, meta = {}) {
+  if (!data || typeof data !== 'object') return;
+  const nowPerf = performance.now();
+  const clientNowMs = Date.now();
+  const rttMs = Number.isFinite(meta.rttMs) ? Math.max(0, meta.rttMs) : 0;
+  const serverNowHeaderMs = Number.isFinite(meta.serverNowHeaderMs) ? meta.serverNowHeaderMs : 0;
+  applyLiveSnapshotData(data, { clientNowMs, serverNowHeaderMs, rttMs, nowPerf });
+}
+
+function handleHybridVehicles(snapshot, meta = {}) {
+  if (!hybridEngine) return;
+  const nowPerf = performance.now();
+  let ageUpperMs;
+  if (meta.source === 'sse') {
+    const eventAge = Number(meta.ageUpperMs);
+    const allowance = Number(meta.deliveryAllowanceMs);
+    // SSE must provide an explicit conservative delivery allowance; otherwise fail closed.
+    ageUpperMs = Number.isFinite(eventAge) && Number.isFinite(allowance) && allowance >= 0
+      ? eventAge + allowance : Infinity;
+  } else {
+    const ageHeader = Number(meta.ageHeaderMs);
+    const rtt = Number(meta.rttMs);
+    ageUpperMs = Number.isFinite(ageHeader) && Number.isFinite(rtt)
+      ? ageHeader + Math.max(0, rtt) : NaN;
+  }
+  const capturedAt = snapshot?.capturedAt;
+  let baselineAtObservation = [];
+  if (Number.isSafeInteger(capturedAt)) {
+    try {
+      baselineAtObservation = computeLiveTrains(nowPerf, {
+        serverTimeMs: capturedAt, skipSmoother: true, skipFollow: true,
+      });
+    } catch { baselineAtObservation = []; }
+  }
+  let visibility = null;
+  if (meta.visibility && typeof meta.visibility === 'object') {
+    const v = meta.visibility;
+    let validUntilPerf = hybridVisibility.validUntilPerf;
+    if (Number.isFinite(v.validUntilMs)) {
+      const emittedAt = Number.isFinite(meta.emittedAtMs) ? meta.emittedAtMs : Date.now();
+      const remaining = Math.max(0, v.validUntilMs - emittedAt);
+      validUntilPerf = nowPerf + remaining;
+    }
+    visibility = { generation: v.generation ?? hybridVisibility.generation, validUntilPerf };
+    hybridVisibility = visibility;
+  }
+  const result = hybridEngine.ingestSnapshot(snapshot, {
+    nowPerf,
+    ageUpperMs,
+    baselineAtObservation,
+    visibility: visibility || undefined,
+    routeTracks: undefined,
+  });
+  hybridLastIngest = result;
+  if (!result.accepted) return;
+  const renderNow = performance.now();
+  liveTrainsCache = getRenderableTrains(renderNow);
+  updateLiveBadge(renderNow, liveTrainsCache);
+  scheduleRender();
+  ensureLiveAnimLoop();
+}
+
+function initHybridMode() {
+  if (hybridEngine) return;
+  hybridEngine = new HybridTrainEngine({
+    routeTrackProvider: (rid) => routeById.get(rid)?._netTrack || null,
+    nowPerf: () => performance.now(),
+  });
+  hybridTransport = new HybridStreamTransport({
+    urls: { stream: '/api/stream', live: '/api/live', vehicles: '/api/vehicles' },
+    fetchImpl: (url, init) => fetch(url, init),
+    onEvent: (ev) => {
+      if (!ev) return;
+      if (ev.type === 'status') {
+        hybridTransportStatus = ev.data || null;
+      } else if (ev.type === 'error') {
+        hybridTransportError = ev.data || { code: 'STREAM_ERROR' };
+      } else if (ev.type === 'invalidate') {
+        hybridEngine?.invalidateVisibility(ev.data?.reason || 'server_invalidate');
+        hybridLastSummary = { confirmed: 0, corrected: 0, lost: 0, expired: 0, excluded: 0 };
+        const nowPerf = performance.now();
+        liveTrainsCache = getRenderableTrains(nowPerf);
+        updateLiveBadge(nowPerf, liveTrainsCache);
+        scheduleRender();
+      }
+    },
+    onLive: (data, meta) => handleHybridLive(data, meta),
+    onVehicles: (snapshot, meta) => handleHybridVehicles(snapshot, meta),
+    onAuthExpired: () => {
+      hybridEngine?.markAuthExpired('stream_auth_expired');
+      if (typeof location !== 'undefined') location.href = '/auth/login';
+    },
+    onError: (info) => { hybridTransportError = info; },
+    onStateChange: (state) => { hybridTransportState = state; },
+  });
+  document.addEventListener('visibilitychange', () => {
+    hybridTransport?.setActive(!document.hidden);
+  });
+  if (hybridDiagEnabled) {
+    window.__railMapHybridState = () => ({
+      trainMode,
+      engine: hybridEngine?.getMetrics() || null,
+      lastSummary: hybridLastSummary,
+      lastIngest: hybridLastIngest,
+      transport: hybridTransport?.state || null,
+      transportStatus: hybridTransportStatus,
+      transportError: hybridTransportError,
+      visibility: hybridVisibility,
+      networkLoadState,
+      liveFresh: isLiveFresh(performance.now()),
+    });
+  }
+  hybridTransport.start(true);
 }
 
 function enrichVehicleTrain(v) {
@@ -1342,6 +1575,27 @@ function enrichVehicleTrain(v) {
 }
 
 function currentSourceInfo(nowPerf = performance.now()) {
+  if (trainMode === 'hybrid') {
+    if (!liveSnapshot?.ok) return { source: 'none', status: 'no_live', badgeLabel: VEHICLE_BADGE_LABELS.none, partial: false };
+    if (!isLiveFresh(nowPerf)) return { source: 'none', status: 'live_stale', badgeLabel: VEHICLE_BADGE_LABELS.none, partial: false };
+    const s = hybridLastSummary || {};
+    if ((s.lost || 0) > 0 && !(s.corrected > 0)) {
+      return { source: 'estimate', status: 'hybrid_observation_lost', badgeLabel: '推定（観測途絶）', partial: false };
+    }
+    if ((s.lost || 0) > 0) {
+      return { source: 'estimate', status: 'hybrid_observation_lost', badgeLabel: '観測補正済み推定／一部観測途絶', partial: false };
+    }
+    if ((s.corrected || 0) > 0) {
+      return { source: 'estimate', status: 'hybrid_observation_corrected', badgeLabel: '観測補正済み推定', partial: false };
+    }
+    return { source: 'estimate', status: 'hybrid_estimate', badgeLabel: VEHICLE_BADGE_LABELS.estimate, partial: false };
+  }
+  if (trainMode === 'estimate') {
+    const liveAvailable = Boolean(liveSnapshot?.ok);
+    const liveFresh = isLiveFresh(nowPerf);
+    if (liveAvailable && liveFresh) return { source: 'estimate', status: 'estimate', badgeLabel: VEHICLE_BADGE_LABELS.estimate, partial: false };
+    return { source: 'none', status: liveAvailable ? 'live_stale' : 'no_live', badgeLabel: VEHICLE_BADGE_LABELS.none, partial: false };
+  }
   return vehicleState.getSource(nowPerf, {
     liveAvailable: Boolean(liveSnapshot?.ok),
     liveFresh: isLiveFresh(nowPerf),
@@ -1391,7 +1645,7 @@ function getRenderableTrains(nowPerf = performance.now()) {
   if (info.source === 'vehicle') {
     trains = vehicleState.getRenderableVehicles(nowPerf).map(enrichVehicleTrain);
   } else if (info.source === 'estimate') {
-    trains = computeLiveTrains(nowPerf);
+    trains = trainMode === 'hybrid' ? computeHybridTrains(nowPerf) : computeLiveTrains(nowPerf);
   } else {
     trains = [];
   }
@@ -1449,19 +1703,13 @@ function getStationLiveArrivals(stationId, limit = 6) {
   return hits.slice(0, limit);
 }
 
-async function pollLiveMtr() {
-  if (document.hidden) return;
-  try {
-    const hadTimings = Boolean(liveSnapshot?.timings);
-    const reqStartMs = Date.now();
-    const res = await fetch('/api/live', { cache: 'no-store' });
-    if (res.status === 401 || !res.ok) return;
-    const reqEndMs = Date.now();
-    const serverNowHeaderMs = Number(res.headers.get('X-Server-Time') || 0);
-    const data = await res.json();
-    const nowPerf = performance.now();
-
-    const anchor = computeLiveSnapshotAnchor(
+function applyLiveSnapshotData(data, timing = {}) {
+  const nowPerf = Number.isFinite(timing.nowPerf) ? timing.nowPerf : performance.now();
+  const reqEndMs = Number.isFinite(timing.clientNowMs) ? timing.clientNowMs : Date.now();
+  const serverNowHeaderMs = Number.isFinite(timing.serverNowHeaderMs) ? timing.serverNowHeaderMs : 0;
+  const rttMs = Number.isFinite(timing.rttMs) ? Math.max(0, timing.rttMs) : 0;
+  const hadTimings = Boolean(liveSnapshot?.timings);
+  const anchor = computeLiveSnapshotAnchor(
       data,
       liveSnapshot,
       { baseOffsetMs: liveBaseOffsetMs, fetchedPerf: liveFetchedPerf, serverTime: liveAnchorServerTime },
@@ -1469,48 +1717,65 @@ async function pollLiveMtr() {
         nowPerf,
         clientNowMs: reqEndMs,
         serverNowHeaderMs,
-        rttMs: Math.max(0, reqEndMs - reqStartMs),
+        rttMs,
         liveStaleMs: LIVE_STALE_MS,
       }
     );
-    if (anchor.action === 'ignore') return;
-    if (anchor.action === 'replace') {
-      liveSnapshot = data;
-      liveFetchedPerf = anchor.fetchedPerf;
-      liveBaseOffsetMs = anchor.baseOffsetMs;
-      liveAnchorServerTime = anchor.serverTime;
-      precomputeLiveSchedule(data);
-    }
+  if (anchor.action === 'ignore') return;
+  if (anchor.action === 'replace') {
+    liveSnapshot = data;
+    liveFetchedPerf = anchor.fetchedPerf;
+    liveBaseOffsetMs = anchor.baseOffsetMs;
+    liveAnchorServerTime = anchor.serverTime;
+    precomputeLiveSchedule(data);
+  }
 
-    const fresh = isLiveFresh(nowPerf);
-    if (!fresh) {
-      trainVisualSmoother.clear();
-      liveTrainsCache = [];
-    }
-    ctx.font = 'bold 11px system-ui, sans-serif';
-    livePlayersCache = fresh
-      ? (data.players || []).map((p) => ({
-          ...p,
-          labelW: Math.ceil(ctx.measureText(p.name || 'Player').width) + 12,
-        }))
-      : [];
+  const fresh = isLiveFresh(nowPerf);
+  if (!fresh) {
+    trainVisualSmoother.clear();
+    liveTrainsCache = [];
+  }
+  ctx.font = 'bold 11px system-ui, sans-serif';
+  livePlayersCache = fresh
+    ? (data.players || []).map((p) => ({
+        ...p,
+        labelW: Math.ceil(ctx.measureText(p.name || 'Player').width) + 12,
+      }))
+    : [];
 
-    liveMarkedStale = Boolean(data.ok) && !fresh;
-    const renderNow = performance.now();
-    liveTrainsCache = getRenderableTrains(renderNow);
-    updateLiveBadge(renderNow, liveTrainsCache);
-    if (!hadTimings && data.timings) {
-      renderRouteList();
-    }
-    syncMeasureLiveToggleUi();
-    if (!hadTimings && fresh && measureFromKey && measureToKey && !sidePanel.classList.contains('hidden') && !tabMeasure.classList.contains('hidden')) {
-      recalcMeasure({ fit: false });
-    }
-    if (selectedStation && !sidePanel.classList.contains('hidden') && !tabInfo.classList.contains('hidden')) {
-      renderStationInfo(selectedStation);
-    }
-    scheduleRender();
-    ensureLiveAnimLoop();
+  liveMarkedStale = Boolean(data.ok) && !fresh;
+  const renderNow = performance.now();
+  liveTrainsCache = getRenderableTrains(renderNow);
+  updateLiveBadge(renderNow, liveTrainsCache);
+  if (!hadTimings && data.timings) {
+    renderRouteList();
+  }
+  syncMeasureLiveToggleUi();
+  if (!hadTimings && fresh && measureFromKey && measureToKey && !sidePanel.classList.contains('hidden') && !tabMeasure.classList.contains('hidden')) {
+    recalcMeasure({ fit: false });
+  }
+  if (selectedStation && !sidePanel.classList.contains('hidden') && !tabInfo.classList.contains('hidden')) {
+    renderStationInfo(selectedStation);
+  }
+  scheduleRender();
+  ensureLiveAnimLoop();
+}
+
+async function pollLiveMtr() {
+  if (document.hidden) return;
+  try {
+    const reqStartMs = Date.now();
+    const res = await fetch('/api/live', { cache: 'no-store' });
+    if (res.status === 401 || !res.ok) return;
+    const reqEndMs = Date.now();
+    const serverNowHeaderMs = Number(res.headers.get('X-Server-Time') || 0);
+    const data = await res.json();
+    applyLiveSnapshotData(data, {
+      clientNowMs: reqEndMs,
+      serverNowHeaderMs,
+      rttMs: Math.max(0, reqEndMs - reqStartMs),
+      nowPerf: performance.now(),
+    });
   } catch {
     // Offline or no live upstream — silently keep static map working
   }
@@ -3083,6 +3348,10 @@ function trainSourceBadgeText(tr) {
   if (tr.source === 'vehicle') {
     return tr.partial ? VEHICLE_BADGE_LABELS.vehiclePartial : VEHICLE_BADGE_LABELS.vehicle;
   }
+  if (tr.hybrid) {
+    if (tr.hybridStatus === 'observation_lost') return '推定（観測途絶）';
+    return tr.hybridCorrected ? '観測補正済み推定' : '推定';
+  }
   return VEHICLE_BADGE_LABELS.estimate;
 }
 
@@ -4608,7 +4877,7 @@ function updateFollowBanner(tr) {
   const statePart = tr.source === 'vehicle'
     ? (tr.stopped ? '停止中' : `実測 ${formatActualSpeed(tr.speedKmh)}km/h`)
     : (tr.stopped ? `${tr.atStopName || ''}停車中` : `${tr.speedKmh}km/h`);
-  const srcPart = tr.source === 'vehicle' ? trainSourceBadgeText(tr) : VEHICLE_BADGE_LABELS.estimate;
+  const srcPart = tr.source === 'vehicle' ? trainSourceBadgeText(tr) : (tr.hybrid ? trainSourceBadgeText(tr) : VEHICLE_BADGE_LABELS.estimate);
   const detail = [destPart, statePart, srcPart].filter(Boolean).join('・');
   const txt = `追尾中: 🚆 ${tr.name}${detail ? `（${detail}）` : ''}`;
   if (txt !== _lastFollowBannerSig) {
@@ -5785,18 +6054,26 @@ async function bootstrap() {
 
   hudCoords.textContent = `準備完了 | MTR駅:${mtrStations.length} Create駅:${createStations.length} 路線:${overlay.routes.length} | 駅クリックで詳細・乗換案内`;
 
-  // Start non-blocking Network topology load, LIVE polling and independent vehicle polling in parallel
+  // Start non-blocking Network topology load and the selected train data mode.
+  let parsedMode = null;
   try {
-    const diagParam = new URLSearchParams(location.search).get('vehicleDiag');
-    if (diagParam === '1') {
+    const params = new URLSearchParams(location.search);
+    parsedMode = parseTrainMode(location.search);
+    if (parsedMode) trainMode = parsedMode;
+    if (params.get('vehicleDiag') === '1') {
       vehicleDiagEnabled = true;
       initVehicleDiagnostics();
     }
+    if (params.get('hybridDiag') === '1') hybridDiagEnabled = true;
   } catch { /* ignore */ }
   loadNetworkTracksAsync();
-  pollLiveMtr();
-  setInterval(pollLiveMtr, 15_000);
-  startVehiclePolling();
+  if (trainMode === 'hybrid') {
+    initHybridMode();
+  } else {
+    pollLiveMtr();
+    setInterval(pollLiveMtr, 15_000);
+    if (trainMode !== 'estimate') startVehiclePolling();
+  }
   ensureLiveAnimLoop();
 }
 
