@@ -45,7 +45,7 @@ Minecraft / MTR / TSC
 | `LIVE_VEHICLES_MAX_AGE_MS` | `2000` | 表示可能な最大スナップショット年齢（ms）。超過時は 503 `VEHICLES_STALE`。2000 ms 上限を緩和できず、小さい値へのみ変更可能 |
 | `LIVE_VEHICLES_VISIBILITY` | `public` | 公開範囲。`public`: MTR 標準 Map API の検証済み公開路線のみ配信。`all`: 上流対象車両を全配信。それ以外は 503 `VEHICLES_CONFIG_ERROR`（`all` へフォールバックしない）。origin 再起動で反映 |
 | `LIVE_VEHICLES_VISIBILITY_TTL_MS` | `60000` | 公開判定メタデータの TTL（ms、60000 が上限）。単調時計で判定し、期限切れ時は再取得成功まで公開データを返さない。車両取得完了・キャッシュ公開・各応答確定時にも妥当性を再検証する |
-| `MTR_API_URL` | 未設定 | `public` モードの公開判定に使う MTR 標準 Map API の基底 URL。`/api/live` とは独立して直接 HTTP 取得（Podman exec 不使用） |
+| `MTR_API_URL` | 未設定 | `public` モードの公開判定および `/api/live` に使う MTR 標準 Map API の基底 URL。直接 HTTP 取得（Podman exec 不使用）。恒久運用では MTR 標準 API をホストのループバック限定で公開（例: `PublishPort=127.0.0.1:8888:8888`）し `http://127.0.0.1:8888` へ直接接続する。追加の常駐プロキシは置かない |
 | `LIVE_VEHICLES_MAX_BYTES` | `4194304` | 最大 JSON サイズ（4 MiB、ストリーム実測と Content-Length の両方で検査） |
 | `LIVE_UPSTREAM_SECRET` | 必須 | `/api/live` と共有する中継シークレット（`X-Live-Secret`） |
 | `LIVE_HOST` / `LIVE_PORT` | `127.0.0.1` / `8789` | 待ち受け（既存設定） |

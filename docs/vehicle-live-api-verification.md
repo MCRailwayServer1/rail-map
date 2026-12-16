@@ -220,3 +220,12 @@ node --expose-gc generator/bench_vehicles.mjs
 - `mcww` で online 0 を確認し停止→起動: 停止中は 503（snapshot なし）、起動後は初回 503 `VEHICLES_VISIBILITY_UNAVAILABLE` → 200、sessionId 変化・sequence 4264→2・66 台・契約検証成功。既存 `/api/live` は 200 `ok=true` routes 47 を維持。
 - 一時 origin の実測参考値: RSS 65,908→80,160 kB、CPU 150ms/100.7s（wall）、通常応答 median 6.2ms / p95 17.4ms / max 18.9ms（20 回連続、プロキシ遅延なし）、キャッシュヒット 1.9ms、応答 58,148〜59,684 bytes（並行最大 71,115 bytes）。一時プロセスはすべて停止。
 - 合成試験と区別: unknown route 除外は既存合成テスト、メタデータ失敗/遅延は一時プロキシ注入、TTL 失効は一時 origin の 1000ms 設定。詳細は [phase6-integration-verification.md](./phase6-integration-verification.md) 7 章。
+
+## 11. MTR 標準 API ループバック公開・Node origin 直接接続試験（2026-12-16 14:25〜14:45 JST）
+
+- 恒久構成として Quadlet に `PublishPort=127.0.0.1:8888:8888` を追加（追加前バックアップ `~/minecraft/phase6-20261216/backup-pre-mtr8888/`、変更前 SHA `3106ee45...`、変更後 `247ac091...`）。`mcww -s rail stop/start` と `daemon-reload` で適用。MTR 側の設定変更は不要。待受はホスト IPv4 ループバック `127.0.0.1:8888` のみで、IPv6・非ループバック待受なし。既存 25565/25575/8890/8789 と既存 Node origin は不変。
+- 一時 Node origin（既存 8789 と分離、別ループバックポート、一時プロキシなし）で `MTR_API_URL=http://127.0.0.1:8888`、`MTR_UTILITIES_API_URL=http://127.0.0.1:8890`、`LIVE_VEHICLES_VISIBILITY=public` を設定し検証。
+- 実 MTR 標準 API 直接取得: routes 80（hidden true 6 / false 74 / 欠損 0）、stations 72、departures 50 entries、clients 0、応答約 73〜95ms・64,401 bytes。
+- `/api/vehicles`: 実 MOD raw 88 台（公開 77 / hidden 2 / null route 9）から Node origin は 200・77 台・partial false・age 48ms・66,332 bytes、両 validator 成功、全 routeId 公開 allowlist 一致、非公開・unknown・null・不正形式 0、トークン/シークレット/非公開 ID・名称漏洩 0。キャッシュ内 2 連続は同一 sequence/capturedAt・age 115→117ms・8.9→2.4ms。10 サンプル性能 median 6.07ms / p95 11.68ms、age median 124ms、66,355〜67,738 bytes。
+- 新コード `/api/live`: 200・ok true・source mtr4・36,658 bytes・players 0（生クライアント 0 と一致）。serverTime は raw `cachedResponseTime` と差分 0ms、公開 routes/timings 47、activeTrainHint 85 が独立計算と一致。同一 serverTime で raw departures と比較し 47 路線・595 trip の rel 集合一致、raw 163 グループ→175 グループ、deviation 変化 12 trip・分割 12 路線を確認し到着補正が実データに適用。arrivals 32 件の routeId は全件文字列として取得・hex 変換一致。8 サンプル/約 2.4 秒で serverTime 1 種・fetchedAt 2 種（2 秒キャッシュ 1 回更新）、応答 median 1.62ms（更新時 82.86ms）。漏洩なし。
+- 既存 Node origin `/api/live` は 200・ok true・routes 47・players 0 を維持。一時 Node origin は停止済み、8888 ループバック公開設定は維持し、サーバーは `mcww` 通常運用へ復帰。コード修正なし、`npm test` 100/100・typecheck 成功。詳細は [phase6-integration-verification.md](./phase6-integration-verification.md) 8 章。

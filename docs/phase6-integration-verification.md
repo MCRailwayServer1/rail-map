@@ -463,3 +463,57 @@
 - 実機で確認: 実 MOD API からの実車両取得、実 MTR メタデータの公開判定、実データの hidden/null 除外、実機停止/起動時の接続断・復帰・session 変更、既存 `/api/live`、実測の RSS/CPU/応答時間/サイズ、秘密非漏洩。
 - 合成・一時プロキシで確認: unknown route の除外（既存自動テスト）、メタデータ取得失敗の注入、並行取得の遅延注入、短縮 TTL による失効再現。本番 Minecraft に負荷・障害は発生させていません。
 - 未検証（保留継続）: 本番 Node origin の設定変更・再起動、Cloudflare Tunnel / Worker 経由の `/api/vehicles` 実通信、実ブラウザ 2D/3D、`LIVE_VEHICLES_VISIBILITY=all`、本番負荷試験・長時間稼働、main マージ・正式リリース。自動停止設定は未変更で、サーバーは `mcww` 通常運用（online 0、新世代の timer 観測待ち）のままです。
+
+---
+
+## 8. 実機 MTR 標準 API ループバック公開・Node origin 直接接続試験（2026-12-16 14:25〜14:45 JST）
+
+### 8.1 事前確認・恒久構成
+
+- 目的: 恒久運用で MTR 標準 API をホストのループバック限定で公開し、Node origin から直接 HTTP 接続する。追加の常駐プロキシは設置しない。
+- ホスト `8888` は未使用（変更前の `ss` で待受なし）。
+- コンテナ `minecraft-rail` の MTR 標準 API は `config/mtr.json` の `server.webserverPort=8888` で有効、コンテナ内で `0.0.0.0:8888`（`/proc/net/tcp6` で全アドレス待受）として起動し、コンテナ内 loopback から 200 を確認。MTR 側の設定変更は不要だった。
+- 変更前に現行 Quadlet を追加バックアップ: `~/minecraft/phase6-20261216/backup-pre-mtr8888/minecraft-rail.container`（SHA-256 `3106ee451b12408a2482ed2488f36e5fc2d8ab83f871312d7a96f6de0b19b3fb`、`SHA256SUMS` と復元手順 `README.md` 付き）。旧 v0.2.1 導入時の `backup/` は上書きせず、`sha256sum -c` で不変を確認。
+- 変更前 `mcww -s rail status --json`: runtime running, online 0。`mcww -s rail stop` で停止し inactive を確認後、Quadlet に `PublishPort=127.0.0.1:8888:8888` を 1 行追加。`systemctl --user daemon-reload` 後、`mcww -s rail start`（14:40:46→14:41:55 running、`Done (4.084s)`）で起動した。
+- 変更後の Quadlet SHA-256: `247ac091559805f3cda76931bd2e1535c0c07a261c6fbad1252a152cbb76f304`。既存の `EnvironmentFile`・8890/25575/25565・`Pull=never`・bind mount・ネットワーク設定は不変。
+
+### 8.2 待受・既存機能・メタデータ直接取得確認
+
+- 待受: `127.0.0.1:8888`（IPv4 ループバックのみ）。IPv6 の `::1:8888` や `[::]:8888`、ホストの非ループバック IP（`192.168.0.72:8888`）への待受・接続なし。`ss -ltn` / `ss -ltn6` と実接続で確認。
+- 既存ポート: `*:25565`（Minecraft）、`127.0.0.1:25575`（RCON）、`127.0.0.1:8888`（MTR 標準 API）、`127.0.0.1:8890`（External API）、`127.0.0.1:8789`（既存 Node origin）。
+- External API: `/healthz` 無認証 401 を維持。ログに v0.3.0 External API セッション起動（`0.0.0.0:8890`、コンテナ内）を確認。Minecraft 正常起動・SLP online 0。
+- ホストから MTR 標準 API `GET http://127.0.0.1:8888/mtr/api/map/stations-and-routes` を直接取得し 200・`application/json` を確認。routes 80（`hidden=false` 74、`hidden=true` 6、欠損・その他型 0、不正 ID 0）、stations 72。`/departures` 200（route entries 50、ID は 16 桁 16 進、グループ形状正常）、`/clients` 200（clients 0）。メタデータ取得は約 73〜95ms・64,401 bytes。
+- 既存 Node origin `rail-map-live.service` は未変更・active のまま、認証付き `/api/live` は 200・`ok=true`・`source=mtr4`・routes 47・players 0・シークレット非漏洩を維持。
+
+### 8.3 新 Node origin 直接接続試験（一時プロキシなし）
+
+- rail-map `feature/vehicle-live-api` の一時 `generator/live_server.mjs` を別ループバックポート 33901 で起動（一時シークレットはランダム生成・非記録）。設定: `MTR_API_URL=http://127.0.0.1:8888`、`MTR_UTILITIES_API_URL=http://127.0.0.1:8890`、`LIVE_VEHICLES_VISIBILITY=public`。トークンは既存 0600 ファイルから Node プロセス内で読み込み。**一時プロキシは使用せず**、実 MTR API・実 MOD API へ直接接続した。
+- 認証境界: `/api/vehicles`・`/api/live` の無認証は 403、POST `/api/vehicles` は 405 + `Allow: GET`。
+- `/api/vehicles`（直接取得）:
+  - 実 MOD raw 88 台（公開 77、hidden 2、null route 9、unknown 0、partial false）。Node origin `public` 応答は 200・77 台・`partial=false`・`X-Vehicle-Age-Ms=48`・66,332 bytes・`Content-Type: application/json; charset=utf-8`・`Cache-Control: private, no-store`。
+  - rail-map の Node/ブラウザ両 validator 成功、全 77 台の routeId が公開 allowlist に一致、hidden/unknown/null/不正形式は 0。応答本文・ヘッダーにトークン、テスト用シークレット、非公開路線 ID/固有名称なし。sessionId あり、sequence 699、capturedAt あり。
+  - キャッシュ: キャッシュ TTL 内の連続 2 リクエストは 200・同一 sequence/capturedAt、age 115→117ms、応答 8.9→2.4ms。
+  - 性能（300ms 間隔 10 サンプル・直接）：応答時間 median 6.07ms / p95 11.68ms / max 11.68ms、age median 124ms（25〜236ms）、応答サイズ 66,355〜67,738 bytes、10 件すべて一意 sequence、partial 0、車両数 77〜78。
+- 新コード `/api/live` 実機回帰確認:
+  - 200・`ok=true`・`source=mtr4`・`Cache-Control: private, no-store`・36,658 bytes・`players` 配列 0 件（同時取得の `/clients` 0 件と一致）。
+  - `serverTime` は同時取得の `/departures` `cachedResponseTime` と差分 0ms。routes/timings 47 件、全 route key が公開 allowlist に一致、スキーマ・timings 形状・departures の有限値検証成功。`activeTrainHint=85` はスナップショットから独立計算した稼働中本数 85 と一致。
+  - **発車時刻・到着補正の互換性**: 同一 `serverTime` の raw `/departures` と新 `/api/live` を比較し、公開メタデータの有効時刻 47 路線で rel 集合が全一致（595 件）、raw グループ 163 に対しスナップショット 175 グループ。**deviation が変わった trip 12 件、グループ分割 12 路線**を確認し、`/map/arrivals` による到着補正が実データへ実際に適用されていることを確認した。到着 API 契約も直接確認（arrivals 32 件、routeId は文字列でメタデータ 16 桁 hex へ変換一致、platformId は文字列/null、数値・真偽値フィールド有限）。
+  - **64-bit ID**: `/departures` の routeId は全件 16 桁 hex 文字列、`/arrivals` の routeId は `fetchMtrJson` の長整数保持で全件文字列として取得でき、10 進→16 桁 hex 変換がメタデータと一致。route/platform の数値精度欠落なし。極端な 53bit 超値の実サンプル有無は限定され、既存の合成試験でカバー。
+  - **プレイヤー情報**: 同時刻の実クライアントは 0 人で `/api/live.players` は空配列として一致（非空プレイヤー変換は今回実データで未確認、既存の自動テスト範囲）。
+  - キャッシュ・性能: 300ms 間隔 8 サンプル（約 2.4 秒）で `serverTime` 1 種、`fetchedAt` 2 種（`LIVE_SERVER_CACHE_MS=2000` の 1 回更新）、応答時間 median 1.62ms（初回更新時 p95 82.86ms）、36,658 bytes、`activeTrainHint` 正値。異常・非公開漏洩なし。
+- 一時 Node origin の参考リソース: RSS 66,280→93,748 kB（+27,468 kB）、CPU 250ms / wall 6.46 秒。
+- 既存 Node origin: 試験中も変更なく active、認証付き `/api/live` 200・routes 47・players 0、シークレット非漏洩。既存プロセス PID 603498 のまま。
+- 終了処理: 一時 Node origin を停止し、一時ポート閉塞を確認。8888 のループバック公開設定は合格のため維持。サーバーは `mcww` で稼働中（online 0、新世代の timer 観測待ち・`idle_in_progress`）で、自動停止設定は未変更。v0.3.0・External API 設定・トークンファイル・既存バックアップは維持。検証結果 JSON は `~/minecraft/phase6-20261216/results/node-origin-direct-mtr-integration.json`（秘密・生座標なし）。
+
+### 8.4 回帰・変更なし確認
+
+- コード修正は不要だった。`npm test` 100/100 pass、`npm run typecheck` 成功、`node --check`（`app.js`・`vehicle-sync.js`）成功。
+- 既存 Node origin 更新、Tunnel/Worker 設定変更・デプロイ、自動停止設定変更、本番負荷試験、all モード、main マージ・タグ・正式リリースは未実施（保留継続）。
+
+### 8.5 今回追加設定のロールバック手順
+
+異常時は今回追加した 8888 行のみ戻す。v0.3.0 と External API 設定は維持する。
+1. `mcww -s rail status --json` で online 0 を確認し、`mcww -s rail stop` で停止・inactive を確認。
+2. `~/minecraft/phase6-20261216/backup-pre-mtr8888/minecraft-rail.container` を `~/.config/containers/systemd/minecraft-rail.container` へ復元。
+3. `systemctl --user daemon-reload`。
+4. `mcww -s rail start` で起動し、`127.0.0.1:8888` 非待受、既存 8890/25575/25565・Minecraft 正常を確認。
