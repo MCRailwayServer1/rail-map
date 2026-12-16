@@ -1760,19 +1760,17 @@ export class RailMap3D {
       };
       const estCenters = diag.estimateCenters instanceof Map ? diag.estimateCenters : new Map();
       const realCenters = diag.realCenters instanceof Map ? diag.realCenters : new Map();
-      const estPos = new Map();
       for (const tr of (diag.estimateTrains || [])) {
         const pos = estCenters.get(tr.uid) || { x: tr.x, y: tr.y, z: tr.z };
-        const p = drawDiagMarkerAt(pos, '#f59e0b', true);
-        if (p) estPos.set(tr.uid, p);
+        drawDiagMarkerAt(pos, '#f59e0b', true);
       }
-      const realPos = new Map();
       for (const tr of (diag.realTrains || [])) {
         const pos = realCenters.get(tr.uid) || { x: tr.x, y: tr.y, z: tr.z };
-        const p = drawDiagMarkerAt(pos, '#22d3ee', false);
-        if (p) realPos.set(tr.uid, p);
+        drawDiagMarkerAt(pos, '#22d3ee', false);
       }
-      if (Array.isArray(diag.pairLines) && diag.pairLines.length > 0) {
+      // Draw only comparison lines that passed the same same-time validity/exclusion filters
+      // as the statistics. Never fall back to raw manualPairs, which can include excluded pairs.
+      if (Array.isArray(diag.pairLines)) {
         c.save();
         c.setLineDash([4, 3]);
         c.strokeStyle = 'rgba(250, 204, 21, 0.7)';
@@ -1780,21 +1778,6 @@ export class RailMap3D {
         for (const line of diag.pairLines) {
           const a = project(line.from.x, (line.from.y ?? 70) + 2.5, line.from.z);
           const b = project(line.to.x, (line.to.y ?? 70) + 2.5, line.to.z);
-          if (!a || !b) continue;
-          c.beginPath();
-          c.moveTo(a.sx, a.sy);
-          c.lineTo(b.sx, b.sy);
-          c.stroke();
-        }
-        c.restore();
-      } else if (diag.manualPairs) {
-        c.save();
-        c.setLineDash([4, 3]);
-        c.strokeStyle = 'rgba(250, 204, 21, 0.7)';
-        c.lineWidth = 1.3;
-        for (const [realUid, estUid] of diag.manualPairs) {
-          const a = realPos.get(realUid);
-          const b = estPos.get(estUid);
           if (!a || !b) continue;
           c.beginPath();
           c.moveTo(a.sx, a.sy);

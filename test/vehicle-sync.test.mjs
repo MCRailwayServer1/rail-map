@@ -882,4 +882,12 @@ test('V-R09: app 2D/3D overlay is guarded by current availability and clears on 
   assert.ok(app.includes("clearVehicleDiagnosticOverlay('inactive')"));
   assert.ok(app.includes('diagnostic: diagAvailability?.current ?'));
   assert.ok(view3d.includes("if (live.diagnostic && live.diagnostic.current !== false)"));
+  const providerStart = app.indexOf('diagnostic: diagAvailability?.current ?');
+  const providerBlock = app.slice(providerStart, providerStart + 500);
+  for (const prop of ['pairLines: vehicleDiagPairLines', 'realCenters: vehicleDiagRealCenters', 'estimateCenters: vehicleDiagEstimateCenters']) {
+    assert.ok(providerBlock.includes(prop), `3D diagnostic provider must pass ${prop}`);
+  }
+  assert.ok(view3d.includes('if (Array.isArray(diag.pairLines))'), '3D draws only filtered pairLines');
+  assert.ok(!view3d.includes('else if (diag.manualPairs)'), 'excluded manual pairs must not be drawn as fallback');
+  assert.ok(view3d.includes('realCenters.get(tr.uid)') && view3d.includes('estCenters.get(tr.uid)'));
 });

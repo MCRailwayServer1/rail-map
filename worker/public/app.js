@@ -5160,6 +5160,9 @@ function ensureView3d() {
           current: true,
           estimateTrains: vehicleDiagEstimateTrains,
           realTrains: vehicleDiagRealTrains,
+          pairLines: vehicleDiagPairLines,
+          realCenters: vehicleDiagRealCenters,
+          estimateCenters: vehicleDiagEstimateCenters,
           manualPairs: vehicleDiagManualPairs,
         } : null,
       };
