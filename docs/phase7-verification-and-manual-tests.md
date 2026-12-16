@@ -1,104 +1,182 @@
 # Phase 7 検証記録・手動試験案内（H0〜H6 / H-01〜H-11）
 
-> コード SHA: `d864c9ec8da4e4dac632901ee1d679644050bf2c`（`feature/vehicle-live-api`）。2026-12-16 JST。設計・契約は [phase7-hybrid-train-and-sse.md](./phase7-hybrid-train-and-sse.md)。Phase 6 の検証記録・総合判定（[phase6-integration-verification.md](./phase6-integration-verification.md)）は上書きしていません。
+> コード SHA: `aff910d`（`feature/vehicle-live-api`。H0〜H4 `d864c9e`、H5 前提修正 `c7c1318`、H5 ステージング既定・診断・再試行 `aff910d`）。2026-12-16 JST（H5 実測 2026-12-16 13:45〜14:09 UTC）。設計・契約は [phase7-hybrid-train-and-sse.md](./phase7-hybrid-train-and-sse.md)。Phase 6 の検証記録・総合判定（[phase6-integration-verification.md](./phase6-integration-verification.md)）は上書きしていません。
 
 ## 1. 実行環境・テスト結果
 
 | 項目 | 値 |
 |---|---|
-| rail-map | `feature/vehicle-live-api` @ `d864c9e`（作業開始基準 `55cb766`、補間修正 `ae306b6` を含む） |
+| rail-map | `feature/vehicle-live-api` @ `aff910d`（H5 前提修正 `c7c1318` を含む） |
 | mtr-utilities | `feature/external-api-v1` @ `1d4631d`（変更なし、v0.3.0 の 4Hz 仕様維持） |
 | Node / npm | Node.js `v26.15.0` / npm `11.21.3` |
-| `npm test` | **123 / 123 pass、0 fail**（既存 103 件維持＋Phase 7 新規 20 件） |
+| `npm test` | **133 / 133 pass、0 fail**（既存 103 件維持＋Phase 7 新規 30 件） |
 | `npm run typecheck` | 成功 |
-| 実ブラウザ回帰（H-10） | 既存 Phase 6 ブラウザスイート（`browser-test.mjs`、headless Chromium 156、ローカルスタック）**passed:true**、UI エラー 0、Estimate/Measured・発車標・経路探索・SDK・障害・診断・性能シナリオ回帰なし |
-| ローカル Hybrid 実データ結合 | 別途 `/tmp` ローカルスタック（実 `worker/src/index.ts`＋実 Node origin＋実 MOD/MTR、実データ短時間）で Chromium 検証。結果は §3 |
-| Cloudflare / 本番 / Minecraft | 本工程では Cloudflare へのデプロイ・DNS/Tunnel 作成・本番/Minecraft 変更なし。既存試験環境（Phase 6）は維持 |
+| ブラウザ自動検証環境 | headless Chromium 156（Playwright core 1.64.1、SwiftShader/headless、1440×900、物理 GPU ではない）、`LD_LIBRARY_PATH=/tmp/opencode/chrome-libs` |
+| ステージング環境 | `rail-map-staging`（main）と `rail-map-staging-estimate` を再利用。Named Tunnel `rail-map-staging-sse` / `railmap-sse-staging.liquidcatmofu.dev`、Node origin `127.0.0.1:8790`、systemd `rail-map-staging-live.service` / `rail-map-staging-sse-tunnel.service` |
+| Cloudflare / 本番 / Minecraft | 本番 Worker `rail-map`、本番 Node 8789、本番 Tunnel、既存 DNS、R2 書き込みは未変更。Minecraft の停止・再起動・プレイヤー切断・auto-stop 設定変更は未実施（実測時 online 2）。R2 は参照のみ |
 
-新規テストファイル:
+新規・拡張テスト:
 
-- `test/hybrid-train.test.mjs`: 純粋基準予測、投影（直線・3D残差・車間・軸・split run・未解決）、15秒観測補正、停止保持/再発車、観測途絶/保持期限、鮮度2秒・重複/逆順 sequence・session・正常0本・partial・公開失効・認証失効、同定の曖昧性・一対一割当、連続フレーム描画（RTT/age変動、変位上限、履歴上限、スナップ）。
-- `test/hybrid-transport.test.mjs`: モード切替、SSEパーサー、SSE主系のイベント配送/ヘッダー/非表示停止/401停止/イベント過大、15秒HTTP fallbackの単調スケジュール・バックオフ・1Hz禁止・再表示。
-- `test/stream-hub.test.mjs`: 複数クライアント共有15秒取得、heartbeat非更新、再接続キャッシュ、独立スケジュール、処理中サイクルスキップ/バースト禁止、低速クライアント有界切断、クライアント0停止、statusProbeのstopped60秒/starting/running/normalZero、固定エラーコード非漏洩。
-- `test/stream-worker.test.mjs`: Worker `/api/stream` 認証・405・disabled404、Streamそのまま中継・シークレット/余分ヘッダー除去、3xx/非SSE拒否、クライアントキャンセルと接続寿命（最短1秒で自動終了）。
+- `test/phase7-h5-prefix.test.mjs`: 公開 allowlist 失効・新有効観測での復帰・metadata 欠落/失効時の fail-closed、世代変更、SSE 配送遅延（サーバー許容＋接続レイテンシ）と 2 秒上限、HTTP fallback の visibility ヘッダー/固定エラー/Worker 転送、ハブの実 allowlist 失効時刻接続、`live_vehicles` メタデータ、読み取り専用 `mcww` statusProbe の引数・正規化・異常時 degraded、`/api/stream-stats` の認証境界。
+- 既存拡張: `hybrid-train.test.mjs` に実データ用 holdout 集計検証、`hybrid-transport.test.mjs` に fallback 後の SSE 主系再試行、`stream-worker.test.mjs` に `DEFAULT_TRAIN_MODE` の HTML 注入（設定時のみ・認証必須・未設定は非注入）。
 
 ## 2. 段階別判定（H0〜H6）
 
 | 段階 | 状態 | 根拠・範囲 |
 |---|---|---|
-| H0 基準予測の純粋化・観測/描画時刻/ID契約分離 | **PASS（合成・ローカル）** | `evaluateBaselineProgress` を純粋関数として実装、`HybridTrainEngine` の観測受理と鮮度を描画時計から分離、既存 103 テストと Phase 6 実ブラウザ回帰を維持。全123テスト成功 |
-| H1 有向経路索引・投影・同定・品質 | **PASS（合成・ローカル）** | `projectPointToRun`/`projectObservationToTrack` の直線・3D・曲線/勾配相当（Y差）・split run・軸・車間・未解決理由を検証。一対一割当・曖昧保留・継続追跡を検証。実ローカルハイブリッド結合で確認済み（76台中67確認、2暫定、7未対応/拒否）。暦・全実路線の正解率評価は未実施 |
-| H2 状態補正・停止/進捗管理・描画平滑化・feature flag | **PASS（合成・ローカル）** | 15秒周期・age/RTT変動・駅間停止保持・再発車・観測途絶/保持期限・RenderState有界追従・真の不連続スナップを検証。`?trainMode=hybrid` の feature flag で既定動作を変えず選択可能 |
-| H3 15秒 HTTP観測でHybrid結合・予測精度比較 | **PASS（合成＋ローカル実データ結合）/ NOT_RUN（実機での高頻度真値・保留精度評価）** | 合成 holdout で停止を観測した Hybrid が基準推定より誤差を低減（§4）。ローカル実データで15秒周期の HTTP fallback と SSE の両経路を実ブラウザ確認（§3）。高頻度真値・holdout の実機精度評価は承認・H5向け |
-| H4 SSE共有配信・停止/不在時抑制・HTTP fallback | **PASS（ローカル・合成）** | Nodeハブ・Worker中継・ブラウザ transport・実ローカルSSE接続（実データ）・HTTP fallback・認証・401・切断・有界キュー・slow client・タブ非表示・クライアント0停止を検証。**Cloudflare Named Tunnel経由の実SSEは H5 未実施** |
-| H5 承認済みNamed Tunnel試験環境で統合検証 | **NOT_RUN（承認・DNS権限待ち）** | Quick Tunnel は SSE 検証に使わない。提案する Named Tunnel/ホスト名/DNS/権限/撤去方法は [phase7-hybrid-train-and-sse.md](./phase7-hybrid-train-and-sse.md) 7章。現行 OAuth に DNS 編集権限なし |
-| H6 運用者採否判断 | **NOT_RUN** | 実機精度・物理GPU・長時間安定性・Free枠実測・H5結果提示後に運用者が判断。本番反映・既定モード昇格・正式リリースは未実施 |
+| H0 基準予測の純粋化・観測/描画時刻/ID契約分離 | **PASS（合成・ローカル・H5実通信）** | `evaluateBaselineProgress` 純粋関数、観測受理と鮮度の分離、既存 103 テスト維持。全 133 テスト成功 |
+| H1 有向経路索引・投影・同定・品質 | **PASS（合成・ローカル・H5実データ）** | 投影・車間・軸・split run・未解決理由、一対一割当・曖昧保留・継続追跡。H5 実データ 625 観測処理で 543 確認/4 暫定/75 未対応/1 拒否（visibility_expired）、実路線全正解率・大幅遅延の正解率は未実施 |
+| H2 状態補正・停止/進捗管理・描画平滑化・feature flag | **PASS（合成・ローカル・H5実通信）** | 15秒周期、age/RTT、停止保持/再発車、観測途絶/保持期限、RenderState 有界追従、真の不連続スナップ。H5 で staging 既定 Hybrid（`DEFAULT_TRAIN_MODE=hybrid`）と 2D/3D 切替を確認。物理 GPU 人手評価は未実施 |
+| H3 15秒観測で Hybrid 結合・予測精度比較 | **PASS（合成・ローカル・H5実データ holdout）** | ローカル合成 holdout で遅延/停止時の改善を確認。H5 実データは 15秒 one-step holdout 317 サンプル（§5）。高頻度真値・独立編成別・停止検出遅れは未取得 |
+| H4 SSE 共有配信・停止/不在時抑制・HTTP fallback | **PASS（ローカル・合成・H5実通信）** | Named Tunnel 経由の実 SSE、3クライアント共有取得、接続0でタイマー停止、15秒 HTTP fallback、切断→fallback→SSE 復帰、500ms 遅延、10分長接続を実測。停止中抑制は隔離ローカルで確認、実 Minecraft 停止は未実施 |
+| H5 承認済み Named Tunnel 試験環境で統合検証 | **PASS（実通信・制約付き）** | 本節 §3〜§7。Quick Tunnel は使用せず、Named Tunnel・実 staging Worker・実 MOD/MTR 公開車両・実 mcww status（running）で検証。実 Minecraft 停止/再起動はプレイヤー在線のため未実施（§8 の未実施項目） |
+| H6 運用者採否判断 | **NOT_RUN** | H5 結果提示後に運用者が既定採用・ゲイン/閾値・Free 枠運用・残課題対応を判断。本番反映・正式リリースは未実施 |
 
-## 3. ローカル実ブラウザ結合結果（実データ短時間・秘密/生座標なし）
+## 3. H5 実施環境・構成
 
-ローカルスタック: `worker/src/index.ts` をローカルアダプタで実行（認証 password、実アセット/ローカル R2 アダプタ）、実 Node origin child（`generator/live_server.mjs`、実 MOD 8890・実 MTR 8888 読み取り、公開フィルタ）、headless Chromium 156、1440×900。実機 Minecraft への負荷・障害・再起動なし。
+### 3.1 リソース
 
-| 経路 | 結果 |
+| 対象 | 設定・結果 |
 |---|---|
-| SSE 主系（`LIVE_STREAM_UPSTREAM_URL` あり） | `/api/stream` 1接続、SSE 3イベント（status/live/vehicles）、**HTTP `/api/live` 0回・`/api/vehicles` 0回**。観測 76 処理中 67 確認/2 暫定/7 未対応（拒否なし、`unique_match` 67）、`lastSummary.confirmed=67, corrected=67`。UI バッジ `● 観測補正済み推定 列車:81 人:1`、3D 切替成功、console/pageerror 0。推定モード（`?trainMode=estimate`）は `/api/live` のみで `/api/vehicles` 0回・バッジ `● 推定 ...` |
-| HTTP fallback（`LIVE_STREAM_UPSTREAM_URL` なし → Worker `/api/stream` 404） | `HybridStreamTransport` が fallback へ移行。`/api/live`・`/api/vehicles` は各 1 回/15秒の単調スケジュール（計測中の HTTP は各2回、1Hzなし）。観測 80 処理中 71 確認/0 暫定/8 未対応/1 拒否（`projection_error`）、`corrected=71`。UI バッジ `● 観測補正済み推定 列車:83 人:1`、3D 切替成功。期待どおり `/api/stream` の 404 のみ console に出る |
-| 既存 Phase 6 回帰 | 既存 `browser-test.mjs` 全シナリオ成功（passed:true）。既定モードの Measured/Estimate・障害・診断・性能回帰なし |
+| Named Tunnel | `rail-map-staging-sse`、ID `c82bc502-3cef-4f68-852b-84a97e2d24b9`、config_src `cloudflare`、status `healthy`（4 connections） |
+| ホスト名 / DNS | `railmap-sse-staging.liquidcatmofu.dev`。運用者が CNAME `railmap-sse-staging` → `c82bc502-3cef-4f68-852b-84a97e2d24b9.cfargotunnel.com`（Proxied）を追加。エージェントは DNS を変更していません。DoH で A/AAAA 解決と `/healthz` 200 を確認 |
+| Tunnel ingress | `railmap-sse-staging.liquidcatmofu.dev` → `http://127.0.0.1:8790`、catch-all `http_status:404`。本番 8789・8888/8890/RCON には接続しない |
+| systemd | `rail-map-staging-sse-tunnel.service`（enabled/active）、`rail-map-staging-live.service`（active、origin 8790）。旧 `rail-map-staging-tunnel.service` は停止・無効化（quick tunnel ファイルはローカル履歴として残置） |
+| staging main Worker | `rail-map-staging` version `c7e1dd0c-96d7-4809-88de-3f68a26a1a8e`。`LIVE_UPSTREAM_URL=https://railmap-sse-staging.liquidcatmofu.dev/api/live`、`LIVE_VEHICLES_UPSTREAM_URL=.../api/vehicles`、`LIVE_STREAM_UPSTREAM_URL=.../api/stream`、`DEFAULT_TRAIN_MODE=hybrid`。既存 auth/公開フィルタ/R2 読み取りを維持 |
+| staging estimate Worker | `rail-map-staging-estimate` version `57b027bc-d91d-4443-a62b-663540304edb`。`LIVE_UPSTREAM_URL=.../api/live` のみ。認証後 `/api/vehicles` は `404 VEHICLES_DISABLED`、`/api/stream` は `404 STREAM_DISABLED` を維持 |
+| 認証情報 | Phase 6 のローカルファイル `~/minecraft/phase6-20261216/cloudflare-staging/operator-manual-test-credentials.txt`（0600）を継続使用。値は文書・出力・Git に含めていません |
 
-ローカル結果 JSON（秘密・生座標なし、ローカルのみ）: `~/minecraft/phase6-20261216/results/hybrid-browser-local.json`（HTTP fallback実行分）、`hybrid-browser-local-http-fallback.json`（同コピー）。SSE実行分は同テストの標準出力に記録し、結果値は上表のとおりです。
+### 3.2 H5 前提修正・追加（commit `c7c1318`, `aff910d`）
 
-## 4. 15秒予測精度の評価（合成 holdout、実機真値は未実施）
+- SSE `visibility.validUntilMs` を公開 allowlist の実失効時刻へ接続し、キャッシュ再配信でも `validForMs` を再計算。
+- 公開ポリシー失効後は、新しく権限ある未失効 visibility metadata を持つ有効観測でのみ復帰。metadata 欠落・失効済みは fail-closed。HTTP fallback にも同じ generation/epoch/expiry ヘッダーと固定エラーコードの無効化を導入。
+- SSE 鮮度はイベントの `ageUpperMs` にサーバー許容値（既定 250ms）＋計測した接続レイテンシ＋受信後ローカル経過時間を加算し、2,000ms 上限を維持。
+- 読み取り専用 `mcww -s rail status --json` を Node origin の statusProbe に接続（start/stop/autostop は実行しない）。`stopped` 60秒間隔・`starting` 15秒間隔・`running` 復帰で通常取得再開。
+- Worker の `DEFAULT_TRAIN_MODE` 設定時のみ認証済み index HTML に既定モードを注入（ステージング main のみ `hybrid`、本番未設定）。`?trainMode=estimate` / `measured` で比較可能。
+- fallback 移行後 `sseRetryAfterFallbackMs=120000` で SSE 主系を再試行して復帰。Node origin に `X-Live-Secret` 必須の集計診断 `/api/stream-stats` を追加。Hybrid エンジンに座標/IDを保持しない one-step holdout 集計を追加。
 
-- 合成ケース（`test/hybrid-train.test.mjs`）: 基準走行は 10m/s 等速、実際は t=15s に s=150m で駅間停車し t=45s に再発車。15秒周期の観測（15/30/45/60秒、ageUpper 120ms）で補正。**補正に使っていない将来時刻 t=75s の holdout** で、実際 s=450m に対し基準推定は s=750m（誤差約300m）、Hybrid は位相補正・停止保持・再発車追従により s=450m（誤差約0m）となり、遅延時の誤差改善を確認しました（合成データ、実機の精度保証ではありません）。
-- 停止・再発車: 30秒観測で `interstation_stop`、保持中は v=0・s=150m 固定、60秒観測の走行支持で moving へ復帰。観測途絶 20秒で `observation_lost` 表示、保持上限45秒経過でトラック破棄。
-- 実機での高頻度真値・独立編成数・状態別誤差は未取得です。高頻度参照観測は無料枠・Minecraft 負荷の見積もりと別途承認が必要（H3/H5）。路線名のみの便同定は行わず、手動対応・真値評価の手順は未実施です。
+### 3.3 疎通・認証・公開フィルタ確認（H5 worker smoke）
 
-## 5. H-01〜H-11 検証項目の状態
+- `railmap-sse-staging.liquidcatmofu.dev/healthz` 200、`/api/live`・`/api/stream` は secret なし 403。Tunnel 経由 `/api/stream` は認証後に status `running`（実 mcww）→ live → vehicles を受信。
+- staging Worker: 未認証 `/api/stream` は 401 JSON、ログイン後 `/` は `DEFAULT_TRAIN_MODE="hybrid"` 注入済み HTML 200。`/api/live` 200（`source=mtr4`, 47 routes）、`/api/vehicles` 200（80 vehicles, `X-Vehicle-Age-Ms=112`、visibility generation/epoch/valid-for ヘッダーあり）。estimate Worker は `/api/live` 200、`/api/vehicles` 404 無効維持。
+- 公開フィルタ・厳密検証・既存 V-R08 fail-closed は既存テスト群 133 件で維持。H5 でも公開車両のみのスナップショットを処理しています（生座標・実車両ID・非公開路線は保存していません）。
 
-| ID | 状態 | 実施内容・制約 |
-|---|---|---|
-| H-01 経路投影 | PASS（合成・ローカル） | 直線・3D残差/Y差・軸・車間・split run・未解決/経路なし理由、実ローカルデータ投影。曲線・複線・分岐・環状・折返し・立体交差の全実路線正解付き評価は NOT_RUN |
-| H-02 車両同定 | PASS（合成）/ 部分（ローカル実データ） | 継続追跡・一意マッチ・曖昧候補・確認ゲート外・一対一 claimed 競合を検証。ローカル実データで67確認/2暫定/7未対応。大幅遅延・終着超過・直通・入替の実機正解率は NOT_RUN |
-| H-03 運動状態 | PASS（合成） | 等速・停止（駅間）・再発車・保持・観測途絶。駅停車延長・加減速・遅延回復の実機検証は NOT_RUN。駅停車/駅間の実機判定精度は未確認 |
-| H-04 補正・時刻 | PASS（合成・ローカル） | 観測時刻残差補正・時間位相シフト・停止保持・Live dev 二重加算防止設計・描画時計の単調性・収束・旧値/重複拒否。SSEクライアント時刻差・実機時計差の検証は H5 項目 |
-| H-05 描画 | PASS（合成・ローカル） | 連続フレーム変位有界・履歴上限・真の不連続スナップ、ローカル実ブラウザ 2D/3D 切替・UIエラー0。物理GPU・人手操作・追尾詳細の長期評価は NOT_RUN（Phase 6 残課題と整合） |
-| H-06 15秒通信 | PASS（合成・ローカル） | 15秒周期、age/RTT変動（100〜550ms等）、欠落/重複/順序/タイムアウト/失敗復旧の単体・transport・hub試験。実機 200〜300ms RTT・ジッターの Cloudflare SSE は H5 未実施 |
-| H-07 安全・存在 | PASS（合成） | 鮮度2秒拒否、正常0本、partial保持、session切替・旧session拒否、公開失効/世代変更invalidate、認証失効消去、Live鮮度維持。実 Cloudflare での公開allowlist変更通知・認証寿命は H5 未実施 |
-| H-08 SSE | PASS（ローカル） | イベント境界/サイズ上限、共有取得、heartbeat非更新、切断/再接続、HTTP fallback、invalidate、slow client、有界キュー、クライアント0停止、Worker寿命/cancel。Cloudflare Named Tunnel 実通信・長時間安定性は NOT_RUN |
-| H-09 停止・非表示 | PASS（合成・ローカル）/ NOT_RUN（実機の信頼できる稼働情報連携） | statusProbeでstopped60秒/starting/running/normalZero区別、statusProbe未設定時は停止断定しない、クライアント0/タブ非表示停止。実 Minecraft の停止検知・起動検知遅れの実測、mcww等信頼情報源の接続は未実施・承認待ち |
-| H-10 既存機能 | PASS | npm test 123/123・typecheck、既存 Phase 6 ブラウザスイート passed:true、Estimate/Measured の既存契約・UI維持。Hybridの物理GPU人手回帰は未実施 |
-| H-11 性能・費用 | 部分（理論・ローカル基盤）/ NOT_RUN（実測） | 15秒方式の理論リクエスト（10人4時間: 1Hz+15s 153,600 → 両API15秒 19,200 → SSE接続数）と有界キュー/履歴を実装・検証。ブラウザ frame p95/p99・heap、Node RSS/CPU、Worker CPU/requests、長時間接続・切断復帰の実測は H5/承認後 |
+## 4. H5 実通信・ブラウザ検証結果
 
-## 6. Free 枠・リソース見積もり（理論値、APIのみ）
+結果 JSON はローカル `~/minecraft/phase7-h5-20261216/results/`（0600、秘密・生座標・実車両 ID・非公開路線情報なし）に保存。スクリプトは同 `scripts/`。
 
-| 方式（10人・4時間） | 理論リクエスト数 | 備考 |
-|---|---:|---|
-| 基準: 車両1Hz + live15秒 | 153,600 | 既存 Phase6/Measured |
-| 両 HTTP API 15秒 | 19,200 | Hybrid HTTP fallback |
-| 15秒周期の単一HTTP API | 9,600 | 採用未定 |
-| SSE | 接続・再接続回数等 | イベント数はリクエスト数ではない。Workerの長時間接続CPU/メモリ/圧縮/切断は実測必須 |
+### 4.1 既定 Hybrid・15秒観測補正・連続描画・モード比較（`h5-browser-default-modes.json`）
 
-- 静的アセット・地図タイル・ログイン・他 Worker・再試行・R2 操作は別途消費します。`run_worker_first=true` のため静的取得も Worker request 数に計上されます。
-- 今回のローカル検証は Cloudflare リクエストを消費していません（Phase 6 時点の実績: 本番4,299/24h、試験Worker群122、Free枠100,000/日）。H5 開始前・終了後に使用量を再確認し、追加 5,000 requests 以下を暫定上限とします。R2 は参照のみ、有料契約・DO 追加なし。
+- クエリなし通常 URL（ログイン後 `/`）: バッジ `● 観測補正済み推定 列車:79 人:2`、リクエストは `/api/stream` 1 回のみ、console/pageerror 0。`?hybridDiag=1`（trainMode 指定なし）でも `trainMode=hybrid`。
+- Hybrid 実ブラウザ 129.25 秒計測（観測 8 スナップショット受理、1 拒否 `visibility_expired`、625 観測処理、543 確認/補正、4 暫定、75 未対応）:
+  - transport: SSE 1 接続・sseEvents 31・sseErrors 0・fallbackLive/Vehicle 0。ページの API は `/api/stream` 1 件のみ（`/api/live` 0、`/api/vehicles` 0、1Hz なし）。
+  - バッジは 26/26 サンプルで非空、主に `観測補正済み推定`。allowlist TTL 境界で一時的に `推定`（fail-closed 失効）を 1 サンプル記録し、次サイクルで復帰（`visibilityInvalidations=3`, `visibilityRecoveries=2`）。
+  - 連続描画: 7,594 frame / 126.59 秒、平均 **59.98 fps**、p50 16.7ms / p95 16.7ms / p99 16.8ms / max 66.7ms、500ms 超ギャップ 0。
+  - 3D 切替後も `mode-3d=true`、`trainMode=hybrid`、transport SSE、バッジ `観測補正済み推定`、console/pageerror 0。
+- Estimate 比較（`?trainMode=estimate`）: バッジ `● 推定 列車:81 人:2`、`/api/live` 1 回、`/api/vehicles` 0、`/api/stream` 0、エラー 0。
+- Measured 比較（`?trainMode=measured`、5秒）: バッジ `● 実座標 列車:78`、`/api/live` 1 回、`/api/vehicles` 5 回（約1Hz）、`/api/stream` 0、エラー 0。
 
-## 7. 運用者向け手動試験案内（H5承認後・ローカル）
+### 4.2 複数クライアント共有取得（`h5-multiclient.json`）
 
-認証値は Phase 6 のローカルファイル `~/minecraft/phase6-20261216/cloudflare-staging/operator-manual-test-credentials.txt`（0600）を参照し、報告・チャット・Git に記載しません。
+- 認証済み SSE クライアント 3 本を staging Worker 経由で 36 秒同時接続。origin 集計の増分は **fetchLive=3、fetchVehicles=3、heartbeats=3、errors=0**（クライアント数倍にならない）。
+- 3 クライアントは同一の vehicles event ID（`vehicles-3`, `vehicles-4`, `vehicles-5`）と live revision（2,3,4,5）を受信。vehicles 受信時刻は約 15 秒間隔（13:48:04 / :19 / :34 UTC）、各クライアント約 349KB。
+- 全クライアント切断後 16 秒間: clientCount 0、timerActive=false、heartbeatActive=false、fetchLive/fetchVehicles/statusProbes の増分 0。クライアント0で上流取得・タイマー停止を確認。
 
-### 7.1 モード切替
+### 4.3 500ms 遅延注入（`h5-browser-latency.json`）
 
-1. 通常ログインします（ログインリダイレクトでクエリが落ちるため、ログイン後に以下 URL を開き直します）。
-2. 同一試験 URL で末尾にクエリを付与:
-   - Hybrid: `?trainMode=hybrid`（診断は `?trainMode=hybrid&hybridDiag=1`）
-   - Estimate: `?trainMode=estimate`
-   - Measured（診断用・1Hz）: `?trainMode=measured`
-   - 既定 Phase6 互換: クエリなし
-3. 表示バッジで状態を確認: `観測補正済み推定`（観測適用中）、`推定（観測途絶）`（20秒超）、`推定`（基準のみ/Estimate）、`実座標`（Measured）。
-4. H5 承認前は staging Worker に SSE 設定がなく `/api/stream` は 404 のため、Hybrid は15秒 HTTP fallback（live/vehicles 各15秒）で動作します。H5 承認後は Named Tunnel 設定で SSE 主系に切り替わります。ローカルで確認する場合は `~/minecraft/phase6-20261216/scripts/browser-stack.mjs` を起動し（exact 手順はローカル環境）、ログイン後 `http://127.0.0.1:8795/?trainMode=hybrid&hybridDiag=1` を開いてください（SSE を試す場合はローカルスタックの Worker env に `LIVE_STREAM_UPSTREAM_URL=http://127.0.0.1:8791/api/stream` を追加）。
+- CDP で 500ms レイテンシを設定して新規接続。SSE 主系 1 接続のみ、フォールバック 0、エラー 0。
+- 観測 2 件を受理（拒否 0、補正 131）。`lastIngest.ageUpperMs` は **910.7ms / 890.5ms**（サーバー許容 250ms＋計測接続レイテンシ＋age を含む上界、2,000ms 未満）。バッジは `観測補正済み推定`。
 
-### 7.2 比較・確認手順
+### 4.4 実切断・HTTP fallback・SSE 主系復帰（`h5-browser-origin-restart.json`）
 
-- **15秒周期・連続性**: DevTools Network で `/api/stream` 接続または `/api/live`・`/api/vehicles` が約15秒周期であること、1Hz `/api/vehicles` が発生しないこと、観測受信時に描画位置がワープせず有界に収束することを確認。2D/3D、選択、追尾、詳細、検索、発車標、経路探索、SDK、推定/実座標モードを Phase 6 手順（[phase6-manual-test-guide.md](./phase6-manual-test-guide.md)）に沿って確認。
-- **停止・発車・遅延**: 走行中、駅停車、駅間停止（可能な範囲）、再発車、観測途絶（通信断/機内モード等）で、停止中の移動継続・旧観測の復活・二重表示がないことを確認。物理的操作が不要な範囲で行い、サーバーへの負荷やプレイヤー切断は行わない。
-- **精度比較表（同一経路・同一観測時刻・同一入力）**: 既存 Estimate (A)、Measured (B、診断1Hz)、Hybrid (C、15秒固定) を同一区間・時刻で比較。補正に使った観測時刻の残差と、補正に使わない将来観測（holdout）の予測誤差を分けて記録。経路方向誤差・XYZ誤差の中央値/p95/最大、速度差、停止認識/発車検知遅れ、対応正解率/保留率、サンプル数・独立編成数・状態別件数を集計。生座標・実車両ID・非公開情報・生対応付けJSONは保存/共有しない。
-- **性能・費用**: ブラウザ frame time p95/p99、CPU、heap、追跡数・履歴・キュー、Node RSS/CPU、取得回数、Worker CPU/requests、通信量（圧縮前後）、長時間接続・切断復帰を記録。物理GPUとheadless/SwiftShaderを区別し、H5では Free 枠を確認、長時間負荷は別承認。
-- **解除・終了**: 自動試験・ローカルスタック・一時プロセスを停止し、H5 の Named Tunnel/DNS を撤去した場合は除去を確認。既存本番環境・Minecraft 設定・バックアップ・自動停止 timer は変更しません。
+- ブラウザ接続中に staging Node origin のみを `systemctl --user restart rail-map-staging-live.service`（Minecraft は停止・再起動していない）し、SSE を実際に切断。
+- 1.6 秒後に transport が fallback へ検出（SSE close、sseErrors 1、`○ 取得停止` を一時表示）。2.6 秒後には fallback `/api/vehicles`/`/api/live` で観測受理（accepted, ageUpper 305.9ms）し復旧。
+- fallback 中の HTTP は `/api/live` 8 回・`/api/vehicles` 8 回、最小間隔 15,046ms / 15,091ms、最大 15,246ms / 15,129ms（15 秒周期、1Hz なし）。
+- **120.2 秒後**に SSE 主系へ自動再試行・再接続（sseConnects 2 / sseOpenCount 2、mode `sse`、fallback false）。最終状態は `観測補正済み推定`、`snapshotsAccepted=10`、拒否 0、補正 618、liveFresh true、console/pageerror 0。再接続後の HTTP fallback リクエストは 0。
+
+### 4.5 10分長接続・リソース（`h5-long-connection.json`, `h5-resource-before-long.json`, `h5-resource-after-long.json`）
+
+- 認証済み SSE 1 本を Named Tunnel 経由で **600.4 秒**維持。受信: live 41、vehicles 40、heartbeat 59、status 1、error/invalidate 0、合計 141 frames / 4,345,937 bytes。
+- 間隔: vehicles min 14,944ms / p50 15,000ms / p95 15,032ms / max 15,051ms、heartbeat p50 10,001ms / p95 10,004ms / max 10,207ms、最大イベントギャップ 10,207ms（heartbeat）。再接続なし。
+- リソース（10分前後、origin PID 929544・tunnel PID 925935、テスト全体が同時進行）:
+  - Node origin: proc RSS **103,656 → 106,216 KB（+2,560KB, +2.5%）**、VmHWM 104,948 → 107,912KB、FD 23 → 23、socket 4 → 4、thread 7 → 7、CPU +1,304ms（約0.22% of 1 core）。`process.memoryUsage().rss` 105.9MB → 108.4MB、heapUsed は 13.8MB → 11.7MB。
+  - cloudflared tunnel: proc RSS 40,812 → 37,688KB（減少）、FD 11 → 11、CPU +1,007ms。メモリリーク・FD 増加の兆候なし（10分・1接続の範囲）。
+
+### 4.6 停止/起動追従・停止中取得抑制
+
+- **実 staging**: origin の statusProbe が読み取り専用 `mcww -s rail status --json` を実行し、実機 `running`（online 2）を取得。SSE status イベント `state=running, reason=minecraft_running`、`/api/stream-stats` で `statusProbeConfigured=true`。Minecraft の停止・再起動・プレイヤー切断・auto-stop 変更は行っていません。
+- **隔離ローカル結合** (`h5-local-status-probe.json`, フェイク mcww 実行ファイル＋別ポートの live_server、実 Minecraft 不使用): `stopped` 初期で statusProbes 1・fetchLive 0・fetchVehicles 0、60秒後に `starting`（fetch 0 のまま）、15秒後に `running` へ遷移して fetchLive 1、さらに 2秒後に fetchVehicles 1 を確認。status イベント遷移 unknown→stopped→starting→running、クライアント切断後に timer/heartbeat 停止。全チェック true。
+- 実機の本番停止・再起動追従と停止中リクエスト抑制の実測は、プレイヤー在線（2人）の制約により未実施です（§8）。
+
+## 5. 15秒予測精度（実データ one-step holdout）
+
+- 定義: ある確認済みトラックについて、前回観測時点の Hybrid 状態からの予測位置を「次の実観測時刻」へ進め、次の実観測の投影位置に対する誤差を、同じ時刻の基準スケジュール位置との誤差と比較（1ステップ・約15秒先、座標/IDは保存せず集計のみ）。
+- H5 実データ（`h5-browser-default-modes.json`）: **317 サンプル**、観測間隔 min 14,892ms / median 14,995ms / max 15,013ms。
+  - 基準 Estimate: 平均絶対誤差 **27.32m**、中央値 12.00m、p95 95.92m、最大 488.77m。
+  - Hybrid: 平均絶対誤差 **25.36m**、中央値 **7.55m**、p95 99.12m、最大 473.58m。
+  - Hybrid が基準以下の誤差だった割合: **217/317（68.45%）**。
+- 解釈: 中央値は約 37% 改善、平均は約 7% 改善した一方、p95 は僅かに悪化（+3.2m）、外れ値も残存。実データの遅延・停止パターンに対する暫定ゲインの効果は限定的であり、H6 でゲイン/停止判定・外れ値対応を検討する必要があります。高頻度真値・独立編成数・駅停車/駅間停止別の精度は未取得です。
+
+## 6. ローカル既存結果（H0〜H4、再掲）
+
+- ローカル実ブラウザ（実 MOD/MTR・実 Worker アダプタ、headless Chromium）で SSE 主系 `/api/stream` 1 接続・HTTP 0、fallback 時は live/vehicles 各 2 回/計測窓（1Hz なし）、バッジ `観測補正済み推定`、3D 切替成功、console/pageerror 0。既存 Phase 6 ブラウザ回帰（`browser-test.mjs`）passed:true。
+- 合成 holdout（`test/hybrid-train.test.mjs`）: 駅間停止・再発車パターンで、補正に使わない将来 75秒時点の実位置 450m に対し基準 750m、Hybrid 約 450m（誤差改善）。
+- H0〜H4 の単体/結合テストは上記 133 件に含まれています。
+
+## 7. Cloudflare 使用量・Free 枠・プラン
+
+2026-12-16 13:45:41 UTC（H5 開始前）と 14:09:15 UTC（H5 テスト終了後）に Cloudflare GraphQL を読み取り専用で取得（`cf-usage-before.json` / `cf-usage-after.json`、ローカル 0600）。
+
+| 対象（24時間窓） | 開始前 | 終了後 | 増分 |
+|---|---:|---:|---:|
+| `rail-map`（本番 Workers、通常トラフィック含む） | 3,519 req / 2 err / 547 sub | 3,587 req / 2 err / 563 sub | +68（本番リソースは未変更） |
+| `rail-map-staging`（main） | 2,664 req / 0 err / 1,447 sub | 3,197 req / 1 err / 1,666 sub | +533 |
+| `rail-map-staging-estimate` | 331 req / 0 err / 49 sub | 335 req / 0 err / 50 sub | +4 |
+
+- H5 テスト窓（13:45:41〜14:09:15 UTC）: staging main **540 requests** / 1 invocation error / 219 subrequests、CPU p50 925µs・p90 2,029µs。staging estimate 4 requests。本番 48 requests は通常トラフィック（エージェントは本番未変更）。staging 合計 **544 requests**。
+- 1 件の staging main error は H5 中の強制 SSE 切断（origin 再起動）またはクライアント中断に伴うものと見られますが、ブラウザ側は fallback/再接続で復旧し console/pageerror 0、その後の継続エラーなし。
+- Workers Free はアカウント共有 100,000 requests/日。終了時 24h 合計 約 7,119 requests（約 7.1%）。H5 増分 544 は 1 日枠の約 0.54%、事前上限 5,000 requests を十分下回る。追加費用・有料プラン変更なし。アカウント購読は `Teams Free Base`（price 0）と既存 `R2 Paid`（price 0）のみ確認。R2 書き込み・追加サービスなし。
+
+## 8. 未実施・制約・残課題
+
+- **実 Minecraft 停止/再起動追従・実停止中取得抑制**: 実測時にプレイヤー 2 人在線のため、`mcww` による停止/再起動・プレイヤー切断は実施していません。隔離ローカル結合（フェイク mcww）で statusProbe の stopped 60秒・starting 15秒・running 復帰・取得抑制・クライアント0停止を確認済みです。プレイヤー不在時に別途運用者承認のうえ実施が必要です。
+- **長時間・高負荷**: 10分・1接続は確認済みですが、Worker の 1時間接続寿命、1時間超安定性、多数クライアント（>3）同時負荷、slow client の実 Cloudflare 挙動は未実施です（slow client/有界キューは単体テストで確認）。
+- **物理 GPU・人手操作回帰**: P6-14/16/17/18、2D/3D 追尾詳細の物理 GPU 評価、P6-07 クライアント互換は Phase 6 からの残課題で未実施。H5 は headless SwiftShader の自動検証です。
+- **公開 allowlist 世代変更の実 Cloudflare 強制**: 実 allowlist の TTL 失効・次観測復帰は観測しましたが、世代変更（allowlist 内容変更）の実上流操作は行っていません（単体/結合テストで確認）。実機の時計差・長時間ジッター上限の最終確定も H6 判断事項です。
+- **精度**: 高頻度真値・独立編成数・駅停車/駅間停止/遅延回復別の精度、停止検出遅れ、対応正解率の人手検証は未取得です。実データ one-step holdout の p95 は基準より僅かに悪化しています。
+- **通信量**: app-level bytes（10分で約 4.35MB）は取得しましたが、Cloudflare 転送圧縮前後の完全分離は未計測です。
+
+## 9. 手動試験案内（staging・H5 後）
+
+認証値はローカルファイル `~/minecraft/phase6-20261216/cloudflare-staging/operator-manual-test-credentials.txt`（0600）を参照し、報告・チャット・Git・スクリーンショットへ記載しません。
+
+### 9.1 URL とモード
+
+- main（実データ＋Hybrid 既定）: `https://rail-map-staging.liquidcatmofu.workers.dev`
+  - ログイン後の通常 URL（クエリなし）で **Hybrid が既定**。表示は `観測補正済み推定` / `推定（観測途絶）` / `推定`。
+  - 比較: `?trainMode=estimate`（Live 15秒のみ、`推定`）、`?trainMode=measured`（Phase 6 実座標 1Hz＋補間、`実座標`、診断用）。
+  - ログインリダイレクトでクエリが落ちるため、ログイン完了後に URL へクエリを付け直して開きます。
+- estimate 補助 Worker: `https://rail-map-staging-estimate.liquidcatmofu.workers.dev`（`/api/live` のみ、`/api/vehicles` 404、`推定` 表示）。同じ試験パスワードでログイン。
+- 既存の手動試験項目（2D/3D、選択、追尾、詳細、発車標、経路探索、SDK、診断）は [phase6-manual-test-guide.md](./phase6-manual-test-guide.md) の手順を参照。既定が Hybrid になったため、Phase 6 の実座標手順を比較する場合は `?trainMode=measured` を付けて開いてください。
+
+### 9.2 確認方法
+
+- DevTools Network: Hybrid では `/api/stream` 1 本が維持され、正常時は `/api/live`・`/api/vehicles` の定期 HTTP が発生しません。15秒周期の vehicles 更新、SSE 切断時の 15秒 HTTP fallback、復帰時の SSE 再接続、1Hz が発生しないことを確認します。
+- 診断: `?hybridDiag=1`（trainMode 未指定でも Hybrid）を開くと DevTools Console から `window.__railMapHybridState()` を取得できます。`transport.mode/stats`、`engine.stats`、`engine.holdout`（座標/IDなしの集計）、`visibility` を確認できます。
+- origin 集計（運用者ローカル）: `http://127.0.0.1:8790/api/stream-stats` に `X-Live-Secret`（`~/.config/rail-map/staging-live.env`）を付けて取得。クライアント数、fetchLive/fetchVehicles/statusProbes、状態、RSS を確認できます。秘密値は表示・共有しないでください。
+- 停止/再起動: プレイヤー在線中は Minecraft を停止・再起動しないでください。停止状態の確認は `mcww -s rail status --json` の読み取りのみで行い、`mcww` の start/stop/autostop 設定変更は運用者承認なしに行いません。
+
+### 9.3 稼働状態・管理（2026-12-16 23:10 JST 時点）
+
+```sh
+systemctl --user status rail-map-staging-live.service rail-map-staging-sse-tunnel.service --no-pager
+curl -sS --max-time 10 http://127.0.0.1:8790/healthz
+curl -sS --max-time 10 https://railmap-sse-staging.liquidcatmofu.dev/healthz
+journalctl --user -u rail-map-staging-live.service -n 30 --no-pager
+journalctl --user -u rail-map-staging-sse-tunnel.service -n 30 --no-pager
+```
+
+- staging origin 再起動: `systemctl --user restart rail-map-staging-live.service`（Minecraft には触れない）。
+- Named Tunnel 再起動: `systemctl --user restart rail-map-staging-sse-tunnel.service`。トークンは `~/.config/rail-map/staging-sse-tunnel.env`（0600）、Tunnel 設定は Cloudflare 管理（ingress 変更は API/ダッシュボード）。
+- Worker 再デプロイ（Named Tunnel 構成維持）: ローカル補助スクリプト `~/minecraft/phase7-h5-20261216/scripts/deploy-staging-workers.sh` を使用（secrets はファイル渡し、CLI/ログに秘密値なし）。main は `DEFAULT_TRAIN_MODE=hybrid` と Named Tunnel の 3 upstream、estimate は `/api/live` のみ。旧 Phase 6 の quick tunnel 更新スクリプトは現在の構成では使用しません。
+- 手動試験終了時はタブを閉じ、ポーリングを残さないでください。staging 環境は手動確認用に稼働維持し、撤去はフェーズ終了時に運用者が実施します。本番 `rail-map`・本番 Tunnel・本番 Node 8789・本番 DNS・R2・Minecraft 設定は触れません。

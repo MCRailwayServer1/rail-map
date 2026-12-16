@@ -1,8 +1,8 @@
 # Phase 7 実装設計・契約: 観測補正型列車位置推定と SSE 配信
 
-> 実装基準 SHA: `d864c9ec8da4e4dac632901ee1d679644050bf2c`（`feature/vehicle-live-api`。H0〜H4 のローカル実装・テスト）。関連検証は [phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md)。既存 Phase 6 の記録・総合判定（[phase6-integration-verification.md](./phase6-integration-verification.md)）は変更していません。
+> 実装基準 SHA: `aff910d`（`feature/vehicle-live-api`。H0〜H4 `d864c9e`、H5前提修正 `c7c1318`、H5ステージング既定・診断・再試行 `aff910d`）。関連検証・実測結果は [phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md)。既存 Phase 6 の記録・総合判定（[phase6-integration-verification.md](./phase6-integration-verification.md)）は変更していません。
 >
-> **状態**: H0〜H4 をローカル実装・合成/ローカル結合検証済み。**H5（Cloudflare Named Tunnel での SSE 実通信検証）は運用者承認・DNS 権限待ちのため NOT_RUN**、H6（運用者採否判断）も NOT_RUN。本番 Worker・Node・Tunnel・DNS・R2・Minecraft 設定は未変更。既定モード（`?trainMode` 未指定）は Phase 6 互換の既存動作を維持し、Hybrid/Estimate/Measured はクエリで明示切替します（H6 承認まで既定へ昇格しない）。
+> **状態**: H0〜H5 を実装・検証済み（H5 は運用者承認済み Cloudflare Named Tunnel 試験環境で実通信を実測）。**H6（運用者採否判断）は NOT_RUN**。本番 Worker・Node・Tunnel・DNS・R2・Minecraft 設定・既存本番リソースは未変更。本番既定は Phase 6 互換のままですが、**ステージング main Worker のみ `DEFAULT_TRAIN_MODE=hybrid` で既定 Hybrid**、Estimate/Measured はクエリ切替で比較できます。実 Minecraft の停止/再起動を伴う検証はプレイヤー在線のため未実施です（隔離ローカル結合で補完）。
 
 ## 1. 確定方針との対応
 
@@ -10,10 +10,10 @@
 |---|---|
 | 実車両観測・運行情報は通常15秒周期 | `HybridStreamTransport`（SSE接続時は Node 側ハブが live/vehicles を各15秒で共有配信。SSE障害時の HTTP fallback は `/api/live`・`/api/vehicles` を別々に15秒周期で取得し、1Hzへ戻らない） |
 | ブラウザ描画は予測主体、観測受信時に状態補正 | `HybridTrainEngine` が参照予測（既存基準走行モデル）と15秒観測補正を分離。内部 `TrainState` と描画用 `RenderState` を分離し、描画は補正を有界速度・加速度で追従 |
-| SSE を採用する方針（本番採用は検証条件） | Node `/api/stream`、Worker 認証付きストリーム中継、ブラウザ fetch ストリームを実装。Cloudflare 実通信検証は H5 で実施予定。**未だ本番採用・デプロイ済みではありません** |
+>| SSE を採用する方針（本番採用は検証条件） | Node `/api/stream`、Worker 認証付きストリーム中継、ブラウザ fetch ストリームを実装。H5 で承認済み Named Tunnel 経由の実通信・複数クライアント共有・切断復帰・長時間接続を検証済み。**ステージング試験 Worker のみ設定済みで、本番は未設定・未デプロイです** |
 | 既存 HTTP API の維持 | `/api/live`・`/api/vehicles`・既存 SDK・認証境界・401/503・V-R08 fail-closed を維持。SSE 無効/障害時の fallback に使用 |
 | mtr-utilities 4Hz 仕様維持 | MOD・mtr-utilities は変更なし（v0.3.0 のまま）。ブラウザ通常取得周期とは分離 |
-| Minecraft 停止中は60秒状態確認候補 | `SharedStreamHub` に statusProbe 契約を実装。`stopped` は信頼できる statusProbe が明示した場合のみ採用し、60秒間隔へ切替。ポート接続失敗だけでは停止と断定しない。statusProbe 未設定環境では `stopped` を報告しない |
+>| Minecraft 停止中は60秒状態確認候補 | `SharedStreamHub` に statusProbe 契約を実装し、Node origin で読み取り専用 `mcww -s rail status --json` に接続。`stopped` は信頼できる statusProbe が明示した場合のみ採用し、60秒間隔へ切替。ポート接続失敗だけでは停止と断定しない。実機の running を確認、stopped/starting/running 遷移と停止中の上流取得抑制は隔離ローカル結合で確認（実 Minecraft 停止はプレイヤー在線のため未実施） |
 | 閲覧者なしは上流取得停止 | SSE クライアント0でハブの全タイマー停止（live/vehicles/status/heartbeat）。Node HTTP はオンデマンドのみ。ブラウザはタブ非表示で SSE切断・fallbackタイマー停止 |
 | タブ非表示停止 | `HybridStreamTransport.setActive(false)` が接続/タイマーを停止（`visibilitychange` 連動）。復帰時は新規接続で全量状態から再同期 |
 | 1Hzは比較・診断用基準 | `?trainMode=measured` が Phase 6 Measured（1Hz＋補間）の明示診断用。`hybrid` からの自動フォールバックにはしない |
@@ -25,9 +25,10 @@
 | `worker/public/routing/hybrid-train.js` | DOM 非依存。`evaluateBaselineProgress`（単一運行便の純粋な基準進捗評価）、`projectPointToRun`/`projectObservationToTrack`（有向 run への XYZ 投影・車体軸・車間・品質）、`HybridTrainEngine`（観測封筒・世代・鮮度・セッション・存在・同定・状態補正・履歴・RenderState・失効） |
 | `worker/public/routing/hybrid-transport.js` | `parseTrainMode`、`SseEventParser`（境界・複数 data 行・コメント・最大イベントサイズ）、`HybridStreamTransport`（fetch ストリーム SSE 主系、401/停止・タブ非表示・バックオフ付き15秒 HTTP fallback、イベント上限） |
 | `generator/stream_hub.mjs` | Node 側 `SharedStreamHub`。live/vehicles の独立15秒スケジュール、単調時計、遅延/重複サイクルのスキップ、複数クライアント共有取得、初期/再接続配信、heartbeat分離、有界キュー/低速クライアント切断、statusProbe（stopped/starting/running/degraded）、固定エラーコード、invalidate、クライアント0で全停止 |
-| `generator/live_server.mjs` | 既存 `/api/live`・`/api/vehicles` を維持しつつ `GET /api/stream` を追加。`X-Live-Secret` 認証、SSE ヘッダー、`SharedStreamHub` 接続、バックプレッシャー `drain` 通知。既存の `getLiveMtrSnapshot`/`getLiveVehiclesResponse` のキャッシュ・single-flight・公開判定を再利用 |
-| `worker/src/index.ts` / `auth.ts` | `/api/stream` を既存 Cookie 認証必須に追加（未認証 401 JSON）。`LIVE_STREAM_UPSTREAM_URL` 未設定時は 404 `STREAM_DISABLED`。設定時は upstream へ `X-Live-Secret` で GET、`redirect:'manual'` で 3xx 拒否、成功時は `ReadableStream` をそのまま中継（バッファリングしない）。`STREAM_MAX_LIFETIME_SECONDS`（既定 `SESSION_TTL_SECONDS` または 3600）で接続寿命を制限し、再接続時に再認証。クライアント切断で上流 cancel |
-| `worker/public/app.js` | `?trainMode=hybrid\|estimate\|measured` 切替、`HybridTrainEngine`/`HybridStreamTransport` 接続、15秒観測の `computeLiveTrains` 基準予測への適用、2D/3D/選択/追尾/詳細の共通 RenderState（既存描画モデルへ変換）、モード表示（`観測補正済み推定` / `推定（観測途絶）` / `推定`）。既存の Measured/Estimate 経路と回帰を維持 |
+| `generator/live_server.mjs` | 既存 `/api/live`・`/api/vehicles` を維持しつつ `GET /api/stream` を追加。`X-Live-Secret` 認証、SSE ヘッダー、`SharedStreamHub` 接続、バックプレッシャー `drain` 通知。visibility metadata ヘッダーを HTTP 応答へ付与。`GET /api/stream-stats`（`X-Live-Secret` 必須、集計値のみ）を H5 診断用に追加。既存の `getLiveMtrSnapshot`/`getLiveVehiclesResponse` のキャッシュ・single-flight・公開判定を再利用 |
+| `generator/mcww_status_probe.mjs` | 読み取り専用 `mcww status --json` 実行アダプタ。最小環境・タイムアウト付きで実行し、`stopped`/`starting`/`running`/`degraded` に正規化。start/stop/autostop 等の変更操作は一切実行しない |
+| `worker/src/index.ts` / `auth.ts` | `/api/stream` を既存 Cookie 認証必須に追加（未認証 401 JSON）。`LIVE_STREAM_UPSTREAM_URL` 未設定時は 404 `STREAM_DISABLED`。設定時は upstream へ `X-Live-Secret` で GET、`redirect:'manual'` で 3xx 拒否、成功時は `ReadableStream` をそのまま中継（バッファリングしない）。`STREAM_MAX_LIFETIME_SECONDS`（既定 `SESSION_TTL_SECONDS` または 3600）で接続寿命を制限し、再接続時に再認証。クライアント切断で上流 cancel。`/api/vehicles` は公開 allowlist metadata ヘッダーのみ転送。`DEFAULT_TRAIN_MODE` 設定時だけ認証済み index HTML に既定モードを注入（ステージング既定 Hybrid 用、本番未設定） |
+| `worker/public/app.js` | `?trainMode=hybrid\|estimate\|measured` 切替、`DEFAULT_TRAIN_MODE` 既定対応、`HybridTrainEngine`/`HybridStreamTransport` 接続、15秒観測の `computeLiveTrains` 基準予測への適用、2D/3D/選択/追尾/詳細の共通 RenderState（既存描画モデルへ変換）、モード表示（`観測補正済み推定` / `推定（観測途絶）` / `推定`）。診断 `?hybridDiag=1` はエンジン/transport と実データ holdout 集計を返す。既存の Measured/Estimate 経路と回帰を維持 |
 | `docs/phase7-*` | 本設計文書・検証/手動試験案内。既存 `phase7-transport-efficiency-design.md` は比較検討資料として保持し、本指示書の方針を追記 |
 
 ## 3. 観測・時刻・ID・状態モデル契約
@@ -64,10 +65,12 @@
 
 ### 3.5 公開範囲・認証・失効（H-07）
 
-- `setVisibilityPolicy({generation, validUntilPerf})` / `invalidateVisibility(reason)` で全観測トラックを即時消去し fail-closed。ブラウザは SSE の `visibility.generation` / `validUntilMs` をイベントごとに反映し、HTTP fallback は `X-Vehicle-Visibility-Generation` / `X-Vehicle-Visibility-Valid-Until-Ms` ヘッダー（将来の Node 側拡張契約）を読む対応を入れています。現行 HTTP は既存 Node の公開フィルタを維持し、SSE ハブは `getLiveVehiclesDiagnostics().visibilityGeneration` を世代として配信、世代変化または公開判定失敗時に `invalidate` を送信します。
-- Node 側の公開判定有効期限・世代・変更検知は既存 V-R08（取得・キャッシュ・応答境界の再検証、fail-closed）を維持し、SSE でも `getLiveVehiclesResponse()` の検証済み結果のみを配信します。接続済みであることを公開保証とみなしません。
+- `invalidateVisibility(reason)` で全観測トラックを即時消去し fail-closed。`setVisibilityPolicy` は生成・失効情報を更新します。
+- Node の `live_vehicles` は public allowlist の実際の失効時刻・世代・epoch を応答結果に付与し、HTTP `/api/vehicles` は `X-Vehicle-Visibility-Generation` / `Epoch` / `Valid-Until-Ms` / `Valid-For-Ms` を返し、Worker は許可ヘッダーのみ転送します。SSE ハブの `visibility.validUntilMs` はイベント都度の一律TTLではなく、この実 allowlist 失効時刻に接続し、`validForMs` をキャッシュ再配信時にも再計算します。
+- ブラウザは SSE / HTTP fallback の両経路で remaining validity から配送遅延・RTT・ローカル経過時間を控除して反映します。公開ポリシー失効後は古い観測で推定を継続せず、新しく権限ある未失効 visibility metadata を持つ有効な観測が到着した場合のみ復帰します（metadata 欠落・失効済みは `visibility_stale` / `visibility_expired` で拒否）。世代変更・公開判定失敗エラー時はクライアント側でも観測トラックを即時無効化します。
+- Node 側の公開判定有効期限・世代・変更検知は既存 V-R08（取得・キャッシュ・応答境界の再検証、fail-closed）を維持し、SSE でも `getLiveVehiclesResponse()` の検証済み結果のみを配信します。接続済みであることを公開保証とみなしません。H5 実測では allowlist TTL 境界で一時的に `visibility_expired` が発生し、次サイクルの新有効観測で復帰することを確認しました。
 - 401・ログアウト・Worker の接続寿命終了時はストリームを閉じ、ブラウザは `markAuthExpired()` で全依存状態を消去し `/auth/login` へ。予測を認証回避に使いません。
-- 注意（H5で確認する未確定点）: SSE イベントの配送遅延上限は現状 `sseDeliveryAllowanceMs=250`（暫定）をハブがイベントに付与し、ブラウザは `ageUpperMs + deliveryAllowanceMs` が2秒を超える観測を拒否します。実際の Cloudflare/Tunnel 遅延・ジッターに対する保守的な上限値は H5 実測で確定が必要です。SSE の Live イベントはクライアント時刻との対応を既存 fallback と同様に扱っており、Worker/Node 間の時計差・一方向遅延の厳密な扱いも H5 の検証項目です。
+- SSE 鮮度: ハブはイベントに `ageUpperMs`（origin 年齢＋emit 遅延上界）と `deliveryAllowanceMs`（既定 250ms）を付与し、transport は計測した接続レイテンシを加算、ブラウザは受信後ローカル経過時間を加算した上で **2,000ms 上限**を維持します。H5 の 500ms 遅延注入でも受理を確認しましたが、高遅延時の恒常的な上限値は H6 で運用判断が必要です。
 
 ## 4. SSE 契約・配信制御
 
@@ -88,7 +91,7 @@ Worker 応答は `Content-Type: text/event-stream; charset=utf-8`, `Cache-Contro
 | イベント | データ | 鮮度・意味 |
 |---|---|---|
 | `live` | `liveRevision`, `serverTime`, `fetchedAt`, `payload`（既存 Live スナップショット完全形） | 15秒周期の基準運行情報。新規/再接続クライアントへキャッシュ全量を送る。`stale`/`ok:false` は既存 Live 鮮度契約で扱い、SSE が鮮度を延長しない |
-| `vehicles` | `vehiclesRevision`, `eventId`, `ageUpperMs`, `deliveryAllowanceMs`, `visibility:{generation,validUntilMs}`, `payload`（既存 `/api/vehicles` スナップショット完全形） | 15秒周期の実車両観測。イベントごとの年齢上界。接続時の HTTP ヘッダー年齢を流用しない。`payload` は既存の厳密検証・公開フィルタ済み |
+| `vehicles` | `vehiclesRevision`, `eventId`, `ageUpperMs`, `deliveryAllowanceMs`, `visibility:{generation,epoch,validUntilMs,validForMs}`, `payload`（既存 `/api/vehicles` スナップショット完全形） | 15秒周期の実車両観測。イベントごとの年齢上界。接続時の HTTP ヘッダー年齢を流用しない。`validUntilMs` は公開 allowlist の実失効時刻。`payload` は既存の厳密検証・公開フィルタ済み |
 | `status` | `state`: `running` / `stopped` / `starting` / `degraded` / `unknown`, `reason`, `changedAtMs`, `normalZero` | 状態変化時に送信。正常0本は `running` かつ `normalZero:true` で `stopped` と区別 |
 | `invalidate` | `reason`, `generation?` | 公開判定世代変更、公開判定失効、手動失効通知。受信側は観測補正トラックを即時消去し必要なら全量再同期 |
 | `error` | `scope`, `code`（固定 `[A-Z0-9_]{3,64}` のみ）, `emittedAtMs` | 上流本文・秘密値・例外文字列を転送しない |
@@ -101,24 +104,26 @@ Worker 応答は `Content-Type: text/event-stream; charset=utf-8`, `Cache-Contro
 - 新規クライアントは接続時に現在の status、鮮度内有効なキャッシュ live、鮮度2秒以内のキャッシュ vehicles（あれば）を受信し、最初のクライアントでは直ちに取得を開始、既存接続中は次の共有スケジュール取得を待ちます（再接続時の強制上流再取得による集中を避ける）。
 - 各クライアントは送信キュー上限 `maxQueueBytes=256KiB`。書き込みバックプレッシャー中に上限超過した低速クライアントは `SSE_SLOW_CLIENT_CLOSED` を試みて切断し、再接続時に全量再同期。クライアント数上限 `maxClients=32`（超過は接続拒否）。
 - リクエスト/イベントの再送キューは長期保持せず、再接続は全量状態または次サイクルで再同期（`Last-Event-ID` は補助 ID として扱い、長期リプレイを約束しない）。
-- Node の statusProbe はテスト/将来の信頼できる稼働情報源用の注入契約。`stopped` の場合は live/vehicles 通常取得を止め、statusProbe を60秒間隔のみ実行。`starting` は15秒間隔、`running` 復帰時に live/vehicles を再開。ポート失敗だけでは `stopped` にしない。現行 `live_server.mjs` は statusProbe 未注入のため、停止と断定せず通常の上流失敗を `degraded`/固定エラーとして扱います（mcww 等の信頼できる状態源連携は承認・H5 の検討項目）。
+- Node の statusProbe は `mcww_status_probe.mjs` 経由で読み取り専用 `mcww -s rail status --json` を実行します（start/stop/autostop 等は実行しない）。`stopped` の場合は live/vehicles 通常取得を止め、statusProbe を60秒間隔のみ実行。`starting` は15秒間隔、`running` 復帰時に live/vehicles を再開。タイムアウト・解析失敗・不明状態は `degraded` とし、ポート失敗だけでは `stopped` にしません。`LIVE_STATUS_PROBE_DISABLED=true` はローカル試験用に無効化できます。実機 running と隔離ローカルでの stopped/starting/running 遷移を確認済みです。
 
 ### 4.4 ブラウザ transport・fallback
 
 - `HybridStreamTransport` は `fetch` ストリーム（`fetch('/api/stream', {headers:{Accept:'text/event-stream'},credentials:'same-origin'})`）を使用。`SseEventParser` はチャンク境界・CRLF・複数 data 行・コメント・最大イベントサイズ超過を処理（超過は fail-closed で fallback へ）。
 - SSE 接続失敗・404/503・非 SSE・ストリーム断・イベント過大時は **15秒 HTTP fallback** へ移行。`/api/live` と `/api/vehicles` を独立した単調時計スケジュール（初回位相をずらす）で取得し、前回完了後に15秒待つ方式ではないため周期が延びず、遅延時もバーストしません。失敗時は 15→30→60秒の有界バックオフ＋ジッター（最大25%相当）。SSE 接続中は HTTP fallback を並行実行しません。`?trainMode=hybrid` で 1Hz `/api/vehicles` を再開することはありません。
+- SSE から fallback へ移行した後も `sseRetryAfterFallbackMs`（既定 120秒）で SSE 主系を再試行し、成功すれば HTTP fallback を停止して SSE に復帰します。H5 の実切断（staging origin 再起動）で fallback 15秒周期と約120秒後の SSE 復帰を確認しました。
 - 接続時 401 は `onAuthExpired` で停止・ログイン誘導。タブ非表示は `visibilitychange` で接続/タイマー停止、復帰時は新規 SSE 接続（404なら fallback）。
 
 ## 5. 表示モード・切替・運用
 
 | モード | URL（ログイン後に付与） | 取得 | 表示 |
 |---|---|---|---|
-| 既定（互換） | なし | 既存 Phase 6 動作（Measured 1Hz＋Live15秒 / 自動fallback） | 既存どおり |
-| Hybrid（候補） | `?trainMode=hybrid` | SSE主系、障害時15秒 HTTP fallback（live/vehicles）、タブ非表示停止 | `観測補正済み推定` / `推定（観測途絶）` / `推定`。観測時刻の実測を現在の実測値と呼ばない。既存 UI の追尾・選択・詳細・2D/3D は共通モデルを利用 |
+| 既定（本番・Phase 6 互換） | なし（`DEFAULT_TRAIN_MODE` 未設定時） | 既存 Phase 6 動作（Measured 1Hz＋Live15秒 / 自動fallback） | 既存どおり |
+| ステージング既定（Hybrid） | なし（staging main Worker は `DEFAULT_TRAIN_MODE=hybrid`） | SSE主系、障害時15秒 HTTP fallback（live/vehicles）、タブ非表示停止 | `観測補正済み推定` / `推定（観測途絶）` / `推定` |
+| Hybrid | `?trainMode=hybrid`（または `?trainMode=hybrid&hybridDiag=1`） | 同上 | 同上。観測時刻の実測を現在の実測値と呼ばない。既存 UI の追尾・選択・詳細・2D/3D は共通モデルを利用 |
 | Estimate | `?trainMode=estimate` | Live 15秒のみ（`/api/vehicles` なし） | `推定`。比較・安全な代替 |
 | Measured（診断） | `?trainMode=measured` | Phase 6 実座標（1Hz＋補間）＋Live15秒 | `実座標`。明示診断用で、Hybrid からの自動 fallback にはしない |
 
-- ログイン後はクエリが引き継がれないため、**ログイン完了後に URL へ `?trainMode=...` を付けて開く**（またはリロード）。`?hybridDiag=1` 併用時のみ `window.__railMapHybridState()` でエンジン/transport の診断情報を取得可能（秘密情報なし）。
+- ログイン後はクエリが引き継がれないため、**ログイン完了後に URL へ `?trainMode=...` を付けて開く**（またはリロード）。ステージングではクエリなしで Hybrid、`?trainMode=estimate` / `?trainMode=measured` で比較可能。本番 Worker は `DEFAULT_TRAIN_MODE` 未設定のため既定は変更されていません。`?hybridDiag=1` 併用時のみ `window.__railMapHybridState()` でエンジン/transport と実データ holdout 集計（座標・IDなし）を取得可能です。
 - Hybrid は `computeLiveTrains` の Estimate 基準出力（Boilerplate 拡張: `baselineDescriptor` 等）を再利用し、確認済み観測トラックのみ補正して同じ列車 UID のモデルを置換する。未確認・未対応トラックは補正にも二重描画にも使わない。既存の推定便表示と観測専用トラックの重複は、確認済み同一 UID 置換と一対一割当で回避しています。
 - 2D/3D・選択・検索・追尾・詳細は既存の `getRenderableTrains()` を共有。Hybrid の車体形状は現時点では既存 `sampleTrainOnNetworkTrack` の均一車長モデルを再利用し、観測号車数・partial・品質はメタデータとして保持します（不均一車長の完全反映は未実装の制約）。観測補正による内部遅れを旅客案内の dev/発車時刻/ETA へ流用していません。
 
@@ -126,24 +131,26 @@ Worker 応答は `Content-Type: text/event-stream; charset=utf-8`, `Cache-Contro
 
 | 対象 | 設定 | 既定 | 備考 |
 |---|---|---|---|
-| Node origin SSE | `LIVE_SSE_DELIVERY_ALLOWANCE_MS` | `250` | 暫定。H5実測で確定 |
+| Node origin SSE | `LIVE_SSE_DELIVERY_ALLOWANCE_MS` | `250` | 暫定。H5 の 500ms 遅延注入でも受理。恒常上限は H6 で判断 |
+| Node origin statusProbe | `MCWW_BIN`, `MCWW_SERVER`, `MCWW_STATUS_TIMEOUT_MS`, `LIVE_STATUS_PROBE_DISABLED` | `~/.local/bin/mcww`, `rail`, `3000`, 無効 | 読み取り専用 status のみ。試験用に無効化可 |
+| Node origin 診断 | `GET /api/stream-stats` | — | `X-Live-Secret` 必須。クライアント数・取得回数・状態・RSS 等の集計のみ返す |
 | Worker SSE 上流 | `LIVE_STREAM_UPSTREAM_URL` | 未設定 | 未設定時 `/api/stream` は 404 `STREAM_DISABLED`（ブラウザは15秒 HTTP fallback） |
 | Worker SSE 寿命 | `STREAM_MAX_LIFETIME_SECONDS` | `SESSION_TTL_SECONDS` または `3600` | 接続を寿命で閉じ、再接続時に Cookie 再認証 |
-| ブラウザ | `HYBRID_DEFAULTS` / `HYBRID_TRANSPORT_DEFAULTS` | 本文記載の暫定値 | ゲイン・閾値・保持期間・バックオフは試験で調整し、運用者承認まで確定仕様としない |
+| Worker 既定モード | `DEFAULT_TRAIN_MODE` | 未設定 | staging main のみ `hybrid`。未設定なら従来どおり Phase 6 互換。許可値 `hybrid` / `estimate` / `measured` |
+| ブラウザ | `HYBRID_DEFAULTS` / `HYBRID_TRANSPORT_DEFAULTS` | 本文記載の暫定値 | `sseRetryAfterFallbackMs=120000` を含む。ゲイン・閾値・保持期間・バックオフは H6 承認まで確定仕様としない |
 
-**ロールバック**: ① URL から `?trainMode=hybrid` を外す（既定 Phase 6 動作へ即時復帰）② Worker の `LIVE_STREAM_UPSTREAM_URL` を削除して再デプロイすれば `/api/stream` は 404、既存 HTTP と Estimate/Measured は影響なし ③ Node origin は SSE ルートを残してもクライアント/HTTP需要がなければ上流取得・タイマーは動かない（必要なら旧 live_server へ戻す）④ H5 の Named Tunnel/DNS は承認済み撤去手順で削除。既存 HTTP API・R2・本番設定は変更しません。
+**ロールバック**: ① staging の既定を戻す場合は Worker の `DEFAULT_TRAIN_MODE` を削除して再デプロイ（本番は元々未設定）② URL から `?trainMode=hybrid` を外す、または `LIVE_STREAM_UPSTREAM_URL` を削除して再デプロイすれば `/api/stream` は 404、既存 HTTP と Estimate/Measured は影響なし ③ Node origin は SSE ルートを残してもクライアント/HTTP需要がなければ上流取得・タイマーは動かない ④ H5 の試験用 Named Tunnel と追加 CNAME は運用者承認済み撤去手順で削除（本番リソース・既存 DNS は変更しない）。
 
-## 7. H5（Cloudflare Named Tunnel 実通信試験）の承認依頼
+## 7. H5 実施済み試験環境・結果・残課題
 
-Quick Tunnel は SSE の実通信検証に使わない方針のため、以下を **未実施の提案** として提示します。既存本番 Tunnel・DNS は変更しません。
-
-- 提案リソース:
-  - 試験専用 Named Tunnel 名: `rail-map-staging-sse`（本番 `rail-map-live` とは別）
-  - 試験用ホスト名: `railmap-sse-staging.liquidcatmofu.dev`（2026-12-16 時点で Cloudflare DoH Status 3 = NXDOMAIN、未使用を確認）
-  - DNS: 上記ホストの CNAME を `<新規Tunnel ID>.cfargotunnel.com` へ1件追加（既存レコード変更なし）
-  - Tunnel ingress: `railmap-sse-staging.liquidcatmofu.dev` → `http://127.0.0.1:8790`（試験 Node origin のみ、`/api/stream` は `X-Live-Secret` 必須）、catch-all `http_service: http_status:404`。8888/8890/RCON/本番8789へは接続しない
-  - 試験 Worker（`rail-map-staging`）の環境変数 `LIVE_STREAM_UPSTREAM_URL=https://railmap-sse-staging.liquidcatmofu.dev/api/stream`。`LIVE_VEHICLES_UPSTREAM_URL` 等の既存設定は維持
-- 必要権限: Cloudflare アカウントの Tunnel 編集（`connectivity:admin` 相当）と、ゾーン `liquidcatmofu.dev` の **DNS 編集（`dns_records:edit` / `DNS:Edit`）**。現行 Wrangler OAuth トークンは `zone:read` のみで DNS 書き込み権限がなく、Phase 6 でも DNS API は 403 でした。運用者による OAuth 再許可（`wrangler login --scopes dns_records:edit --device` 等）または運用者による DNS レコード/トンネル作成の承認が必要です。
-- 追加費用: Workers Free/Tunnel/DNS の範囲内を想定（有料契約・追加サービスなし）。承認前にアカウントの当日使用量と 5,000 requests 上限の余裕を再確認します。
-- 撤去方法: 試験 Worker の `LIVE_STREAM_UPSTREAM_URL` を削除して再デプロイ → 試験用 Named Tunnel の接続/ルートを停止・削除 → 追加した CNAME 1件を削除 → ローカル設定/結果を整理。既存本番 Tunnel/DNS/Worker/R2 には触れない。
-- 承認後に実施する H5 検証: Named Tunnel 経由の SSE 実接続・イベント配送・圧縮/バッファリング・切断/再接続集中・Worker CPU/リクエスト・長時間接続のメモリ/AGE・認証寿命・Free枠消費・遅延上限（`sseDeliveryAllowanceMs`）の実測。Quick Tunnel の結果を SSE 合格根拠にしません。
+- 試験専用 Named Tunnel: `rail-map-staging-sse`（ID `c82bc502-3cef-4f68-852b-84a97e2d24b9`、Cloudflare 管理設定、systemd ユーザーサービス `rail-map-staging-sse-tunnel.service` で常時管理、4 connectors healthy）。
+- 試験用ホスト名: `railmap-sse-staging.liquidcatmofu.dev`。運用者が CNAME `railmap-sse-staging` → `c82bc502-3cef-4f68-852b-84a97e2d24b9.cfargotunnel.com`（Proxied）を1件追加済み。エージェントは DNS を変更していません。
+- Ingress: 上記ホスト → `http://127.0.0.1:8790`、catch-all `http_status:404`。origin は staging Node のみで、本番 8789・8888/8890/RCON 等へは接続しません。
+- staging Worker: `rail-map-staging` は `LIVE_UPSTREAM_URL` / `LIVE_VEHICLES_UPSTREAM_URL` / `LIVE_STREAM_UPSTREAM_URL` を Named Tunnel ホストへ向け、`DEFAULT_TRAIN_MODE=hybrid`。auth/public-route filtering/R2 read-only を維持。`rail-map-staging-estimate` は `/api/live` のみ Named Tunnel、`/api/vehicles` 404 `VEHICLES_DISABLED`、`/api/stream` 404 `STREAM_DISABLED` を維持。
+- 旧 Phase 6 quick Tunnel サービス `rail-map-staging-tunnel.service` は停止・無効化済み（ファイルはローカル履歴として残置）。本番 Worker・Node・Tunnel・DNS・R2・Minecraft 設定は未変更。
+- H5 実測結果（詳細は [phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md)）:
+  - 既定 Hybrid/SSE/15秒観測補正/連続描画/3D、Estimate・Measured モード、実データ holdout（317サンプル、中央値・平均改善、p95は僅差で悪化）、複数クライアント共有取得（3クライアントで上流取得は3回/36秒）、10分長接続（RSS +2.5MB、FD/ソケット増加なし）、500ms 遅延注入、staging origin 再起動による SSE 切断→15秒 fallback→約120秒後 SSE 復帰、Cloudflare Free 使用量（H5 窓の staging 合計 544 requests）を確認。
+  - mcww 読み取り専用 statusProbe は実機 running を確認。停止中60秒探索・取得抑制・starting/running 復帰は隔離ローカル結合で確認したが、**実 Minecraft の停止/再起動はプレイヤー在線（2人）のため未実施**。
+  - Cloudflare 使用量・有料プラン変更なし。無料枠 100,000 requests/日に対し当日 24h 合計約 7,119 requests（H5 開始前比の増分は staging +533、本番は通常変動）。
+- 未実施・残課題: 実 Minecraft 停止/再起動追従、1時間超の接続寿命試験、多数クライアント同時負荷、物理 GPU・人手操作回帰、P6-07 クライアント互換、公開 allowlist 世代変更の実 Cloudflare 強制、実データ高頻度真値による精度・停止検出遅れ評価。H6 で運用者が既定採用・調整値を判断します。
+- 撤去手順: `rail-map-staging` の `LIVE_STREAM_UPSTREAM_URL`/`DEFAULT_TRAIN_MODE` を削除して再デプロイ → `rail-map-staging-estimate` の upstream を戻すか削除 → 試験用 `rail-map-staging-sse-tunnel.service` を停止・無効化し Tunnel を削除 → 運用者が追加 CNAME 1件を削除 → ローカル設定/秘密 envを削除。本番リソース・既存 DNS・R2・本番 Worker は変更しません。
