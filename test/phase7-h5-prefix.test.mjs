@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -462,3 +464,51 @@ test('pre-fix: mcww statusProbe read-only mapping and command invocation (never 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('pre-fix: live_server /api/stream-stats is secret-protected and exposes only aggregate diagnostics', async () => {
+  const port = await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => resolve(p)); });
+  });
+  const child = spawn(process.execPath, ['generator/live_server.mjs'], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      LIVE_HOST: '127.0.0.1',
+      LIVE_PORT: String(port),
+      LIVE_UPSTREAM_SECRET: 'stats-test-secret',
+      LIVE_STATUS_PROBE_DISABLED: 'true',
+      MTR_API_URL: 'http://127.0.0.1:1',
+      MTR_UTILITIES_API_URL: 'http://127.0.0.1:1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      let out = '';
+      const timer = setTimeout(() => reject(new Error(`server did not start: ${out}`)), 5000);
+      const onData = (d) => { out += d.toString(); if (out.includes('Listening')) { clearTimeout(timer); resolve(); } };
+      child.stdout.on('data', onData); child.stderr.on('data', onData);
+      child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`server exited ${code}: ${out}`)); });
+    });
+    const base = `http://127.0.0.1:${port}`;
+    const noSecret = await fetch(`${base}/api/stream-stats`);
+    assert.equal(noSecret.status, 403);
+    const post = await fetch(`${base}/api/stream-stats`, { method: 'POST', headers: { 'X-Live-Secret': 'stats-test-secret' } });
+    assert.equal(post.status, 405);
+    const ok = await fetch(`${base}/api/stream-stats`, { headers: { 'X-Live-Secret': 'stats-test-secret' } });
+    assert.equal(ok.status, 200);
+    const body = await ok.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.statusProbeConfigured, false);
+    assert.equal(body.hub.clientCount, 0);
+    assert.equal(body.hub.stats.fetchLive, 0);
+    assert.equal(body.hub.stats.fetchVehicles, 0);
+    assert.equal(Number.isFinite(body.memory.rssBytes), true);
+    assert.equal(JSON.stringify(body).includes('stats-test-secret'), false);
+  } finally {
+    try { child.kill('SIGTERM'); } catch { /* ignore */ }
+  }
+});
+

@@ -6091,6 +6091,12 @@ async function bootstrap() {
     const params = new URLSearchParams(location.search);
     parsedMode = parseTrainMode(location.search);
     if (parsedMode) trainMode = parsedMode;
+    else {
+      const configuredDefault = typeof window !== 'undefined' ? window.__RAIL_MAP_DEFAULT_TRAIN_MODE : null;
+      if (configuredDefault === 'hybrid' || configuredDefault === 'estimate' || configuredDefault === 'measured') {
+        trainMode = configuredDefault;
+      }
+    }
     if (params.get('vehicleDiag') === '1') {
       vehicleDiagEnabled = true;
       initVehicleDiagnostics();

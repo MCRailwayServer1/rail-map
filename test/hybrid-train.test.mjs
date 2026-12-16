@@ -248,6 +248,11 @@ test('H-01/H-03/H-04 hybrid engine: 15s observation correction, station/intersta
   assert.ok(Math.abs(p1.s - 450) < 40, `hybrid s=${p1.s} expected near 450 (baseline 750)`);
   assert.ok(Math.abs(p1.s - 450) < Math.abs(750 - 450), 'hybrid holdout error should improve over baseline');
   assert.ok(p1.renderState.s <= 600 && p1.renderState.s >= 400, 'render state follows bounded motion');
+  const holdout = engine.getMetrics().holdout;
+  assert.ok(holdout.samples >= 3, `holdout samples=${holdout.samples}`);
+  assert.ok(holdout.hybrid.meanAbsErrorM <= holdout.baseline.meanAbsErrorM, JSON.stringify(holdout));
+  assert.ok(holdout.improved > 0, JSON.stringify(holdout));
+  assert.ok(holdout.intervalMs.median === 15000, JSON.stringify(holdout));
 });
 
 test('H-03/H-07 hybrid engine: stop hold, observation loss/retention, resume, freshness/sequence/session/zero/partial/invalidate', () => {

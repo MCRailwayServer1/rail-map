@@ -465,7 +465,20 @@ export class HybridStreamTransport {
     if (this._nextLivePerf === null || this._nextLivePerf < now - this.opts.intervalMs) this._nextLivePerf = now;
     if (this._nextVehiclesPerf === null || this._nextVehiclesPerf < now - this.opts.intervalMs) this._nextVehiclesPerf = now + Math.min(2000, Math.round(this.opts.intervalMs / 4));
     this._scheduleFallback();
+    this._scheduleSseRetry();
     this._runFallbackDue();
+  }
+
+  _scheduleSseRetry() {
+    if (this._sseRetryTimer !== null) return;
+    const delay = Math.max(1, Number(this.opts.sseRetryAfterFallbackMs) || 120000);
+    this._sseRetryTimer = this.setTimer(() => {
+      this._sseRetryTimer = null;
+      if (!this._fallbackActive || !this._active || !this._running) return;
+      // Retry the SSE primary after a bounded fallback period; if it still fails,
+      // _enterFallback re-arms this timer and HTTP fallback continues.
+      this._connectSseOrFallback();
+    }, delay);
   }
 
   _scheduleFallback() {

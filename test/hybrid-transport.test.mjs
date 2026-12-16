@@ -241,3 +241,56 @@ test('HybridStreamTransport refuses SSE events without delivery allowance and fa
   assert.equal(transport.stats.eventTooLarge, 1);
   assert.equal(transport.state.fallback, true);
 });
+
+test('HybridStreamTransport retries SSE after fallback period and returns to primary stream', async () => {
+  const sched = new FakeScheduler();
+  const calls = [];
+  let streamResponses = 0;
+  let push = null;
+  const transport = new HybridStreamTransport({
+    fetchImpl: async (url) => {
+      calls.push({ url, at: sched.now });
+      if (url === '/api/stream') {
+        streamResponses++;
+        if (streamResponses === 1) {
+          return new Response(JSON.stringify({ ok: false, error: 'STREAM_DISABLED' }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+        }
+        const stream = new ReadableStream({ start(c) { push = c; } });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (url === '/api/live') {
+        return new Response(JSON.stringify({ ok: true, serverTime: 1000, routes: {} }), { status: 200, headers: { 'Content-Type': 'application/json', 'X-Server-Time': '1000' } });
+      }
+      return new Response(JSON.stringify({ schemaVersion: 1, sessionId: 's', sequence: 1, capturedAt: 990, dimension: 'minecraft:overworld', partial: false, vehicles: [] }), { status: 200, headers: { 'Content-Type': 'application/json', 'X-Vehicle-Age-Ms': '20' } });
+    },
+    nowPerf: sched.nowPerf, setTimer: sched.setTimer, clearTimer: sched.clearTimer,
+    sseRetryAfterFallbackMs: 5000,
+    random: () => 0,
+  });
+  const vehicles = [];
+  transport.onVehicles = (d, m) => vehicles.push({ d, m });
+  transport.start(true);
+  await flush();
+  assert.equal(transport.state.fallback, true, 'initial 404 enters HTTP fallback');
+  assert.equal(calls.filter(c => c.url === '/api/stream').length, 1);
+  await sched.advance(4999);
+  assert.equal(calls.filter(c => c.url === '/api/stream').length, 1);
+  await sched.advance(1);
+  await flush();
+  assert.equal(calls.filter(c => c.url === '/api/stream').length, 2, 'SSE retried after fallback period');
+  assert.equal(transport.state.mode, 'sse');
+  assert.equal(transport.state.fallback, false);
+  const before = calls.length;
+  push.enqueue(new TextEncoder().encode(`event: vehicles\ndata: ${JSON.stringify({
+    schema: 'rail-map.sse/1', type: 'vehicles', emittedAtMs: 5000, ageUpperMs: 30, deliveryAllowanceMs: 250,
+    visibility: { generation: 'g1', validUntilMs: 600000 },
+    payload: { schemaVersion: 1, sessionId: 's', sequence: 2, capturedAt: 4990, dimension: 'minecraft:overworld', partial: false, vehicles: [] },
+  })}\n\n`));
+  await flush();
+  assert.equal(vehicles.length >= 1, true);
+  assert.equal(vehicles.at(-1).m.source, 'sse');
+  await sched.advance(60000);
+  assert.equal(calls.slice(before).filter(c => c.url !== '/api/stream').length, 0, 'no HTTP fallback while SSE open');
+  transport.stop();
+});
+

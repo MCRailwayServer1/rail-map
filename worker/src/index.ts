@@ -13,6 +13,7 @@ export interface Env extends AuthEnv {
   LIVE_VEHICLES_UPSTREAM_URL?: string; // Optional Tunnel URL serving Node origin /api/vehicles
   LIVE_STREAM_UPSTREAM_URL?: string; // Optional SSE endpoint (test-only named tunnel in H5)
   STREAM_MAX_LIFETIME_SECONDS?: string; // Max SSE relay connection lifetime before re-auth (default 3600)
+  DEFAULT_TRAIN_MODE?: string; // Optional staging default display mode ("hybrid" | "estimate" | "measured")
 }
 
 const TILE_RE = /^\/tiles\/(\d+)\/(-?\d+)\/(-?\d+)\.(jxl|webp|auto)$/;
@@ -340,6 +341,30 @@ const VEHICLE_ERROR_ALLOWLIST = new Set<string>([
   'VEHICLES_VISIBILITY_CHANGED',
   'VEHICLES_INVALID_AGE_HEADER',
 ]);
+
+type DefaultTrainMode = 'hybrid' | 'estimate' | 'measured';
+
+function parseDefaultTrainMode(raw: string | undefined): DefaultTrainMode | null {
+  const mode = String(raw || '').trim().toLowerCase();
+  if (mode === 'hybrid' || mode === 'estimate' || mode === 'measured') return mode;
+  return null;
+}
+
+async function serveIndexWithDefaultMode(request: Request, env: Env, mode: DefaultTrainMode): Promise<Response> {
+  const assetRes = await env.ASSETS.fetch(request);
+  if (!assetRes.ok || request.method === 'HEAD') return assetRes;
+  const html = await assetRes.text();
+  const configScript = `<script>window.__RAIL_MAP_DEFAULT_TRAIN_MODE=${JSON.stringify(mode)};</script>`;
+  const injected = html.includes('</head>')
+    ? html.replace('</head>', `${configScript}\n</head>`)
+    : `${configScript}\n${html}`;
+  const headers = new Headers(assetRes.headers);
+  headers.set('Content-Type', 'text/html; charset=utf-8');
+  headers.set('Cache-Control', 'private, no-cache');
+  headers.delete('Content-Length');
+  headers.delete('ETag');
+  return new Response(injected, { status: assetRes.status, headers });
+}
 
 function parseVehicleAgeHeader(raw: string | null): number | null {
   if (raw === null) return null;
@@ -777,6 +802,12 @@ export default {
       hdrs.set('X-Content-Type-Options', 'nosniff');
       hdrs.set('X-RailMap-SDK-Major', '1');
       return new Response(assetRes.body, { status: assetRes.status, headers: hdrs });
+    }
+
+    const defaultTrainMode = parseDefaultTrainMode(env.DEFAULT_TRAIN_MODE);
+    if (defaultTrainMode && request.method === 'GET'
+      && (url.pathname === '/' || url.pathname === '/index.html')) {
+      return serveIndexWithDefaultMode(request, env, defaultTrainMode);
     }
 
     return env.ASSETS.fetch(request);

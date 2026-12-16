@@ -152,3 +152,30 @@ test('Worker /api/stream cancels upstream when client cancels and enforces bound
   assert.equal(done, true, 'stream should close after bounded lifetime (~1s minimum)');
   assert.equal(upstreamCancelled, true);
 });
+
+test('Worker default train mode: staging config injects mode into index HTML only when configured and authenticated', async () => {
+  const assets = {
+    fetch: async () => new Response('<!doctype html><html><head><title>Rail Map</title></head><body></body></html>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=0' },
+    }),
+  };
+  const headers = await authHeader();
+  const unauth = await workerHandler.fetch(new Request('https://map.example.test/', {}), makeEnv({ ASSETS: assets, DEFAULT_TRAIN_MODE: 'hybrid' }));
+  assert.equal(unauth.status, 302);
+  assert.ok(String(unauth.headers.get('Location')).endsWith('/auth/login'));
+  const injected = await workerHandler.fetch(new Request('https://map.example.test/', { headers }), makeEnv({ ASSETS: assets, DEFAULT_TRAIN_MODE: 'hybrid' }));
+  assert.equal(injected.status, 200);
+  assert.equal(injected.headers.get('Content-Type'), 'text/html; charset=utf-8');
+  assert.equal(injected.headers.get('Cache-Control'), 'private, no-cache');
+  const html = await injected.text();
+  assert.ok(html.includes('window.__RAIL_MAP_DEFAULT_TRAIN_MODE="hybrid";'));
+  assert.ok(html.indexOf('__RAIL_MAP_DEFAULT_TRAIN_MODE') < html.indexOf('</head>'));
+  const indexHtml = await workerHandler.fetch(new Request('https://map.example.test/index.html', { headers }), makeEnv({ ASSETS: assets, DEFAULT_TRAIN_MODE: 'estimate' }));
+  assert.ok((await indexHtml.text()).includes('window.__RAIL_MAP_DEFAULT_TRAIN_MODE="estimate";'));
+  const legacy = await workerHandler.fetch(new Request('https://map.example.test/', { headers }), makeEnv({ ASSETS: assets }));
+  assert.equal((await legacy.text()).includes('__RAIL_MAP_DEFAULT_TRAIN_MODE'), false);
+  const invalid = await workerHandler.fetch(new Request('https://map.example.test/', { headers }), makeEnv({ ASSETS: assets, DEFAULT_TRAIN_MODE: 'legacy' }));
+  assert.equal((await invalid.text()).includes('__RAIL_MAP_DEFAULT_TRAIN_MODE'), false);
+});
+

@@ -422,6 +422,7 @@ export class HybridTrainEngine {
     this._authExpired = Boolean(extra.authExpired);
     this._visibility = { generation: null, validUntilPerf: Infinity };
     this._visibilityStale = false;
+    this._holdoutSamples = [];
     this._stats = {
       snapshotsAccepted: 0, snapshotsRejected: 0, observationsProcessed: 0,
       confirmed: 0, tentative: 0, unmatched: 0,
@@ -429,6 +430,7 @@ export class HybridTrainEngine {
       duplicateSequences: 0, sequenceGaps: 0, staleSequences: 0,
       correctionsApplied: 0, maxHistoryEntries: 0,
       visibilityInvalidations: 0, visibilityRecoveries: 0,
+      holdoutSamples: 0, holdoutImproved: 0,
     };
     this._resetReason = extra.reason || 'init';
   }
@@ -727,6 +729,28 @@ export class HybridTrainEngine {
         }
       }
       if (association === 'confirmed' && chosen) {
+        // One-step-ahead holdout telemetry on real observations: compare the previous
+        // observation's hybrid prediction at this capturedAt against the current actual
+        // observation and the baseline reference at the same time. Only aggregate errors are
+        // retained (no raw coordinates/IDs).
+        if (existing && existing.association === 'confirmed' && existing.state
+          && existing.baselineUid === chosen.model.uid && finite(chosen.ref?.s)) {
+          const holdoutDtMs = snapshot.capturedAt - existing.lastObservedAtMs;
+          if (holdoutDtMs > 0) {
+            const priorPrediction = this._predictTrackState(existing, snapshot.capturedAt);
+            if (priorPrediction && !priorPrediction.pathChanged
+              && finite(priorPrediction.s) && priorPrediction.runId === projection.runId) {
+              const baselineErrorM = Math.abs(projection.s - chosen.ref.s);
+              const hybridErrorM = Math.abs(projection.s - priorPrediction.s);
+              if (finite(baselineErrorM) && finite(hybridErrorM)) {
+                this._holdoutSamples.push({ dtMs: holdoutDtMs, baselineErrorM, hybridErrorM });
+                if (this._holdoutSamples.length > 512) this._holdoutSamples.shift();
+                this._stats.holdoutSamples++;
+                if (hybridErrorM <= baselineErrorM) this._stats.holdoutImproved++;
+              }
+            }
+          }
+        }
         const obsV = Math.max(0, Number(v.speedKmh) / 3.6);
         const ref = chosen.ref;
         const quality = projection.quality;
@@ -1109,6 +1133,30 @@ export class HybridTrainEngine {
   }
 
   getMetrics() {
+    const holdout = (() => {
+      const samples = this._holdoutSamples;
+      if (!samples.length) return { samples: 0, totalSamples: this._stats.holdoutSamples };
+      const base = samples.map((x) => x.baselineErrorM).sort((a, b) => a - b);
+      const hyb = samples.map((x) => x.hybridErrorM).sort((a, b) => a - b);
+      const dts = samples.map((x) => x.dtMs).sort((a, b) => a - b);
+      const q = (arr, p) => arr[Math.min(arr.length - 1, Math.max(0, Math.ceil(p * arr.length) - 1))];
+      const mean = (arr) => arr.reduce((a, b) => a + b, 0) / arr.length;
+      const summary = (arr) => ({
+        meanAbsErrorM: Number(mean(arr).toFixed(3)),
+        medianAbsErrorM: Number(median(arr).toFixed(3)),
+        p95AbsErrorM: Number(q(arr, 0.95).toFixed(3)),
+        maxAbsErrorM: Number(arr[arr.length - 1].toFixed(3)),
+      });
+      return {
+        samples: samples.length,
+        totalSamples: this._stats.holdoutSamples,
+        improved: this._stats.holdoutImproved,
+        improvedRatio: Number((this._stats.holdoutImproved / samples.length).toFixed(4)),
+        intervalMs: { min: Math.round(dts[0]), median: Math.round(median(dts)), max: Math.round(dts[dts.length - 1]) },
+        baseline: summary(base),
+        hybrid: summary(hyb),
+      };
+    })();
     return {
       sessionId: this._sessionId,
       sessionEpoch: this._sessionEpoch,
@@ -1119,6 +1167,7 @@ export class HybridTrainEngine {
       authExpired: this._authExpired,
       visibility: { ...this._visibility, stale: this._visibilityStale },
       visibilityStale: this._visibilityStale,
+      holdout,
       trackCount: this._tracks.size,
       stats: {
         ...this._stats,

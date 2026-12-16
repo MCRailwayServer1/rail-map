@@ -75,6 +75,39 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/api/stream-stats') {
+    if (req.method !== 'GET') {
+      res.writeHead(405, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+        Allow: 'GET',
+      });
+      res.end('{"ok":false,"error":"Method Not Allowed"}');
+      return;
+    }
+    if (!verifySecret(req.headers['x-live-secret'], SECRET)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end('{"error":"Forbidden"}');
+      return;
+    }
+    const memory = process.memoryUsage();
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'private, no-store' });
+    res.end(JSON.stringify({
+      ok: true,
+      serverTime: Date.now(),
+      uptimeSeconds: Math.round(process.uptime() * 1000) / 1000,
+      memory: {
+        rssBytes: memory.rss,
+        heapUsedBytes: memory.heapUsed,
+        heapTotalBytes: memory.heapTotal,
+        externalBytes: memory.external,
+      },
+      statusProbeConfigured: Boolean(statusProbe),
+      hub: streamHub.getInfo(),
+    }));
+    return;
+  }
+
   if (url.pathname === '/api/vehicles') {
     if (req.method !== 'GET') {
       res.writeHead(405, {
