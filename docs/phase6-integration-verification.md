@@ -1,5 +1,8 @@
 # Phase 6 横断結合検証記録（MTR Utilities External API v1 → 2D/3D 地図）
 
+
+> 最終更新注記（2026-12-16 16:45 JST）: 本文 1〜5章は初回時点の記録、6〜9章は実機 MOD・直接 Node origin・headless Chromium の記録です。最新の Cloudflare 試験環境実通信（CF-01〜10）、Workers redirect 修正、P6-01〜19 の最新状態と総合判定は **2.1・3・10章** を参照してください。手動試験案内は [phase6-manual-test-guide.md](./phase6-manual-test-guide.md)、Phase 7 設計比較は [phase7-transport-efficiency-design.md](./phase7-transport-efficiency-design.md) です。
+
 ## 1. 対象・実行環境・変更範囲
 
 | 項目 | 値 |
@@ -289,31 +292,31 @@
 - **次の対応**: 変更承認時にバックアップ取得・復元手順を確定し、隔離環境または非破壊確認を実施
 - **承認の要否**: 要（実変更・復元）
 
-### 2.1 受け入れ試験の最終状態（2026-12-16 15:30 JST 時点）
+### 2.1 受け入れ試験の最終状態（2026-12-16 16:45 JST 時点）
 
-上記の各詳細節は初回時点の記録です。その後の実機 MOD・Node origin・MTR ループバック・実ブラウザ試験（6〜9章）を反映した最終状態は次のとおりです。条件が複数ある行は根拠ごとに分けます。
+上記の各詳細節は初回時点の記録です。その後の実機 MOD・Node origin・MTR ループバック・実ブラウザ試験・Cloudflare 試験環境実通信試験（6〜10章）を反映した最終状態は次のとおりです。条件が複数ある行は根拠ごとに分けます。
 
 | ID | 最終状態 | 根拠・条件 |
 | --- | --- | --- |
-| P6-01 | PASS（自動・実ブラウザ回帰） | rail-map 100/100・typecheck、mtr-utilities Java 21 自己テスト 17 グループ+子 JVM 4 モード、実ブラウザ機能回帰（UI エラー 0） |
+| P6-01 | PASS（自動・実ブラウザ回帰） | rail-map 101/101・typecheck（Workers redirect 回帰 1 件追加）、mtr-utilities Java 21 自己テスト 17 グループ+子 JVM 4 モード（変更なし）、実ブラウザ機能回帰（UI エラー 0） |
 | P6-02 | PASS（mock・偽時計） | V-R08 期限切れ・更新失敗・並行・TTL・all/public 分離試験 |
 | P6-03 | PASS（自動 + 実ブラウザ自動） | V-R09 状態試験、headless Chromium の 3D 診断 ON/OFF 画像差分 8.02%、鮮度切れ後の消去・復旧 |
 | P6-04 | PASS（自動・コード根拠） | JSON Worker 公平性・BoundedFailureLogger 60 秒制限 |
 | P6-05 | PASS（実 MOD 実応答・合成 fixture・実ブラウザ） | 実 MOD API の実データ契約確認、本番シリアライザー合成 fixture 結合、実ブラウザ 72〜80 台の検証。実データ由来 fixture のコミットは未実施（生データ保存は別承認） |
 | P6-06 | PASS（実 MTR 実レスポンス + Node public フィルタ） | MTR 4.0.5 JAR 契約、実 MTR routes 80（hidden true 6 / false 74）、Node HTTP 本文で非公開・null route 除外。隔離実機での `all` は未実施 |
-| P6-07 | NOT_RUN | 実 Forge/MTR クライアント（旧 v0.2.1・MOD なし・新→旧・JourneyMap）が必要 |
+| P6-07 | NOT_RUN（案内整備済み・運用者実施待ち） | 実 Forge/MTR クライアント（旧 v0.2.1・MOD なし・新→旧・JourneyMap）が必要。手順は [phase6-manual-test-guide.md](./phase6-manual-test-guide.md) 6章 |
 | P6-08 | PASS（自動・プロセス内）/ NOT_RUN（実機無効・ポート競合） | API disabled/ポート競合/起動失敗の自己テストは PASS。実 Minecraft での無効化・競合確認は未実施 |
 | P6-09 | PASS（自動・子 JVM・実機 mcww 停止/起動） | Java 21 子 JVM 4 モード自然終了、mcww による実機停止・起動・ポート解放・旧セッション拒否 |
 | P6-10 | PASS（実 API 契約・実ブラウザ描画）/ NOT_RUN（実ワールド目視照合） | 実車両 72〜90 台の ID・号車 index・XYZ・寸法・partial・RSS/CPU 等契約検証と 2D/3D 描画整合。プレイヤー目視での位置真値照合は未実施 |
 | P6-11 | PASS（正常 TPS・有界キュー）/ NOT_RUN（低 TPS・過負荷） | 実機 8Hz×5 秒・4Hz×10 秒で capturedAt 間隔 median 250ms（約 4Hz）、1 in-flight、2 worker/キュー 16/backlog 16 を確認。低 TPS・遅い接続・過負荷計測は未実施 |
-| P6-12 | PASS（ローカル結合・実 Node origin 直接・実ブラウザ）/ NOT_RUN（実 Tunnel/Worker 経由） | 実 MTR/MOD への直接 HTTP、公開フィルタ、既存 `/api/live`、実ブラウザ結合を確認。Tunnel/Worker の設定変更・デプロイは保留 |
-| P6-13 | PASS（MOD/Node/ブラウザ境界）/ NOT_RUN（実 Tunnel/Worker 境界） | 401/403/405、固定エラーコード、鮮度、公開範囲、秘密非漏洩、ブラウザ障害遷移を確認。実 Worker 認証境界・Tunnel は保留 |
-| P6-14 | PASS（実ブラウザ自動操作・実データ）/ NOT_RUN（人手目視・物理 GPU） | headless Chromium 156 で 2D/3D 切替・選択・追尾・詳細・編成/向き不明表示・地図操作を確認、詳細と編成の整合、WebGL glError 0、UI エラー 0。人手による目視・物理 GPU は未実施 |
-| P6-15 | PASS（実ブラウザ合成障害・Node 実再起動）/ NOT_RUN（実機意図障害の実ブラウザ） | 通信断/502、503、鮮度超過、遅延タイムアウト、0 本、partial、セッション変更、旧応答遅延、タブ非表示・復帰、再起動後復旧。障害注入は一時ローカル中継の合成データ |
-| P6-16 | PASS（自動 + 実ブラウザ回帰） | 発車標 6 件、経路探索 LIVE 候補、駅/路線詳細、SDK 200・18 exports、推定表示、地図操作、既存テスト 100/100 |
-| P6-17 | PASS（実データ同時刻比較・除外集計・JSON 出力）/ 参考（人手目視未実施） | 実ブラウザ `?vehicleDiag=1` で手動対応 2 行（一意な路線名ラベルの自動補助選択）・同一 capturedAt 比較 18 サンプル、除外集計 unmatched=776、JSON 出力 18 件、生データ非保存。人手による地図目視対応・真値照合は未実施、停止状態は同一ラベル対応なしのため N/A |
-| P6-18 | PASS（参考：headless Chromium ブラウザ性能 + Node 合成）/ NOT_RUN（物理 GPU・長時間・本番負荷・許容判断） | 2D/3D の FPS/フレーム時間、heap、レンダラー task 比率、API 頻度/サイズ、補間クランプ 0、推定表示比較を取得（SwiftShader 制約あり）。長時間稼働・本番相当負荷・運用者許容判断は未実施 |
-| P6-19 | PASS（手順・非破壊復元確認・自動無効化経路）/ NOT_RUN（実変更後の実ロールバック） | v0.2.1 バックアップ・SHA-256・復元シミュレーション、8890/8888 追加設定のロールバック手順、disabled 404・旧セッション拒否を確認。実機ロールバックは未実施 |
+| P6-12 | PASS（ローカル結合・実 Node origin 直接・実ブラウザ・Cloudflare 試験環境実経路） | 分離した試験 Worker `rail-map-staging`→quick Tunnel→試験 Node origin 8790→8888/8890 で `/api/live`・`/api/vehicles` の実通信を確認（10章 CF-01）。本番 origin/Tunnel/Worker は未変更・本番未反映 |
+| P6-13 | PASS（MOD/Node/ブラウザ境界・Cloudflare 試験環境実境界） | 401/403/405、固定エラーコード、鮮度、公開範囲、秘密非漏洩、ブラウザ障害遷移を確認。試験 Worker の通常・version preview・alias URL の認証境界、origin/Tunnel のシークレット境界、実経路の障害・鮮度・公開フィルタを確認（10章 CF-02〜08）。本番 Worker/Tunnel は未変更 |
+| P6-14 | PASS（実ブラウザ自動操作・実データ）/ NOT_RUN（人手目視・物理 GPU） | headless Chromium 156 で 2D/3D 切替・選択・追尾・詳細・編成/向き不明表示・地図操作を確認、詳細と編成の整合、WebGL glError 0、UI エラー 0。Cloudflare 試験環境 URL と手順を用意済み。人手による目視・物理 GPU は未実施（[phase6-manual-test-guide.md](./phase6-manual-test-guide.md) 3章） |
+| P6-15 | PASS（実ブラウザ合成障害・Node 実再起動・Cloudflare 実経路合成障害）/ NOT_RUN（実機意図障害の実ブラウザ） | 通信断/502、503、鮮度超過、遅延タイムアウト、0 本、partial、セッション変更、旧応答遅延、タブ非表示・復帰、再起動後復旧。Cloudflare 実経路でも合成 fault server で 502/503/504/503 stale と復旧、0 本/partial を確認（10章 CF-06）。実 Minecraft の意図障害は未実施 |
+| P6-16 | PASS（自動 + 実ブラウザ回帰）/ NOT_RUN（物理 GPU 人手確認） | 発車標 6 件、経路探索 LIVE 候補、駅/路線詳細、SDK 200・18 exports、推定表示、地図操作、既存テスト 101/101。Cloudflare 試験環境は実座標用と推定のみ補助の両 URL を用意（[phase6-manual-test-guide.md](./phase6-manual-test-guide.md) 3章） |
+| P6-17 | PASS（実データ同時刻比較・除外集計・JSON 出力）/ 参考（人手目視未実施） | 実ブラウザ `?vehicleDiag=1` で手動対応 2 行（一意な路線名ラベルの自動補助選択）・同一 capturedAt 比較 18 サンプル、除外集計 unmatched=776、JSON 出力 18 件、生データ非保存。人手による地図目視対応・真値照合は未実施、停止状態は同一ラベル対応なしのため N/A。Cloudflare 試験環境の `?vehicleDiag=1` と手順を用意（[phase6-manual-test-guide.md](./phase6-manual-test-guide.md) 5章） |
+| P6-18 | PASS（参考：headless Chromium ブラウザ性能 + Node 合成 + Cloudflare 実経路実測）/ NOT_RUN（物理 GPU・長時間・本番負荷・許容判断） | 2D/3D の FPS/フレーム時間、heap、レンダラー task 比率、API 頻度/サイズ、補間クランプ 0、推定表示比較を取得（SwiftShader 制約あり）。Cloudflare 実経路で RTT・CPU・RSS・圧縮前後サイズ・Free 使用量を取得（10章 CF-09）。長時間稼働・本番相当負荷・物理 GPU での運用者許容判断は未実施（比較用手順と推定専用補助 URL を用意） |
+| P6-19 | PASS（手順・非破壊復元確認・自動無効化経路・試験環境撤去手順）/ NOT_RUN（実変更後の実ロールバック・試験環境撤去） | v0.2.1 バックアップ・SHA-256・復元シミュレーション、8890/8888 追加設定のロールバック手順、disabled 404・旧セッション拒否を確認。試験環境の停止・撤去手順を [phase6-manual-test-guide.md](./phase6-manual-test-guide.md) 8章に整備（手動試験用に環境は維持、撤去未実施）。実機ロールバックは未実施 |
 
 ---
 
@@ -321,13 +324,14 @@
 
 ### リリース判定
 
-- **候補ビルド可**: 満たす。V-R08/V-R09/M-R01/M-R02 の修復、M-R04 ライフサイクル確認、両リポジトリ自動回帰（rail-map 100/100・型検査、mtr-utilities build・自己テスト 17 グループ + 子 JVM 4 モード）、実機 MOD v0.3.0 単体、実 Node origin 結合、MTR 8888 ループバック直接接続、headless Chromium による実ブラウザ結合・障害・診断・性能計測が成功。
-- **実機試験合格**: 満たさない。未実施・保留の必須条件が残るため:
-  - **P6-07**: 旧 v0.2.1 / MOD なし / 新→旧 / JourneyMap の実 Forge クライアント互換。
-  - **P6-12**: 実 Tunnel / Worker 経由の `/api/vehicles` 接続（既存 Node origin 更新・Tunnel/Worker 変更は保留）。
-  - **P6-18**: 物理 GPU・実ブラウザ人手体感、長時間稼働、本番相当負荷、運用者による性能許容判断（headless SwiftShader の 3D 数値は本番判断に使わない）。
-  - 補助条件: 実ワールドでの人手目視位置照合（P6-10）、人手による診断対応・真値照合（P6-17）、実機意図障害の実ブラウザ確認（P6-15）、実機無効・ポート競合確認（P6-08）は未実施。
-- **本番反映可**: 満たさない。上記に加え、変更計画・バックアップ・ロールバック・運用者承認が未取得。main マージ・タグ・正式リリースは未実施。
+- **候補ビルド可**: 満たす。V-R08/V-R09/M-R01/M-R02 の修復、Workers redirect 互換修正、M-R04 ライフサイクル確認、両リポジトリ自動回帰（rail-map 101/101・型検査、mtr-utilities 変更なし・自己テスト 17 グループ + 子 JVM 4 モード）、実機 MOD v0.3.0 単体、実 Node origin 結合、MTR 8888 ループバック直接接続、headless Chromium による実ブラウザ結合・障害・診断・性能計測、Cloudflare 試験環境での CF-01〜CF-10 実通信検証が成功。
+- **実機試験合格**: 満たさない。Cloudflare 試験環境の実通信経路（P6-12・13 相当）は確認したが、未実施・保留の必須条件が残るため:
+  - **P6-07**: 旧 v0.2.1 / MOD なし / 新→旧 / JourneyMap の実 Forge クライアント互換（手順整備済み・運用者実施待ち）。
+  - **P6-14・P6-16**: 物理 GPU 実機での人手目視・操作・既存機能回帰確認（headless Chromium 自動試験は成功、手順整備済み）。
+  - **P6-17**: 人手による同一車両対応付け・真値照合と状態別精度集計（ロジックと参考集計は成功、手順整備済み）。
+  - **P6-18**: 物理 GPU・実ブラウザ人手体感、長時間稼働、本番相当負荷、運用者による性能許容判断（Cloudflare 実経路の参考実測と理論値は取得済み、headless SwiftShader の 3D 数値は本番判断に使わない）。
+  - 補助条件: 実ワールドでの人手目視位置照合（P6-10）、実機意図障害の実ブラウザ確認（P6-15）、実機無効・ポート競合確認（P6-08）は未実施。
+- **本番反映可**: 満たさない。試験環境の検証結果は本番 Worker・Node origin・Tunnel の変更承認を意味しない。本番は未変更であり、変更計画・バックアップ・ロールバック・運用者承認が未取得。main マージ・タグ・正式リリースは未実施。
 
 ### 新規発見事項
 
@@ -336,7 +340,9 @@
 3. **診断オーバーレイ（修正済み・重大度: 中）**: 修正前は失効・401・disabled・タブ復帰で旧診断ゴースト/比較線/候補が残り得た。V-R09 修正で現在値のみ表示・復旧時再評価に変更済み。
 4. **診断パネルと上部ボタンの重なり（修正済み・軽微）**: 1440×900 で `?vehicleDiag=1` パネル（`top: 64px`）が折り返し 2 行の上部バー下端と重なり、3D 切替ボタン付近のクリックを遮っていた。`top` / `max-height` を `var(--topbar-h)` 基準へ変更し、実ブラウザで通常クリックによる 3D 切替を再確認（実行コード SHA `6ab2d41a2a647636e408414d9a77de0d1af07a3c`）。
 5. **ブラウザ性能の計測制約（未解決・制約）**: headless Chromium + SwiftShader では 3D が 2D より大幅に低 FPS（実座標 14.7fps 通常 / 7.2fps 追尾、推定 15.5/13.9fps、2D は約 60fps）となった。ソフトウェア描画の参考値であり、物理 GPU 実機で再計測し運用者と許容値を決める必要がある。3D 追尾時の CPU task 比率が 100% を超える値は CDP 指標の集計定義によるため、単純な単一スレッド CPU% と解釈しない。
-6. **実機未確認（残課題・重大度: リリース判定ブロッカー）**: 旧 Forge/MTR クライアント互換、実 Tunnel/Worker 経由、物理 GPU での実ブラウザ性能・長時間安定性、本番相当負荷・許容判断。
+6. **実機未確認（残課題・重大度: リリース判定ブロッカー）**: 旧 Forge/MTR クライアント互換、物理 GPU での実ブラウザ人手操作・性能・長時間安定性、人手位置精度、本番相当負荷・許容判断。Cloudflare 試験環境の実通信経路（実 Tunnel/Worker 相当）は 10章で確認済みだが、本番反映は未承認。
+7. **Workers 互換不具合（修正済み・重大度: 中〜高）**: Worker の `/api/vehicles` が `redirect: 'error'` で上流 fetch していたため、`compatibility_date = "2026-01-01"` の Cloudflare Workers ではリクエスト送信前に `TypeError` となり、正常な origin でも 502 `VEHICLES_UPSTREAM_ERROR` になっていた。`redirect: 'manual'` に変更し、3xx 応答を明示的にキャンセルして 502 `VEHICLES_UPSTREAM_REDIRECT` を返すよう修正（`c70c5fb`）。回帰テスト追加。試験 Worker は修正後コードでデプロイし、本番 Worker は未再デプロイ。
+8. **Free 枠・既存契約の確認事項（要確認）**: Workers はアカウント `standard` / Teams Free Base（price 0）で Free 枠内。一方、アカウントには 2026-12-12 作成の既存 R2 Paid サブスクリプション（price 0 の pay-as-you-go）が元から存在し、今回の作業で契約・課金変更や R2 書き込みは行っていない。R2 は無料枠内（Storage 10GB、Class A 1M/月、Class B 10M/月）だが、運用者が必要に応じて契約状態を確認する項目として記録する。
 
 ### 計測結果サマリ（実測と机上の区別）
 
@@ -354,7 +360,11 @@
 | 補間クランプ率（実ブラウザ診断） | 2D 0件/348 frames、3D 0件/93 frames（計測区間） | headless Chromium、累計起動時 3 件 |
 | 位置精度同時刻比較（参考） | n=18、3D距離 median 12.96m / p95 167.31m / max 167.31m、水平 12.93m、Y 差 0 / 1.72 / 1.72m、速度差 -1.18 / 17.11 / 17.11km/h | 実データ・手動対応 2 行（一意ラベル自動補助選択）・headless Chromium。人手目視真値・停止状態は未確認 |
 | Minecraft TPS/MSPT/heap/RSS/GC/CPU（性能条件 A〜E） | N/A | 本番相当負荷・長時間は未承認・未実施 |
-| Worker/Tunnel 実通信・RTT・エラー率 | N/A | Tunnel/Worker 変更は保留 |
+| Worker/Tunnel 実通信・RTT・エラー率 | 試験環境 実経路で成功。CF-01〜10、Workers 使用量 122 requests/0 invocation errors、Workers CPU P50 1.439ms / P90 2.573ms（tail 個別 0〜2ms） | 実測（Cloudflare 試験環境・2026-12-16） |
+| Cloudflare 試験 `/api/vehicles` RTT・サイズ | 通常時 min 91.0ms / median 98.9ms（別バッチ median 95.2ms、冷初回 686.7ms）/ p95・max 198.6ms（別バッチ p95 686.7ms は冷初回込み）。無圧縮 65,447〜66,687 bytes、Brotli 13,337 bytes（約20.0%） | 実測（クライアント壁時計、Cloudflare 経由） |
+| Cloudflare 試験 `/api/live` | 36,250〜36,521 bytes、Brotli 7,465 bytes（約20.6%）；routes/timings 47、serverTime 一致、到着補正 47路線中7路線（trip 7件）変化を確認 | 実測（Cloudflare 試験環境） |
+| Cloudflare 試験 Node origin リソース | 約7秒・8リクエストで CPU 約142ms（1コア約2.0%）、RSS 76.3→85.2MB、HWM 85.8MB、cgroup MemoryCurrent 21.8→29.1MB、MemoryPeak 32.8MB；Tunnel RSS 約44.6MB | 実測（補助計測・本番容量ではない） |
+| Cloudflare 試験 静的アセット圧縮 | root HTML 22,339→7,194B（32.2%）、app.js 231,423→61,619B（26.6%）、manifest.json 7,171→2,233B（31.1%）、タイル 69,174B（JXL） | 実測（Brotli、`run_worker_first` の Worker request 対象） |
 
 ## 4. 運用者への承認依頼（未実行・実行計画）
 
@@ -629,3 +639,100 @@ fault proxy は実 MOD/MTR に負荷をかけず、合成 snapshot を返す。�
 - `mcww` 状態は runtime running / online 1 / 維持された自動停止設定のまま（プレイヤー接続中のため停止・再起動は行っていない）。`8888`/`8890` ループバック公開、v0.3.0、External API 設定、トークン、バックアップはハッシュ不変。
 - 結果 JSON（秘密・生座標なし）: `~/minecraft/phase6-20261216/results/browser-test.json`、`browser-diag-3d-screenshot-diff.json`、`browser-shots/`（ローカルのみ、リポジトリ未コミット）。
 - コード修正: `worker/public/style.css`（診断パネルと上部バーの重なり解消、SHA `6ab2d41`）。`npm test` 100/100、`npm run typecheck` 成功。
+
+---
+
+## 10. Cloudflare 試験環境構築・実通信試験（2026-12-16 16:15〜16:45 JST）
+
+### 10.1 方針・構成・実行コード
+
+- **分離方針**: 既存ドメイン `liquidcatmofu.dev` の本番 DNS は変更せず、既存の本番 `rail-map-live.service`（127.0.0.1:8789）・`rail-map-tunnel.service`・本番 Worker `rail-map`・本番 custom domain・R2 には一切変更を加えていません。Cloudflare OAuth トークンに DNS 書き込み権限がなく（`/zones/:id/dns_records` は 403）、権限追加も行っていないため、試験用 DNS レコード・named Tunnel は作成せず、**Cloudflare の一時 quick Tunnel と Workers Free の `workers.dev` URL** で実通信経路を構成しました。quick Tunnel は試験用 Node origin のみを中継し、既存 origin・本番 Tunnel には接続しません。
+- **実行コード SHA**: `c70c5fb21a42a173832cb7e6a9529c6827ce6677`（`feature/vehicle-live-api`。基準 HEAD `2f7ca9565246c6f599108a66f1087e70b9cbdf5a` に Workers redirect 修正を追加。文書更新は別コミット）。mtr-utilities は変更なし（`1d4631d7f3c58a6e8c683ce464dd8543ede90023` のまま）。
+- **構成図（秘密値なし）**:
+
+```text
+ブラウザ（実座標 / 推定のみ補助 / ?vehicleDiag=1）
+  │ HTTPS, test-only password auth (Cookie, 1h)
+  ▼
+Cloudflare Workers Free
+  ├─ rail-map-staging (version 8ac4a7a8-4e36-4fa4-8ba9-519a5b4bbfe8)
+  │    AUTH_MODE=password, R2 rail-map-tiles read-only, run_worker_first=true
+  │    LIVE_UPSTREAM_URL       = <quick-tunnel>/api/live
+  │    LIVE_VEHICLES_UPSTREAM_URL = <quick-tunnel>/api/vehicles
+  │    LIVE_UPSTREAM_SECRET    = test-only random secret
+  │
+  └─ rail-map-staging-estimate (version 363a01ae-91e9-4153-8b90-5447f82cedd9)
+       /api/vehicles = 404 VEHICLES_DISABLED, /api/live = same quick tunnel
+  │
+  ▼ Cloudflare quick Tunnel (trycloudflare.com, test-only hostname)
+cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8790
+  ▼ X-Live-Secret required (no/wrong secret = 403)
+rail-map-staging-live.service (separate Node origin, 127.0.0.1:8790)
+  ├─ MTR_API_URL=http://127.0.0.1:8888 (MTR standard API loopback)
+  ├─ MTR_UTILITIES_API_URL=http://127.0.0.1:8890 (MOD External API v1 loopback)
+  ├─ LIVE_VEHICLES_VISIBILITY=public (explicit MTR hidden=false allowlist)
+  └─ separate ~/.config/rail-map/staging-live.env (0600), no production secret reuse
+```
+
+- **試験専用リソース一覧**:
+
+| 種別 | 名前・場所 | 設定・備考 |
+|---|---|---|
+| Node origin | `rail-map-staging-live.service` / `~/.config/systemd/user/rail-map-staging-live.service` | `127.0.0.1:8790`、`LIVE_SERVER_CACHE_MS=5000`、`staging-live.env`（0600、別ランダム `LIVE_UPSTREAM_SECRET`）。本番 8789 とは別 PID・別ポート。 |
+| Tunnel | quick Tunnel プロセス（PID ファイルは `~/minecraft/phase6-20261216/cloudflare-staging/tunnel.pid`） | `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8790`。公開ホスト名は `thereafter-eligibility-mostly-deaf.trycloudflare.com`。DNS レコード・named Tunnel は未作成。再起動すると URL が変わるため、その場合は試験 Worker を再デプロイ（手順は手動試験案内）。 |
+| 実座標用 Worker | `rail-map-staging`（`https://rail-map-staging.liquidcatmofu.workers.dev`） | `worker/wrangler.staging.toml` を新規追加（追跡ファイルに URL/秘密なし）。`AUTH_MODE=password`、専用ランダム `MAP_PASSWORD`/`SESSION_SECRET`/`LIVE_UPSTREAM_SECRET`。`preview_urls=false`（version/alias URL は有効化して認証境界検証後に無効化、最終 404）。R2 `rail-map-tiles` は参照のみ（コードに put/delete なし）。 |
+| 推定のみ補助 Worker | `rail-map-staging-estimate`（`https://rail-map-staging-estimate.liquidcatmofu.workers.dev`） | P6-18 の同一条件比較用。同一設定・同一試験用認証、`LIVE_VEHICLES_UPSTREAM_URL` なし（認証後 `/api/vehicles` は 404 `VEHICLES_DISABLED`）、`/api/live` は同じ quick Tunnel。デプロイ直後の伝播過渡で unauth `/api/vehicles` が Cloudflare 1042 を返したが、伝播後は未認証 401・root/app.js 302 を再確認（認証バイパスなし）。 |
+| 試験用認証情報 | `~/minecraft/phase6-20261216/cloudflare-staging/operator-manual-test-credentials.txt`（0600） | URL と試験専用パスワードのみ。session secret・上流 token は含めない。報告・チャット・Git へ値は記載しない。 |
+| 検証結果・ローカル成果物 | `~/minecraft/phase6-20261216/cloudflare-staging/` | `cf-final-results.json`、`cf-metrics-supplement.json`、`cf-usage-final.json`、`auth-boundary-test.json`、`estimate-worker-check.json`、`cf-worker-tail-summary.jsonl` ほか（秘密値・生データなし、ローカルのみ）。 |
+
+- **設定差分（秘密値を除く）**: `worker/wrangler.staging.toml` を追加（`name = "rail-map-staging"`、`main = "src/index.ts"`、`compatibility_date = "2026-01-01"`、`preview_urls = false`、`[assets] directory = "./public", binding = "ASSETS", run_worker_first = true`、R2 `MAP_BUCKET = rail-map-tiles`、vars `AUTH_MODE=password`, `SESSION_TTL_SECONDS=3600`, `TILE_CACHE_SECONDS=3600`, `LIVE_CACHE_SECONDS=10`）。`LIVE_UPSTREAM_URL`・`LIVE_VEHICLES_UPSTREAM_URL` は quick Tunnel の `/api/live`・`/api/vehicles`、秘密は `--secrets-file` で投入。本番 `worker/wrangler.toml`・gitignore 済み `worker/wrangler.local.toml`・本番 systemd unit・`live.env`・本番 Tunnel・本番 DNS・R2 は変更していません。
+- **試験環境の起動・停止・撤去・手動試験手順**: [phase6-manual-test-guide.md](./phase6-manual-test-guide.md) に記載（認証値は同ガイドのローカルファイル参照のみ）。
+- **Free 利用条件の確認**: アカウントは `standard` / `Teams Free Base`（price 0）、Workers Free 100,000 requests/日を本番と共有。既存 R2 Paid サブスクリプション（2026-12-12 作成、price 0 pay-as-you-go）は元から存在し、今回変更なし。R2 は参照のみ。試験前に本番含む 24 時間使用量と R2 オブジェクト数（`rail-map-tiles` 4,281 / 115MB、`rail-map-sites` 69 / 27.8MB）を記録し、自動試験は追加 5,000 requests 以下を上限として実施しました。
+
+### 10.2 発見・修正した不具合（Workers redirect 互換）
+
+- 試験 Worker 初回デプロイ後の `/api/vehicles` が 502 `VEHICLES_UPSTREAM_ERROR` となりましたが、同じ試験 Node origin への直接リクエストは 200、quick Tunnel 経由の認証付きリクエストも 200 でした。
+- 原因は `worker/src/index.ts` の `/api/vehicles` 上流 fetch が `redirect: 'error'` を指定していたことです。Cloudflare Workers は `compatibility_date` が 2026-12-22 より前だと `redirect: 'error'` をリクエスト送信前に拒否して `TypeError` になるため（公式 Request docs で確認）、正常応答でも 502 になっていました。
+- 修正: `redirect: 'manual'` に変更し、`upRes.redirected` または 3xx 応答を明示的に本文キャンセルして 502 `VEHICLES_UPSTREAM_REDIRECT` にする処理を追加（既存の上流リダイレクト拒否契約は維持）。`test/vehicle-worker.test.mjs` に 302 応答で `VEHICLES_UPSTREAM_REDIRECT` を返し `Location` を転送しない回帰テストを追加しました（テスト 100→101 件）。
+- 修正をコミット `c70c5fb` とし、試験 Worker を修正後コードで再デプロイして CF 試験を実施しました。**本番 Worker `rail-map` は再デプロイしていません**（本番の既存デプロイは 2026-12-15 のまま）。
+
+### 10.3 CF-01〜CF-10 実通信試験結果
+
+試験方法: 実 MOD/MTR への負荷・障害・再起動は行わず、異常系は試験 Node origin を一時停止して同じ 8790 ポートに置いた合成 fault server（実 Minecraft 不使用の合成データ・固定エラー）で再現しました。すべての確認で秘密値を結果へ保存せず、非公開路線 ID・名称の漏洩走査も行っています。数値は 2026-12-16 16:36〜16:41 JST の実測です。
+
+| ID | 判定 | 実施内容・実測結果 |
+|---|---|---|
+| CF-01 | PASS | 試験 Worker 設定の upstream は quick Tunnel の `/api/live`・`/api/vehicles`、origin は `127.0.0.1:8790`（本番 8789 ではない、別 PID）。試験 Node origin の環境は `LIVE_HOST=127.0.0.1`, `LIVE_PORT=8790`, `MTR_API_URL=http://127.0.0.1:8888`, `MTR_UTILITIES_API_URL=http://127.0.0.1:8890`, `LIVE_VEHICLES_VISIBILITY=public`、Worker と一致する専用シークレットあり。Worker 認証付き `/api/live` 200・`ok=true`・`source=mtr4`・47 routes、`/api/vehicles` 200 を確認。本番 Node origin は 8789 のまま `/api/live` 200、`/api/vehicles` は旧コード 404。 |
+| CF-02 | PASS | 実座標用 Worker: 未認証 `/`・`/app.js` は 302→`/auth/login`、`/manifest.json`・`/api/live`・`/api/vehicles`・`/tiles/...` は 401 JSON、`/healthz` 200、誤パスワードは 200 エラー表示で Cookie なし、正パスワードは 302 `/`＋`rail_map_session`（Path=/; HttpOnly; SameSite=Lax; Max-Age=3600; Secure）発行、認証後 root 200・manifest/tile/app.js 200。**version preview URL と alias URL を一時有効化**して同一の認証境界（未認証 302/401、誤パスワード拒否、正ログイン後 API 200）を確認後に `preview_urls=false` で無効化し、最終的に両 URL とも 404 を確認。推定のみ補助 Worker も伝播後に未認証 302/401・認証後 `/api/vehicles` 404 `VEHICLES_DISABLED`・`/api/live` 200 を確認。試験 Node origin と quick Tunnel は `<secret>` なし・誤 secret ともに `/api/live`・`/api/vehicles` 403（データ非返却）。 |
+| CF-03 | PASS | 実 MTR の `/api/live`（Worker 経由）: 200・`application/json; charset=utf-8`・`Cache-Control: private, no-store`、`ok=true`, `source=mtr4`, `serverTime` は同時取得の raw `/departures` `cachedResponseTime` と一致、routes/timings 47 件すべて公開 allowlist の 16 桁 hex ルート ID、`activeTrainHint` あり、players 0 は raw `/clients` 0 と一致。raw `/departures` から到着補正前を再構成して比較すると 47 路線で rel 集合が一致し、raw groups 156 → snapshot groups 161、7 路線・7 trip で deviation グループが変化しており `/map/arrivals` による到着補正が実データへ適用されていることを確認。非公開・null route の ID/名称は 0 件。 |
+| CF-04 | PASS | 実 MOD の `/api/vehicles`（Worker 経由・1 秒間隔 6 サンプル）: 全件 200、Node validator とブラウザ validator が全件成功、75〜76 台、`schemaVersion=1`、`partial=false`、全 `routeId` が公開 allowlist（null/非公開/不正形式 0）、全車両 ID 文字列、sequence 単調、session 変化なし。同時期の raw MOD 直接取得は 82 台で、null route 5・hidden route 1・その他非公開 1 を含むが Worker 応答には 0。正常 0 本と partial は合成 fault server 経由の実 Cloudflare 経路でも両 validator 成功（0 台 `partial=false`、1 台 `partial=true`）を確認（実データは非 0・partial false）。 |
+| CF-05 | PASS | 実経路 `/api/vehicles` は全サンプル 200・`Content-Type: application/json; charset=utf-8`・`Cache-Control: private, no-store`、`X-Vehicle-Age-Ms` は厳密な 10 進整数で 80〜287ms（全件 ≤2000ms）。合成 fault server で age 1900ms＋300ms 遅延を返すと Worker が本文を破棄して 503 `VEHICLES_STALE`。2 秒超過データを表示しないブラウザ挙動は既存自動試験・ブラウザ障害試験で確認済み。 |
+| CF-06 | PASS | 実 Cloudflare 経路の障害・復旧: (1) 試験 Node origin プロセス停止→Worker 502 `VEHICLES_UPSTREAM_ERROR`（本番 origin へは迂回しない）、(2) 合成 fault server 503→503 `VEHICLES_UPSTREAM_HTTP_ERROR`、(3) 2500ms 遅延→約 2035ms で 504 `VEHICLES_TIMEOUT`、(4) age 1900ms＋遅延→503 `VEHICLES_STALE`、(5) fault server 停止後に実 origin を再起動し 200 復旧（77 台、両 validator 成功、age 364ms）。合成 0 本・partial 中継も成功。セッション変更・旧セッション遅延破棄・再起動後復旧は既存実ブラウザ合成障害試験（9.3）と実機停止/起動試験（7.2）で確認済み。本工程では実 Minecraft への障害・負荷・再起動は行っていません。 |
+| CF-07 | PASS | 実データ 6 サンプルで全 `routeId` が `hidden===false` の MTR 公開 allowlist に一致し、null route・hidden・unknown 0。raw MOD 82 台には non-public 車両が含まれるが、Worker 応答・ヘッダーに非公開 route ID/名称は 0。公開判定不能時の fail-closed（TTL 期限切れ・メタデータ更新失敗・旧 in-flight 破棄）は既存 V-R08 自動試験と 7.2 の一時プロキシ実証で確認済み（本番 R2/Node には注入していない）。 |
+| CF-08 | PASS | 全応答（未認証・認証・静的・API・エラー・fault server 応答）で MOD token、staging/worker/prod upstream secret、試験パスワード、session secret の出現 0、非公開 route ID/名称 0。fault server がエラー本文・任意ヘッダー・Set-Cookie にマーカーを入れた場合も Worker は固定 502 `VEHICLES_UPSTREAM_ERROR` のみ返しマーカーを転送せず、成功応答でも上流の秘密/任意ヘッダー/Set-Cookie を転送しないことを確認。quick Tunnel ログ、deploy ログ、fault server ログ、staging origin journal の秘密走査も 0。 |
+| CF-09 | PASS | 後述 10.4 の実測を記録。Workers 使用量は試験全体で 122 requests / 0 invocation errors（新規試験 Worker 2 つを含む analytics の新規スクリプト枠。うち実座標用は 07:39Z 時点で 106 requests、推定補助追加後合計 122）。クライアント側カウンタ: 最終自動試験 34 Worker requests（＋Tunnel 4）・補助計測 8 Worker requests、および準備・認証境界・伝播確認等を含む全試験分が上記 Cloudflare 実測に含まれる。初期上限 5,000 requests に対し 122 と大幅に少なく、0 errors。 |
+| CF-10 | PASS（運用者認証での本番画面再ログインは未実施） | 本番 `rail-map-live.service` PID 603498（8789）継続、本番 Node `/api/live` 200 `ok=true` `source=mtr4` 47 routes・`/api/vehicles` 旧コード 404。本番 Worker custom domain `railmap.mc.liquidcatmofu.dev` は `/healthz` 200、`/` 302→`/auth/login`、`/api/live` 401。本番 Worker 設定は `AUTH_MODE=discord`・`LIVE_VEHICLES_UPSTREAM_URL` なし・custom domain は `railmap.mc.liquidcatmofu.dev → rail-map` のみ、本番デプロイは 2026-12-15 のまま新規デプロイなし。本番設定ファイル 5 件のハッシュ不変、R2 オブジェクト数・サイズ（4,281/115MB, 69/27.8MB）不変、本番 `rail-map-live.service`・`rail-map-tunnel.service` は未変更。本番 Tunnel 設定・DNS は変更しておらず、試験用 DNS/カスタムドメインは未作成。本番の認証済み地図画面は運用者ログインなしでは再確認していないが、Worker デプロイ・設定・R2 資産は不変。 |
+
+### 10.4 CF-09 実測詳細（Cloudflare 実経路）
+
+- **Workers 使用量**（Cloudflare GraphQL `workersInvocationsAdaptive`、2026-12-16 07:41:28 UTC 時点、直近 24 時間）:
+  - 本番 `rail-map`: requests 4,299 / errors 0 / subrequests 547、cpuTime P50 854µs・P90 1,993µs（基準 07:18:34 UTC は 4,297 requests。CF-10 の本番確認 3 リクエスト等を含む増加分）。
+  - 新規試験 Worker 群（analytics 上は `__unknown__` 枠、tail で `rail-map-staging` を確認）: requests 122 / errors 0 / subrequests 45、cpuTime P50 1,439µs・P90 2,573µs。
+  - アカウント当日の Workers Free 枠 100,000 requests/日に対し合計約 4,421 requests（24 時間枠）で余裕あり。Client 側カウンタとサーバ側 analytics の差は準備・認証・伝播確認等の試験リクエストによるもので、上限 5,000 を大きく下回る。試験終了後、自動ポーリング・tail・fault server は停止済み（現在は手動確認用の試験 origin/Tunnel/Worker のみ稼働、ブラウザポーリングなし）。
+- **Worker CPU・wall time（`wrangler tail` の安全抽出）**: 最終 Version `8ac4a7a8...` に対する補助計測で、認証 login POST cpuTime 1ms/wall 1ms、`/api/vehicles` 0〜2ms/wall 43〜630ms（初回 630ms、通常 43〜56ms）、`/api/live` cpuTime 1ms/wall 400ms。全件 outcome ok・exceptions 0・logs 0。Free の CPU 10ms/invocation 内。
+- **RTT・鮮度・サイズ**:
+  - 実経路 `/api/vehicles` 6 サンプル（1 秒間隔）: クライアント壁時計 min 91.0ms / median 98.9ms / p95・max 198.6ms、age 80〜287ms。補助バッチ 6 サンプル（1 秒間隔、再起動後初回含む）: 初回 686.7ms（キャッシュ更新・暖機）、以降 91.2〜103.0ms、median 95.2ms、age 59〜747ms。両バッチとも Node/ブラウザ validator 全件成功。
+  - 応答サイズ: `/api/vehicles` 無圧縮 65,447〜66,687 bytes（補助バッチ中央値 66,186B）、Brotli 13,337 bytes（20.0%）。`/api/live` 無圧縮 36,250 bytes（補助バッチ 36,295B）、Brotli 7,465 bytes（20.6%）。静的: root HTML 22,339→7,194B（Brotli 32.2%）、`app.js` 231,423→61,619B（26.6%）、`manifest.json` 7,171→2,233B（31.1%）、タイル例 JXL 69,174B。`run_worker_first=true` のためこれら静的取得も Worker request 数に計上される（認証回避のため変更しない）。
+- **Node origin CPU/RSS（補助計測、再起動後 PID 857952、約 7 秒・login 含む 8 Worker リクエスト）**:
+  - `/proc` CPU ticks 17→31（100Hz 換算 140ms）、systemd cgroup `CPUUsageNSec` 増分 142.4ms、1 コアあたり約 2.04%。wall は上流待ちが主体。
+  - `/proc` VmRSS 76,280→85,244 kB、VmHWM 85,780 kB。systemd cgroup MemoryCurrent 21.8→29.1MB、MemoryPeak 32.8MB（RSS と cgroup 集計の差は共有ライブラリ等を含むため区別して記録）。Tunnel プロセスは RSS 44,640→44,696 kB、CPU ticks +4/約7秒。
+  - これらは単一利用者・短時間の参考値であり、本番容量・長時間安定性の保証ではない。
+- **クラウド側利用量・制約**: Cloudflare Free の Workers は 100,000 requests/日・CPU 10ms/呼び出し・メモリ 128MB。Tunnel 利用条件、R2 無料枠、静的アセットと `run_worker_first` の課金ルールを公式資料で再確認（[pricing](https://developers.cloudflare.com/workers/platform/pricing/)、[limits](https://developers.cloudflare.com/workers/platform/limits/)、[static assets](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/)、[R2 pricing](https://developers.cloudflare.com/r2/pricing/)）。Phase 7 向けの停止時抑制・SSE/WebSocket 比較は [phase7-transport-efficiency-design.md](./phase7-transport-efficiency-design.md) に整理（未実装・未採用）。
+
+### 10.5 手動試験環境・終了処理・変更なし確認
+
+- 運用者向け手動試験案内は [phase6-manual-test-guide.md](./phase6-manual-test-guide.md)（URL・認証方法・P6-14/16/18/17・P6-07・P6-18 参考値・起動停止撤去手順、認証値はローカル 0600 ファイル参照のみ）。認証値は本書・チャット・Git へ記載していません。
+- 終了処理: 一時 fault server、tail、追加ポーリング・ブラウザ自動化・合成障害用プロセスは停止済み。試験 Node origin `rail-map-staging-live.service`（127.0.0.1:8790）、quick Tunnel、試験 Worker 2 つは運用者手動確認用に稼働を維持しています（不要になったら手動試験案内 8 章で停止・撤去）。本番 `rail-map-live.service` 8789・本番 Tunnel・本番 Worker は不変・稼働継続。
+- Minecraft/mcww: 本工程中は意図的な負荷・障害・再起動・プレイヤー切断を行わず、`mcww -s rail status` は runtime running / minecraft running / online 0 / autostop enabled・idle_in_progress のまま（自動停止 timer 未変更）。v0.3.0、External API、8888/8890 ループバック公開、トークンファイル、Quadlet、バックアップは不変。
+- 回帰試験: `npm test` **101/101 pass**（redirect 回帰追加）、`npm run typecheck` 成功。mtr-utilities はコード変更なしのため再ビルド・自己テストは省略（前回 17 グループ + 子 JVM 4 モード PASS のまま）。
+- 総合判定は 2.1・3 のとおり。Cloudflare 試験環境の CF 実通信は成功したが、物理 GPU・人手操作、P6-07/P6-14/P6-16/P6-17/P6-18 の必須確認、長時間・本番相当負荷、本番反映承認は未完了であり、実機試験全面合格・本番反映可とはしません。

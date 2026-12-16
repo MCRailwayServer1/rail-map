@@ -1,5 +1,7 @@
 # Phase 5 車両実座標 API 検証記録（修正版 V-R01〜V-R07）
 
+> 更新注記（2026-12-16 16:45 JST）: 以下の履歴は各実施時点の記録です。Phase 6 の Cloudflare 試験環境実通信、Workers redirect 互換修正、P6-01〜19 の最終状態は [phase6-integration-verification.md](./phase6-integration-verification.md)（特に 2.1・3・10章）、手動試験案内は [phase6-manual-test-guide.md](./phase6-manual-test-guide.md)、Phase 7 設計比較は [phase7-transport-efficiency-design.md](./phase7-transport-efficiency-design.md) を参照してください。Tunnel/Worker 経由の未実施記載は 13章で更新しています。
+
 ## 1. 基準コミット・作業ブランチ
 
 | 対象 | 参照 SHA / 状態 |
@@ -239,3 +241,19 @@ node --expose-gc generator/bench_vehicles.mjs
 - **診断・位置精度（参考）**: 実データで手動対応 2 行（一意路線名ラベルの自動補助選択）・18 サンプル。3D 距離 n=18 / 中央値 12.96m / p95 167.31m / 最大 167.31m、水平 12.93/167.31/167.31m、Y 差 0.00/1.72/1.72m、速度差 -1.18/17.11/17.11km/h、除外計 776（`unmatched=776`）、JSON 出力 18 件。簡易状態分類は走行中 18 件、停止は同一ラベル対応なしのため N/A。人手目視対応・真値照合・回転/種別/停車状態別の区分は未実施。3D 診断 ON/OFF の画面差分 8.02% ピクセル。診断パネルが上部バーの 3D ボタンを覆う軽微な UI 不具合を発見し、`style.css` を `var(--topbar-h)` 基準に修正（`6ab2d41`、`npm test` 100/100・typecheck 成功）。
 - **性能（headless Chromium / SwiftShader / 1440×900・各 5 秒、参考値）**: 実座標 2D 通常 59.7fps（frame median 16.7 / p95 16.7ms、heap 46.46MiB、renderer task 15.5%、API 5回/5秒=1Hz、応答 68,648B）、2D 追尾 59.7fps（16.7/16.8ms、heap 28.45MiB、task 46.1%、70,041B）、3D 通常 14.7fps（99.9/116.7ms、heap 18.60MiB、task 98.0%、68,892B）、3D 追尾 7.2fps（133.3/150.1ms、heap 39.85MiB、task 105.4%、69,493B）。推定のみは 2D 59.9fps（16.7/16.8ms、heap 18.68MiB、task 14.1%）・3D 13.9fps（100.0/116.7ms、heap 24.03MiB、task 99.0%）、車両 API 0 回。補間クランプは 2D/3D 各 6 秒で増加 0 件（2D 348 frames / 3D 93 frames）。renderer task は CDP TaskDuration 増分/経過で単一スレッド CPU% ではない。SwiftShader の 3D 数値は物理 GPU 実機の代替にせず、長時間・本番負荷・許容判断は未実施。
 - 成果物: `~/minecraft/phase6-20261216/results/browser-test.json`、`browser-diag-3d-screenshot-diff.json`、`browser-shots/`（秘密・生座標なし、ローカルのみ）。詳細は [phase6-integration-verification.md](./phase6-integration-verification.md) 9 章。
+
+## 13. Cloudflare 試験環境実通信・Workers redirect 修正（2026-12-16 16:15〜16:45 JST）
+
+- 実行コード SHA: `c70c5fb21a42a173832cb7e6a9529c6827ce6677`（`feature/vehicle-live-api`、基準 `2f7ca956...` に Workers redirect 修正を追加）。文書更新は別コミット。mtr-utilities は変更なし。
+- 分離構成: 試験専用 Node origin `rail-map-staging-live.service`（127.0.0.1:8790、別 env/シークレット、`MTR_API_URL=8888`・`MTR_UTILITIES_API_URL=8890`・`LIVE_VEHICLES_VISIBILITY=public`）、quick Tunnel（`https://thereafter-eligibility-mostly-deaf.trycloudflare.com`、`127.0.0.1:8790` へのみ中継、DNS/named Tunnel は未作成）、試験 Worker `rail-map-staging`（version `8ac4a7a8-4e36-4fa4-8ba9-519a5b4bbfe8`、password 認証、専用秘密、R2 参照のみ、`preview_urls=false`）と推定のみ補助 Worker `rail-map-staging-estimate`（`/api/vehicles` 404 disabled、比較用）。本番 Node origin（8789）・本番 Tunnel・本番 Worker `rail-map`・本番 DNS・R2 は未変更。
+- **Workers redirect 互換不具合（発見・修正済み）**: `/api/vehicles` の上流 fetch が `redirect: 'error'` を使用しており、`compatibility_date = "2026-01-01"` の Workers ではリクエスト送信前に `TypeError` となり、正常な origin でも 502 `VEHICLES_UPSTREAM_ERROR` になっていた。`redirect: 'manual'` に変更し、3xx を明示的に検出して本文キャンセルのうえ 502 `VEHICLES_UPSTREAM_REDIRECT` を返すよう修正。`test/vehicle-worker.test.mjs` に manual 302 拒否・`Location` 非転送の回帰テストを追加し、ステージング Worker を修正後コードで再デプロイした。本番 Worker は未再デプロイ。
+- **CF-01〜CF-10 実通信結果（詳細は phase6-integration-verification.md 10章）**:
+  - CF-01/03: 実経路 `/api/live` 200・`ok=true`・`source=mtr4`・47 routes/timings、公開 allowlist 一致、raw `/departures` と `serverTime` 一致、到着補正で 47 路線中 7 路線・7 trip の deviation グループ変化を確認、route ID 16 桁 hex、players 0 一致。
+  - CF-02: 未認証 302/401、誤パスワード拒否、正ログイン後 Cookie 発行・API 200、version preview/alias URL は有効化して同境界を確認後に無効化（最終 404）。origin/Tunnel は秘密なし・誤秘密 403。推定補助 Worker も伝播後に未認証 401/302 を確認。
+  - CF-04/05/07: 実 `/api/vehicles` 6 サンプルは全件 200、Node/ブラウザ validator 成功、75〜76 台、全 routeId 公開 allowlist、partial false、age 80〜287ms。raw MOD 82 台に含まれる null route 5・hidden 1・その他非公開 1 は応答に 0。0 本/partial は合成 fault server 経由の実経路で両 validator 成功（実データは非 0・partial false）。
+  - CF-06: 実経路で origin 停止→502、合成 fault server の 503→503、2500ms 遅延→504 `VEHICLES_TIMEOUT`（約2035ms）、age 1900ms＋遅延→503 `VEHICLES_STALE`、復旧→200（77 台・両 validator 成功）を確認。実 Minecraft の障害・再起動は行っていない。
+  - CF-08: 全応答・ログで秘密値・非公開路線 ID/名称 0。fault server のエラー本文・任意ヘッダー・Set-Cookie マーカーは Worker が転送せず、固定エラー/安全なヘッダーのみ返すことを確認。
+  - CF-09: Workers 使用量は新規試験 Worker 群で 122 requests / 0 invocation errors（実座標用 106 ＋推定補助追加分）、クライアント上限 5,000 に対し十分小さい。Workers CPU P50 1.439ms / P90 2.573ms（tail 個別 0〜2ms、Free 10ms 内）。実経路 RTT 通常 median 95〜99ms（初回 686.7ms 含むバッチ p95 686.7ms）、サイズ `/api/vehicles` 無圧縮 65,447〜66,687B → Brotli 13,337B（20.0%）、`/api/live` 36,250B → Brotli 7,465B（20.6%）。Node origin は約7秒・8リクエストで CPU 142.4ms（1コア約2.0%）、RSS 76.3→85.2MB、cgroup MemoryPeak 32.8MB。
+  - CF-10: 本番 Node origin `/api/live` 200・47 routes、本番 Worker custom domain healthz 200/root 302/api-live 401、本番設定・デプロイ（2026-12-15 のまま）・R2 オブジェクト数（4,281/69）・設定ファイル 5 ハッシュ不変。本番認証済み画面の再ログイン確認は未実施。
+- 試験終了処理: fault server・tail・一時プロセスは停止済み。手動確認用に試験 origin/Tunnel/Worker 2 つは維持し、停止・撤去手順と認証情報ローカルパス（値は記載しない）を [phase6-manual-test-guide.md](./phase6-manual-test-guide.md) に用意。`mcww` は runtime running / online 0 / autostop enabled のまま、自動停止設定・MOD v0.3.0・8888/8890 公開・バックアップは不変。
+- 回帰: `npm test` **101/101 pass**、`npm run typecheck` 成功。mtr-utilities は変更なしのため再ビルド・自己テストなし。

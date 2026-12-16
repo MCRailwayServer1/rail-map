@@ -1,0 +1,26 @@
+name = "rail-map-staging"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# Phase 6 test-only Worker, isolated from production "rail-map".
+# Version/preview and aliased URLs are disabled so only the workers.dev URL is exposed;
+# both were tested for auth enforcement before disabling.
+preview_urls = false
+
+# Upstream URLs and secrets are supplied at deploy time via --var/--secrets-file;
+# they are deliberately not stored in this tracked file. The bound R2 bucket is
+# read-only from this Worker's code path (no put/delete calls).
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[r2_buckets]]
+binding = "MAP_BUCKET"
+bucket_name = "rail-map-tiles"
+
+[vars]
+AUTH_MODE = "password"
+SESSION_TTL_SECONDS = "3600"
+TILE_CACHE_SECONDS = "3600"
+LIVE_CACHE_SECONDS = "10"

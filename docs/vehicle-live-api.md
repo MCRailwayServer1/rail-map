@@ -148,7 +148,7 @@ single-flight とバックオフ:
 - 既存 `requireAuth()` 必須（未認証 401 JSON、`AuthMode` / セッション境界は既存どおり）。
 - 認証済みでも GET 以外は 405。
 - `LIVE_VEHICLES_UPSTREAM_URL` 未設定時は 404 `VEHICLES_DISABLED`。
-- 設定済み URL のみへ GET（クライアントのヘッダー・クエリは転送しない）。`X-Live-Secret` を付与し、redirect を拒否、タイムアウト 2000 ms（エラー本文読み取りまで適用）。
+- 設定済み URL のみへ GET（クライアントのヘッダー・クエリは転送しない）。`X-Live-Secret` を付与し、redirect を拒否、タイムアウト 2000 ms（エラー本文読み取りまで適用）。Workers の互換日付が 2026-12-22 より前では `redirect: 'error'` が送信前に拒否されるため、実装は `redirect: 'manual'` とし、3xx 応答を明示的に検出して本文キャンセルのうえ 502 `VEHICLES_UPSTREAM_REDIRECT` を返す（Cloudflare Workers 実経路で確認・修正済み、`c70c5fb`）。
 - 成功時は `X-Vehicle-Age-Ms` を厳密検証（10 進の非負安全整数のみ、空文字・空白・小数・指数・符号・負数・非有限を拒否。`0` は有効）。欠損/不正は上流本文をキャンセルして **502 `VEHICLES_INVALID_AGE_HEADER`**。
 - 年齢は `ceil(検証済み Node 年齢 + max(0, Worker 中継経過))`。**2000 ms 超は上流本文をキャンセルして 503 `VEHICLES_STALE`**。2000 ms 以内なら本文をストリーム転送し、`Cache-Control: private, no-store` と加算済み `X-Vehicle-Age-Ms` を付与。上流の秘密ヘッダーや任意ヘッダー、Set-Cookie は転送しない。
 - Worker / ブラウザの 2000 ms 上限は固定で、Node の `LIVE_VEHICLES_MAX_AGE_MS` を大きく設定しても緩和されません（Node 側でも 2000 ms に丸める）。
@@ -248,6 +248,8 @@ URL に `?vehicleDiag=1` を付けた場合のみ有効になります。通常�
 - ブラウザ 1 台の連続表示（1 Hz）は 3600 リクエスト/時。100 KiB 無圧縮応答を仮定すると約 352 MiB/時です。実際の応答サイズ・圧縮率・利用者数・Cloudflare プラン条件で評価が必要です。
 - Node の single-flight は MOD へのアクセスを集約しますが、Worker↔ブラウザ間の通信量は減らしません。4 Hz の上流取得は 4 Hz の公開配信を意味しません。
 - 初期実装は Edge Cache 不使用。利用者数に比例する Worker/Tunnel 通信量を測定し、必要時のみ別途配信方式を検討します。プラン変更・有料リソース・本番デプロイは運用者承認後に行います。
+- 停止時通信抑制と SSE / WebSocket の設計・比較案は [phase7-transport-efficiency-design.md](./phase7-transport-efficiency-design.md) にまとめています（未実装・未採用、Phase 7 の設計課題）。
+- 2026-12-16 の Cloudflare 試験環境（分離した origin/Tunnel/Worker `rail-map-staging`）での実通信検証結果は [phase6-integration-verification.md](./phase6-integration-verification.md) 10章、手動試験・撤去手順は [phase6-manual-test-guide.md](./phase6-manual-test-guide.md) を参照してください。
 - 上流の対象は `TRAIN && getIsOnRoute()`。車庫留置や非対象交通機関は含まれない前提です。アンカーは台車中心/周辺サンプルであり車体端点・進行方向・ロール角を示しません。
 
 ---
@@ -275,7 +277,7 @@ node --expose-gc generator/bench_vehicles.mjs
 - `test/vehicle-worker.test.mjs`: Worker 認証・405・無効時 404・ストリーム転送・中継経過加算・ヘッダー除去・固定エラー。
 - `test/vehicle-sync.test.mjs`: ブラウザ状態の検証/世代/鮮度/補間/形状/ソース選択/ポーリング/診断上限。V-R08 の偽時計・期限切れ境界・並行取得・`all`/`public` キャッシュ分離、V-R09 の鮮度/失敗/復旧/セッション/認証/無効時オーバーレイ制御も含みます。
 - `test/vehicle-integration.test.mjs`: MOD の本番シリアライザー `ApiJsonSerializer.serializeVehicles` で生成した合成 fixture（`mod-serializer-*.json`、実 API 録画ではない）を、mock HTTP origin → Node `live_server`（`public` フィルタ）→ Worker handler → `VehicleSyncState` まで結合し、ID 文字列・号車 index 欠番・Y 座標・partial・HTTP 本文非漏洩を検証します。MTR 4.0.5 の `RouteSchema.hidden` 契約も確認します。
-- V-R01〜V-R08 の自動テスト（3 世代区間選択・連続性、raw/同時刻診断と除外、Worker/Node/browser の鮮度検証、`public`/`all` 公開制御と HTTP 本文非漏洩、Worker の 4096 バイト有界エラー読取とコード許可リスト、公開判定境界の再検証）を含みます。2026-12-16 時点で 100/100 成功・型検査成功。
+- V-R01〜V-R08 の自動テスト（3 世代区間選択・連続性、raw/同時刻診断と除外、Worker/Node/browser の鮮度検証、`public`/`all` 公開制御と HTTP 本文非漏洩、Worker の 4096 バイト有界エラー読取とコード許可リスト、公開判定境界の再検証）を含みます。2026-12-16 時点で 101/101 成功・型検査成功（Workers redirect 回帰 1 件追加）。
 - 既存テスト（`/api/live`、SDK、経路検索、L-01〜L-11、B-01〜B-08 等）も継続実行。
 - `generator/bench_vehicles.mjs` は Node 上の合成データによる補間/モデル生成のマイクロベンチです（ブラウザ 2D/3D や実機 MSPT の代替ではありません）。
 
