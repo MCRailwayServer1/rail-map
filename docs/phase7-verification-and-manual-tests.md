@@ -1,6 +1,6 @@
 # Phase 7 検証記録・手動試験案内（H0〜H6 / H-01〜H-11）
 
-> コード SHA: `aff910d`（`feature/vehicle-live-api`。H0〜H4 `d864c9e`、H5 前提修正 `c7c1318`、H5 ステージング既定・診断・再試行 `aff910d`）。2026-12-16 JST（H5 実測 2026-12-16 13:45〜14:09 UTC）。設計・契約は [phase7-hybrid-train-and-sse.md](./phase7-hybrid-train-and-sse.md)。Phase 6 の検証記録・総合判定（[phase6-integration-verification.md](./phase6-integration-verification.md)）は上書きしていません。
+> コード SHA: `aff910d`（H5 時点。H6 最終コードは `85d89d1`）。2026-12-16 JST（H5 実測 2026-12-16 13:45〜14:09 UTC）。**H5 時点の記録**であり、H6 最終検証・長時間計測・本番移行準備は [phase7-h6-final-verification.md](./phase7-h6-final-verification.md)、移行計画は [phase7-production-migration-plan.md](./phase7-production-migration-plan.md)、Phase 6/7 統合索引は [phase6-phase7-verification-summary.md](./phase6-phase7-verification-summary.md) を参照。設計・契約は [phase7-hybrid-train-and-sse.md](./phase7-hybrid-train-and-sse.md)。Phase 6 の検証記録・総合判定は上書きしていません。
 
 ## 1. 実行環境・テスト結果
 
@@ -30,7 +30,7 @@
 | H3 15秒観測で Hybrid 結合・予測精度比較 | **PASS（合成・ローカル・H5実データ holdout）** | ローカル合成 holdout で遅延/停止時の改善を確認。H5 実データは 15秒 one-step holdout 317 サンプル（§5）。高頻度真値・独立編成別・停止検出遅れは未取得 |
 | H4 SSE 共有配信・停止/不在時抑制・HTTP fallback | **PASS（ローカル・合成・H5実通信）** | Named Tunnel 経由の実 SSE、3クライアント共有取得、接続0でタイマー停止、15秒 HTTP fallback、切断→fallback→SSE 復帰、500ms 遅延、10分長接続を実測。停止中抑制は隔離ローカルで確認、実 Minecraft 停止は未実施 |
 | H5 承認済み Named Tunnel 試験環境で統合検証 | **PASS（実通信・制約付き）** | 本節 §3〜§7。Quick Tunnel は使用せず、Named Tunnel・実 staging Worker・実 MOD/MTR 公開車両・実 mcww status（running）で検証。実 Minecraft 停止/再起動はプレイヤー在線のため未実施（§8 の未実施項目） |
-| H6 運用者採否判断 | **NOT_RUN** | H5 結果提示後に運用者が既定採用・ゲイン/閾値・Free 枠運用・残課題対応を判断。本番反映・正式リリースは未実施 |
+| H6 最終検証・本番移行準備 | **完了（H6-01 実機自然停止のみ NOT_RUN）/ 本番移行は承認待ち** | H6-02 75分実 Cloudflare、H6-03 隔離障害注入 7/7、H6-04 実ブラウザ自動回帰、H6-05 実測統合。H6-01 は online 2→1 で自然停止なしのため NOT_RUN（隔離ローカル PASS）。詳細・移行計画・ロールバックは [phase7-h6-final-verification.md](./phase7-h6-final-verification.md)。本番未変更 |
 
 ## 3. H5 実施環境・構成
 

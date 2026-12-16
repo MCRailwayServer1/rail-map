@@ -1,8 +1,8 @@
 # Phase 7 実装設計・契約: 観測補正型列車位置推定と SSE 配信
 
-> 実装基準 SHA: `aff910d`（`feature/vehicle-live-api`。H0〜H4 `d864c9e`、H5前提修正 `c7c1318`、H5ステージング既定・診断・再試行 `aff910d`）。関連検証・実測結果は [phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md)。既存 Phase 6 の記録・総合判定（[phase6-integration-verification.md](./phase6-integration-verification.md)）は変更していません。
+> 実装基準 SHA: `85d89d1`（`feature/vehicle-live-api`。H0〜H4 `d864c9e`、H5前提修正 `c7c1318`、H5 `aff910d`、H6 最終修正 `bd5dd8c`/`86bd904`/`dedbcf1`/`85d89d1`）。関連検証は [phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md)（H5 まで）と [phase7-h6-final-verification.md](./phase7-h6-final-verification.md)（H6 最終）、本番移行計画は [phase7-production-migration-plan.md](./phase7-production-migration-plan.md)、統合索引は [phase6-phase7-verification-summary.md](./phase6-phase7-verification-summary.md)。既存 Phase 6 の記録・総合判定（[phase6-integration-verification.md](./phase6-integration-verification.md)）は変更していません。
 >
-> **状態**: H0〜H5 を実装・検証済み（H5 は運用者承認済み Cloudflare Named Tunnel 試験環境で実通信を実測）。**H6（運用者採否判断）は NOT_RUN**。本番 Worker・Node・Tunnel・DNS・R2・Minecraft 設定・既存本番リソースは未変更。本番既定は Phase 6 互換のままですが、**ステージング main Worker のみ `DEFAULT_TRAIN_MODE=hybrid` で既定 Hybrid**、Estimate/Measured はクエリ切替で比較できます。実 Minecraft の停止/再起動を伴う検証はプレイヤー在線のため未実施です（隔離ローカル結合で補完）。
+> **状態**: H0〜H5 を実装・検証済み、H6 最終検証・本番移行準備も完了（H6-02 は75分実 Cloudflare、H6-03 は隔離障害注入、H6-04 は実ブラウザ自動確認、H6-05 は実測統合。実 Minecraft の自然停止・起動はプレイヤー在線のため未発生 = H6-01 NOT_RUN）。**本番移行は未実施・運用者承認待ち**。本番 Worker・Node・Tunnel・DNS・R2・Minecraft 設定・既存本番リソースは未変更。本番既定は Phase 6 互換のままですが、**ステージング main Worker のみ `DEFAULT_TRAIN_MODE=hybrid` で既定 Hybrid**、Estimate/Measured はクエリ切替で比較できます。
 
 ## 1. 確定方針との対応
 
@@ -136,10 +136,11 @@ Worker 応答は `Content-Type: text/event-stream; charset=utf-8`, `Cache-Contro
 | Node origin 診断 | `GET /api/stream-stats` | — | `X-Live-Secret` 必須。クライアント数・取得回数・状態・RSS 等の集計のみ返す |
 | Worker SSE 上流 | `LIVE_STREAM_UPSTREAM_URL` | 未設定 | 未設定時 `/api/stream` は 404 `STREAM_DISABLED`（ブラウザは15秒 HTTP fallback） |
 | Worker SSE 寿命 | `STREAM_MAX_LIFETIME_SECONDS` | `SESSION_TTL_SECONDS` または `3600` | 接続を寿命で閉じ、再接続時に Cookie 再認証 |
-| Worker 既定モード | `DEFAULT_TRAIN_MODE` | 未設定 | staging main のみ `hybrid`。未設定なら従来どおり Phase 6 互換。許可値 `hybrid` / `estimate` / `measured` |
+| Worker 既定モード | `DEFAULT_TRAIN_MODE` | 未設定 | staging main のみ `hybrid`。未設定なら従来どおり Phase 6 互換。許可値 `hybrid` / `estimate` / `measured`。本番適用は [phase7-production-migration-plan.md](./phase7-production-migration-plan.md) の承認後 |
+| Worker モード無効化 | `DISABLED_TRAIN_MODES` | 未設定 | カンマ区切り（例 `hybrid`）。無効化モードは選択されず Estimate へ安全フォールバック。Measured は明示指定で存続。H6 移行時の Hybrid 縮退用 |
 | ブラウザ | `HYBRID_DEFAULTS` / `HYBRID_TRANSPORT_DEFAULTS` | 本文記載の暫定値 | `sseRetryAfterFallbackMs=120000` を含む。ゲイン・閾値・保持期間・バックオフは H6 承認まで確定仕様としない |
 
-**ロールバック**: ① staging の既定を戻す場合は Worker の `DEFAULT_TRAIN_MODE` を削除して再デプロイ（本番は元々未設定）② URL から `?trainMode=hybrid` を外す、または `LIVE_STREAM_UPSTREAM_URL` を削除して再デプロイすれば `/api/stream` は 404、既存 HTTP と Estimate/Measured は影響なし ③ Node origin は SSE ルートを残してもクライアント/HTTP需要がなければ上流取得・タイマーは動かない ④ H5 の試験用 Named Tunnel と追加 CNAME は運用者承認済み撤去手順で削除（本番リソース・既存 DNS は変更しない）。
+**ロールバック**: ① staging の既定を戻す場合は Worker の `DEFAULT_TRAIN_MODE` を削除して再デプロイ（本番は元々未設定）② Hybrid のみを無効化する場合は `DISABLED_TRAIN_MODES=hybrid` を設定して再デプロイ（Estimate fallback、Measured は存続）③ `LIVE_STREAM_UPSTREAM_URL` を削除して再デプロイすれば `/api/stream` は 404、既存 HTTP fallback と Estimate/Measured は影響なし ④ Node origin は SSE ルートを残してもクライアント/HTTP需要がなければ上流取得・タイマーは動かない ⑤ H5 の試験用 Named Tunnel と追加 CNAME は運用者承認済み撤去手順で削除（本番リソース・既存 DNS は変更しない）。本番移行の完全ロールバックは [phase7-production-migration-plan.md](./phase7-production-migration-plan.md) を参照。
 
 ## 7. H5 実施済み試験環境・結果・残課題
 
