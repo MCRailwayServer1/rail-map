@@ -253,6 +253,8 @@ test('H-01/H-03/H-04 hybrid engine: 15s observation correction, station/intersta
   assert.ok(holdout.hybrid.meanAbsErrorM <= holdout.baseline.meanAbsErrorM, JSON.stringify(holdout));
   assert.ok(holdout.improved > 0, JSON.stringify(holdout));
   assert.ok(holdout.intervalMs.median === 15000, JSON.stringify(holdout));
+  assert.ok(holdout.causes && typeof holdout.causes === 'object', JSON.stringify(holdout));
+  assert.ok((holdout.causes.stopped_motion || 0) > 0 || (holdout.causes.baseline_large_100m_hybrid_ok || 0) > 0, JSON.stringify(holdout.causes));
 });
 
 test('H-03/H-07 hybrid engine: stop hold, observation loss/retention, resume, freshness/sequence/session/zero/partial/invalidate', () => {

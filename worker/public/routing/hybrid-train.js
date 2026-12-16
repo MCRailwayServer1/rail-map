@@ -435,6 +435,7 @@ export class HybridTrainEngine {
     this._visibility = { generation: null, validUntilPerf: Infinity };
     this._visibilityStale = false;
     this._holdoutSamples = [];
+    this._holdoutCauses = {};
     this._stats = {
       snapshotsAccepted: 0, snapshotsRejected: 0, observationsProcessed: 0,
       confirmed: 0, tentative: 0, unmatched: 0,
@@ -788,6 +789,17 @@ export class HybridTrainEngine {
                 if (this._holdoutSamples.length > 512) this._holdoutSamples.shift();
                 this._stats.holdoutSamples++;
                 if (hybridErrorM <= baselineErrorM) this._stats.holdoutImproved++;
+                const tags = [];
+                if (holdoutDtMs > 20000 || (existing.lastAgeUpperMs || 0) > 1500) tags.push('observation_age_or_gap');
+                if (existing.motion !== 'moving') tags.push('stopped_motion');
+                if (projection.quality === 'low') tags.push('low_projection_quality');
+                if (Math.abs(existing.phaseOffsetMs || 0) > 15000) tags.push('large_phase_offset');
+                if (baselineErrorM > 100 && hybridErrorM > 100) tags.push('both_models_large_100m');
+                else if (baselineErrorM > 100) tags.push('baseline_large_100m_hybrid_ok');
+                else if (hybridErrorM > 100) tags.push('hybrid_large_100m_baseline_ok');
+                else if (baselineErrorM > 30) tags.push('moderate_30_100m');
+                else tags.push('small_le_30m');
+                for (const tag of tags) this._holdoutCauses[tag] = (this._holdoutCauses[tag] || 0) + 1;
               }
             }
           }
@@ -1196,6 +1208,8 @@ export class HybridTrainEngine {
         intervalMs: { min: Math.round(dts[0]), median: Math.round(median(dts)), max: Math.round(dts[dts.length - 1]) },
         baseline: summary(base),
         hybrid: summary(hyb),
+        largeErrorThresholdM: 100,
+        causes: { ...this._holdoutCauses },
       };
     })();
     return {
