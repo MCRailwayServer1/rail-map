@@ -400,7 +400,23 @@ export function resolveCarInterpolation(prevVehicle, nextVehicle, alpha, opts = 
     const na2 = nextCar.anchor2;
     const directError = dist3(pa1, na1) + dist3(pa2, na2);
     const swappedError = dist3(pa1, na2) + dist3(pa2, na1);
-    const flipped = swappedError < directError - 1e-6;
+    const prevAxis = axisUnit(pa1, pa2);
+    const nextAxisDirect = axisUnit(na1, na2);
+    const nextAxisSwapped = axisUnit(na2, na1);
+    // When a car moves farther than its bogie anchor spacing in one snapshot interval,
+    // direct and swapped endpoint sums become nearly equal (in 1D they tie exactly).
+    // Choosing swapped on a tiny floating-point difference reverses the car axis and
+    // falsely triggers sharp_turn for normal high-speed travel. Only prefer swapped
+    // when it is clearly better, or on a near-tie when it preserves axis direction.
+    const tieTolerance = Math.max(1e-6, Math.max(1, directError, swappedError) * (opts.pairingTieTolerance ?? 0.05));
+    let flipped = swappedError < directError - tieTolerance;
+    if (!flipped
+      && Math.abs(swappedError - directError) <= tieTolerance
+      && prevAxis && nextAxisDirect && nextAxisSwapped) {
+      const dotDirect = prevAxis[0] * nextAxisDirect[0] + prevAxis[1] * nextAxisDirect[1] + prevAxis[2] * nextAxisDirect[2];
+      const dotSwapped = prevAxis[0] * nextAxisSwapped[0] + prevAxis[1] * nextAxisSwapped[1] + prevAxis[2] * nextAxisSwapped[2];
+      if (dotSwapped > dotDirect + 1e-6) flipped = true;
+    }
     const target1 = flipped ? na2 : na1;
     const target2 = flipped ? na1 : na2;
 
@@ -408,7 +424,6 @@ export function resolveCarInterpolation(prevVehicle, nextVehicle, alpha, opts = 
     if (Math.abs(prevCar.length - nextCar.length) > 1e-3 || Math.abs(prevCar.width - nextCar.width) > 1e-3) {
       snapReason = 'car_dimension_change';
     }
-    const prevAxis = axisUnit(pa1, pa2);
     const nextAxis = axisUnit(target1, target2);
     if (!snapReason && (!prevAxis || !nextAxis)) snapReason = 'degenerate_anchor';
     if (!snapReason) {
@@ -637,17 +652,21 @@ function mapsFor(source) {
   return buildSnapshotMaps(source, true);
 }
 
-function rawLatestResolvedCars(vehicle, reason = 'latest_raw') {
-  return (vehicle.cars || []).map((c) => ({
-    index: c.index,
-    anchor1: [c.anchor1[0], c.anchor1[1], c.anchor1[2]],
-    anchor2: [c.anchor2[0], c.anchor2[1], c.anchor2[2]],
-    length: c.length,
-    width: c.width,
-    interpolated: false,
-    snapped: true,
-    reason,
-  }));
+function rawLatestResolvedCars(vehicle, reason = 'latest_raw', sourceVehicle = vehicle) {
+  const sourceByIndex = new Map((sourceVehicle?.cars || []).map((c) => [c.index, c]));
+  return (vehicle.cars || []).map((c) => {
+    const src = sourceByIndex.get(c.index) || c;
+    return {
+      index: c.index,
+      anchor1: [src.anchor1[0], src.anchor1[1], src.anchor1[2]],
+      anchor2: [src.anchor2[0], src.anchor2[1], src.anchor2[2]],
+      length: c.length,
+      width: c.width,
+      interpolated: false,
+      snapped: true,
+      reason,
+    };
+  });
 }
 
 function buildResolvedVehicleModel(latestVehicle, resolvedCars, opts = {}) {
@@ -700,7 +719,14 @@ function interpolateDisplayVehicles(latestSnapshot, pairPrev, pairNext, alpha, o
       alpha: a,
     };
     if (!prevVehicle || !nextVehicle || !pairPrev || !pairNext) {
-      const rawCars = rawLatestResolvedCars(latestVehicle, !pairPrev || !pairNext ? 'single_generation' : 'missing_vehicle');
+      // Newly appearing vehicles should hold the next generation's raw position while
+      // their first segment is still outside the render-time window; this keeps the
+      // eventual transition into interpolation continuous instead of starting ahead at
+      // the latest (future) snapshot and snapping backward later.
+      const rawSource = (!pairPrev || !pairNext)
+        ? latestVehicle
+        : ((!prevVehicle && nextVehicle && nextVehicle.routeId === latestVehicle.routeId) ? nextVehicle : latestVehicle);
+      const rawCars = rawLatestResolvedCars(latestVehicle, !pairPrev || !pairNext ? 'single_generation' : 'missing_vehicle', rawSource);
       const model = buildResolvedVehicleModel(latestVehicle, rawCars, {
         ...baseOpts,
         alpha: 1,
@@ -731,7 +757,11 @@ function interpolateDisplayVehicles(latestSnapshot, pairPrev, pairNext, alpha, o
       : null;
     if (!routeUnchanged || (resolvedPair && resolvedPair.snapped)) {
       const reason = !routeUnchanged ? 'route_change' : resolvedPair.reason;
-      const rawCars = rawLatestResolvedCars(latestVehicle, reason);
+      // Snap to the selected segment's next endpoint, not a future latest snapshot.
+      // This keeps the snap aligned with renderTime and avoids jumping ahead by the
+      // interpolation delay and then moving backward when the segment advances.
+      const snapSource = (nextVehicle && nextVehicle.routeId === latestVehicle.routeId) ? nextVehicle : latestVehicle;
+      const rawCars = rawLatestResolvedCars(latestVehicle, reason, snapSource);
       const model = buildResolvedVehicleModel(latestVehicle, rawCars, {
         ...baseOpts,
         alpha: 1,
@@ -1020,6 +1050,8 @@ export class VehicleSyncState {
     this._interpolationResetReason = null;
     this._sequenceGaps = 0;
     this._interpolationClamps = { beforeOldest: 0, afterLatest: 0, total: 0 };
+    this._renderClockMaxCorrectionRate = Math.max(0.01, Math.min(0.9, opts.renderClockCorrectionRate ?? 0.25));
+    this._renderClock = { initialized: false, perf: 0, upstreamMs: 0, correctionMs: 0 };
   }
 
   beginRequest() {
@@ -1246,6 +1278,7 @@ export class VehicleSyncState {
       this._entries = [entry];
     }
     if (interpolationReset) this._interpolationResetReason = interpolationResetReason;
+    this._updateRenderClock(entry, nowPerf, Boolean(sessionChanged || interpolationReset || this._entries.length === 1));
 
     this._fetchState = 'ok';
     this._lastError = null;
@@ -1313,11 +1346,59 @@ export class VehicleSyncState {
     });
   }
 
-  /** Upstream time mapped from the latest receive anchor; wall clock is never consulted. */
+  /**
+   * Advance the continuous render clock. Freshness still uses the conservative
+   * ageHeader + RTT value on entries; only the render timeline is smoothed so
+   * varying network delay does not jump positions at snapshot boundaries.
+   */
+  _advanceRenderClock(nowPerf) {
+    const clock = this._renderClock;
+    if (!clock.initialized) return null;
+    if (!Number.isFinite(nowPerf)) return clock.upstreamMs;
+    const elapsed = nowPerf - clock.perf;
+    if (elapsed <= 0) return clock.upstreamMs;
+    let advance = elapsed;
+    const remaining = clock.correctionMs || 0;
+    if (remaining !== 0) {
+      const maxAdjust = elapsed * this._renderClockMaxCorrectionRate;
+      if (remaining > 0) {
+        const adjust = Math.min(remaining, maxAdjust);
+        advance += adjust;
+        clock.correctionMs = remaining - adjust;
+      } else {
+        const adjust = Math.min(-remaining, maxAdjust);
+        advance -= adjust;
+        clock.correctionMs = remaining + adjust;
+      }
+    }
+    clock.upstreamMs += advance;
+    clock.perf = nowPerf;
+    return clock.upstreamMs;
+  }
+
+  _updateRenderClock(entry, nowPerf, reset) {
+    const naiveUpstream = entry.capturedAt + entry.baseAgeMs;
+    if (!Number.isFinite(naiveUpstream)) return;
+    const clock = this._renderClock;
+    if (reset || !clock.initialized) {
+      this._renderClock = { initialized: true, perf: nowPerf, upstreamMs: naiveUpstream, correctionMs: 0 };
+      return;
+    }
+    const current = this._advanceRenderClock(nowPerf);
+    if (!Number.isFinite(current)) {
+      this._renderClock = { initialized: true, perf: nowPerf, upstreamMs: naiveUpstream, correctionMs: 0 };
+      return;
+    }
+    const error = naiveUpstream - current;
+    clock.correctionMs = Number.isFinite(error) ? error : 0;
+    clock.perf = nowPerf;
+  }
+
+  /** Upstream time mapped from a continuous monotonic render clock; wall clock is never consulted. */
   getEstimatedUpstreamTimeMs(nowPerf) {
     const latest = this.getLatestEntry();
     if (!latest) return null;
-    return latest.capturedAt + latest.baseAgeMs + Math.max(0, nowPerf - latest.receivedPerf);
+    return this._advanceRenderClock(nowPerf);
   }
 
   getRenderTimeMs(nowPerf) {
@@ -1447,6 +1528,7 @@ export class VehicleSyncState {
 
   resetInterpolation() {
     this._entries = [];
+    this._renderClock = { initialized: false, perf: 0, upstreamMs: 0, correctionMs: 0 };
     this._interpolationResetReason = 'manual_reset';
   }
 

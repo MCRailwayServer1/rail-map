@@ -212,6 +212,7 @@ test('vehicle-sync geometry and car-indexed interpolation handle curves/flip/tel
     { prevCapturedAt: T0, nextCapturedAt: T0 + 1000 }
   );
   assert.equal(jump.snapped, true);
+  assert.equal(jump.reason, 'discontinuity');
   assert.equal(jump.cars[0].snapped, true);
   assert.equal(jump.cars[0].anchor1[0], 500);
 
@@ -263,6 +264,94 @@ test('vehicle-sync geometry and car-indexed interpolation handle curves/flip/tel
   assert.ok(Math.abs(s2.getRenderableVehicles(2500)[0].x - 17) < 1e-6);
   // Once stale (>2 s), source selection no longer returns vehicle models.
   assert.deepEqual(s2.getRenderableVehicles(3500), []);
+});
+
+test('vehicle-sync high-speed straight travel keeps anchor pairing; reversed labels and true sharp turns handled', () => {
+  const prev = vehicle('1', [car(0, 0, 0, { anchor1: [0, 65, 0], anchor2: [14, 65, 0] })], { speedKmh: 90 });
+  // Near-tie: slight curve perturbation makes swappedError marginally smaller (real
+  // telemetry at > bogie spacing looks like this). Axis continuity must keep direct pairing.
+  const nearTieNext = vehicle('1', [car(0, 0, 0, { anchor1: [20, 65, 0], anchor2: [34, 65, 0.05] })], { speedKmh: 90 });
+  const straight = resolveCarInterpolation(prev, nearTieNext, 0.5, { prevCapturedAt: T0, nextCapturedAt: T0 + 1000 });
+  assert.equal(straight.snapped, false);
+  assert.equal(straight.cars[0].reason, 'interpolated');
+  assert.ok(Math.abs(straight.cars[0].anchor1[0] - 10) < 0.01);
+  assert.ok(Math.abs(straight.cars[0].anchor2[0] - 24) < 0.01);
+
+  // High-speed reversed anchor labels (same endpoint-sum tie) are still paired as flipped
+  // when that preserves axis continuity.
+  const reversedHighSpeed = vehicle('1', [car(0, 0, 0, { anchor1: [34, 65, 0], anchor2: [20, 65, 0] })], { speedKmh: 90 });
+  const flipped = resolveCarInterpolation(prev, reversedHighSpeed, 0.5, { prevCapturedAt: T0, nextCapturedAt: T0 + 1000 });
+  assert.equal(flipped.snapped, false);
+  assert.equal(flipped.cars[0].reason, 'interpolated_flipped');
+  assert.ok(Math.abs(flipped.cars[0].anchor1[0] - 10) < 1e-6);
+  assert.ok(Math.abs(flipped.cars[0].anchor2[0] - 24) < 1e-6);
+
+  // A genuine ~90 degree rotation in one interval still snaps with sharp_turn.
+  const turned = vehicle('1', [car(0, 0, 0, { anchor1: [0, 65, 15], anchor2: [0, 65, 29] })], { speedKmh: 100 });
+  const sharp = resolveCarInterpolation(prev, turned, 0.5, { prevCapturedAt: T0, nextCapturedAt: T0 + 1000 });
+  assert.equal(sharp.snapped, true);
+  assert.equal(sharp.reason, 'sharp_turn');
+  assert.ok(sharp.cars.every((c) => c.snapped && c.reason === 'sharp_turn'));
+});
+
+test('vehicle-sync render clock is monotonic and smooth with variable age/RTT delay', () => {
+  const T_BASE = 1_800_000_000_000;
+  const speedKmh = 100;
+  const speedMps = speedKmh / 3.6;
+  const state = new VehicleSyncState();
+  const snapAt = (seq, capturedAt, ageMs, rttMs, nowPerf) => {
+    const x = ((capturedAt - T_BASE) / 1000) * speedMps;
+    const res = state.applySnapshot(snapshot({
+      sequence: seq,
+      capturedAt,
+      vehicles: [vehicle('1', [car(0, 0, 0, { anchor1: [x, 65, 0], anchor2: [x + 14, 65, 0] })], { speedKmh })],
+    }), { ageMs, rttMs, nowPerf });
+    assert.equal(res.accepted, true);
+  };
+  snapAt(1, T_BASE, 100, 30, 0);
+  const arrivals = [
+    { at: 1000, seq: 2, cap: T_BASE + 1000, age: 400, rtt: 120 },
+    { at: 2000, seq: 3, cap: T_BASE + 2000, age: 60, rtt: 20 },
+    { at: 3000, seq: 4, cap: T_BASE + 3000, age: 350, rtt: 90 },
+    { at: 4000, seq: 5, cap: T_BASE + 4000, age: 80, rtt: 25 },
+  ];
+  let applied = 0;
+  let prevRenderTime = null;
+  let prevNow = null;
+  let prevX = null;
+  let maxStepErrorMs = 0;
+  let backwardSteps = 0;
+  let maxFrameDisplacement = 0;
+  let modelFrames = 0;
+  for (let frame = 1; frame <= 312; frame++) {
+    const now = frame * 16;
+    while (applied < arrivals.length && now >= arrivals[applied].at) {
+      const a = arrivals[applied++];
+      snapAt(a.seq, a.cap, a.age, a.rtt, now);
+    }
+    const interp = state.getInterpolationState(now);
+    assert.ok(interp.hasPair || state.getEntries().length === 1);
+    if (prevRenderTime !== null) {
+      const dRender = interp.renderTimeMs - prevRenderTime;
+      if (dRender < -0.01) backwardSteps++;
+      maxStepErrorMs = Math.max(maxStepErrorMs, Math.abs(dRender - (now - prevNow)));
+    }
+    const models = state.getRenderableVehicles(now);
+    assert.equal(models.length, 1);
+    if (prevX !== null) maxFrameDisplacement = Math.max(maxFrameDisplacement, Math.abs(models[0].x - prevX));
+    prevX = models[0].x;
+    prevRenderTime = interp.renderTimeMs;
+    prevNow = now;
+    modelFrames++;
+  }
+  assert.equal(backwardSteps, 0, 'render time must never step backward');
+  assert.ok(maxStepErrorMs < 10, `expected bounded smooth clock step error, got ${maxStepErrorMs}ms`);
+  assert.ok(maxFrameDisplacement < 0.7, `expected continuous vehicle motion, got ${maxFrameDisplacement}m`);
+  assert.equal(modelFrames, 312);
+  // Freshness remains conservative (unchanged ageHeader + RTT semantics).
+  const latest = state.getLatestEntry();
+  assert.equal(state.getAgeMs(5000), latest.baseAgeMs + (5000 - latest.receivedPerf));
+  assert.equal(state.isFresh(5000), true);
 });
 
 test('vehicle-sync 3D/car frames keep per-car dimensions and Y, representative center stable', () => {
@@ -551,8 +640,9 @@ test('V-R01: latest generation governs presence/cars; disappear/new/missing/rout
   const c = models.find((m) => m.vehicleId === '103');
   // A exists in S0/S1 -> interpolates S0(0)->S1(10) at 0.5 => 5; latest S2(20) metadata still capturedAt 2000.
   assert.ok(Math.abs((a.carSegs[0].cx - 7) - 5) < 1e-6);
-  // C is new in latest S2 (not in S0/S1) -> snaps to latest raw 210, never older.
-  assert.ok(Math.abs((c.carSegs[0].cx - 7) - 210) < 1e-6);
+  // C first appears in S1 and is absent from S0 -> snaps to next generation raw 200
+  // (not future latest S2=210), avoiding a backward jump when interpolation begins.
+  assert.ok(Math.abs((c.carSegs[0].cx - 7) - 200) < 1e-6);
 
   // Partial latest losing car 1: only car index 0 rendered, missing car not resurrected from older gens.
   const pstate = new VehicleSyncState();
@@ -564,14 +654,19 @@ test('V-R01: latest generation governs presence/cars; disappear/new/missing/rout
   assert.deepEqual(partialModels[0].carSegs.map((s) => s.index), [0]);
   assert.equal(partialModels[0].partial, true);
 
-  // Route ID change across selected interval snaps to latest raw rather than blending.
+  // Route ID change across selected interval snaps to the selected next generation raw
+  // (not a future latest snapshot), then the next interval interpolates continuously.
   const rstate = new VehicleSyncState();
   rstate.applySnapshot(mk(1, 0, [vehicle('101', [carA(0)], { routeId: '0000000000000001' })]), { ageMs: 0, rttMs: 0, nowPerf: 0 });
   rstate.applySnapshot(mk(2, 1000, [vehicle('101', [carA(20)], { routeId: '0000000000000002' })]), { ageMs: 0, rttMs: 0, nowPerf: 1000 });
   rstate.applySnapshot(mk(3, 2000, [vehicle('101', [carA(30)], { routeId: '0000000000000002' })]), { ageMs: 0, rttMs: 0, nowPerf: 2000 });
   const rmodels = rstate.getRenderableVehicles(2000);
-  assert.ok(Math.abs((rmodels[0].carSegs[0].cx - 7) - 30) < 1e-6);
+  assert.ok(Math.abs((rmodels[0].carSegs[0].cx - 7) - 20) < 1e-6);
   assert.equal(rmodels[0].interpolation.reason, 'route_change');
+  rstate.applySnapshot(mk(4, 3000, [vehicle('101', [carA(40)], { routeId: '0000000000000002' })]), { ageMs: 0, rttMs: 0, nowPerf: 3000 });
+  const rmodelsNext = rstate.getRenderableVehicles(3000);
+  assert.equal(rmodelsNext[0].interpolation.reason, 'interpolated');
+  assert.ok(rmodelsNext[0].x > rmodels[0].x);
 });
 
 test('V-R01/R03: stale incoming snapshot does not overwrite fresh generation and stale header/age forms reject', () => {
