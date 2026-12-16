@@ -369,3 +369,14 @@
 1. 車両 API 障害時: Worker の `LIVE_VEHICLES_UPSTREAM_URL` を無効化（または設定解除）→ Node origin の `MTR_UTILITIES_API_URL` を外して再起動。既存 `/api/live`・R2・静的機能は維持。
 2. MOD 障害時: `mcww -s rail stop` → バックアップから `mtr_utilities-0.2.1.jar` と元の `mtr_utilities-server.toml`・Quadlet を復元 → `systemctl --user daemon-reload` → `mcww -s rail start`。ワールドデータは上書きしない。
 3. 復元後に Minecraft 起動・`Done`・標準 Map API・`/api/live`・静的マップ・認証を確認。
+
+---
+
+## 5. 実機単体試験準備・追加検証（2026-12-16 13:50 JST）
+
+- **3D 診断修正（実行コード SHA `7eee75836125671b8c4a4e2413f5c12a3e3a6fa8`）**: 3D provider に `pairLines`・`realCenters`・`estimateCenters` を渡し、`view3d.js` は採用済み `pairLines` のみ描画（除外 pair を含む `manualPairs` フォールバックを削除）。`npm test` 100/100 pass、`npm run typecheck` 成功。
+- **Java 21 API 自己テスト・JVM 自然終了**: OpenJDK 21.0.13.1 で `ApiSelfTest` を直接実行。17 グループ PASS、子 JVM 4 モード自然終了 PASS（約 5.3 秒）。
+- **Phase 5 修正版 vs Phase 6 比較ベンチマーク**: Node 26.15.0、同一合成ベンチを交互 11 ラウンド。中央値の中央値は 50×6: 0.266→0.268ms、100×6: 0.419→0.432ms、300×6: 1.895→1.943ms、heap は同値（誤差範囲）。詳細は [vehicle-live-api-verification.md](./vehicle-live-api-verification.md) 9.3。
+- **バックアップ・復元検証・MOD 導入準備**: `~/minecraft/phase6-20261216/` にバックアップ（原本一致確認済み）、ステージング（v0.3.0 JAR SHA-256 `f919f7b6cfa69703865635f321862a0c0bed7800c6a8d065f4e1e99ad3df5a68`、提案 serverconfig/Quadlet、安全な単体試験スクリプト）、復元手順、最終実行計画を配置。非破壊復元シミュレーション成功。稼働ファイル・ワールドは未変更。
+- **実稼働状態**: `mcww` 自動停止により 13:00 JST に停止済み（`runtime=stopped`, `stop_suppressed=true`）。`mcww-autostop@rail.timer` は有効（15 分間隔）。単体試験は起動から 20〜25 分以内で完了する計画とし、延長時は timer 一時停止の別承認を要する。
+- **承認待ち**: 本番 MOD 差し替え・External API 有効化・トークン設定・ホストループバック限定ポート公開・`mcww` による起動/停止/再起動・試験後復元。Node origin・Tunnel・Worker 変更と本番負荷試験・main マージ/正式リリースは保留継続。
