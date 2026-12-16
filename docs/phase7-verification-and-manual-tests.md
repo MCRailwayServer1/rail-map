@@ -1,6 +1,6 @@
 # Phase 7 検証記録・手動試験案内（H0〜H6 / H-01〜H-11）
 
-> コード SHA: `aff910d`（H5 時点。H6 最終コードは `85d89d1`）。2026-12-16 JST（H5 実測 2026-12-16 13:45〜14:09 UTC）。**H5 時点の記録**であり、H6 最終検証・長時間計測・本番移行準備は [phase7-h6-final-verification.md](./phase7-h6-final-verification.md)、移行計画は [phase7-production-migration-plan.md](./phase7-production-migration-plan.md)、Phase 6/7 統合索引は [phase6-phase7-verification-summary.md](./phase6-phase7-verification-summary.md) を参照。設計・契約は [phase7-hybrid-train-and-sse.md](./phase7-hybrid-train-and-sse.md)。Phase 6 の検証記録・総合判定は上書きしていません。
+> コード SHA: `aff910d`（H5 時点。H6 最終コードは `85d89d1`）。2026-12-16 JST（H5 実測 2026-12-16 13:45〜14:09 UTC）。**H5 時点の記録**であり、H6 最終検証・長時間計測は [phase7-h6-final-verification.md](./phase7-h6-final-verification.md)、移行計画は [phase7-production-migration-plan.md](./phase7-production-migration-plan.md)、本番移行実行結果は [phase7-production-migration-execution-record.md](./phase7-production-migration-execution-record.md)、Phase 6/7 統合索引は [phase6-phase7-verification-summary.md](./phase6-phase7-verification-summary.md) を参照。2026-12-17 に本番移行（Node `85d89d1`・Worker version `8483e3e5-7a96-4f4e-91f7-4128b75f0bab`）を実行済みです。設計・契約は [phase7-hybrid-train-and-sse.md](./phase7-hybrid-train-and-sse.md)。Phase 6 の検証記録・総合判定は上書きしていません。
 
 ## 1. 実行環境・テスト結果
 

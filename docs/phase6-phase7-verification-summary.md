@@ -28,6 +28,8 @@
 | P6-18 | 参考（headless 計測）/ NOT_RUN（物理 GPU・長時間・本番負荷・許容判断） | 性能・通信・補間変位の計測、許容基準は運用者判断待ち |
 | P6-19 | PASS（手順・非破壊確認）/ NOT_RUN（実ロールバック） | バックアップ・復元手順・無効化経路、実機ロールバック未実施 |
 
+**Phase 7 本番移行**: 2026-12-17 実行済み（[phase7-production-migration-execution-record.md](./phase7-production-migration-execution-record.md)）。詳細はそちら。
+
 **Phase 6 の残課題**: P6-07（実クライアント互換）、P6-14/16/17/18 の物理 GPU・人手・長時間/負荷評価、P6-19 の実ロールバック。これらは Phase 7 でも解消していません。
 
 ## 2. Phase 7（Hybrid 推定・SSE）状態
@@ -48,12 +50,12 @@
 | H-10 既存機能 | PASS（自動・実ブラウザ）/ 旧クライアント・JourneyMap NOT_RUN | 2D/3D・選択・追尾・発車標・乗換・SDK・Estimate/Measured |
 | H-11 性能・費用 | PASS（実測統合）/ 一部未実施 | 位置誤差、SSE量、共有取得、リソース、Free枠、Minecraft負荷。高頻度真値は未実施 |
 | H5 Named Tunnel 統合検証 | PASS | staging Named Tunnel `railmap-sse-staging`、既定 Hybrid、SSE主系、実測 |
-| H6-01 ライフサイクル | NOT_RUN（実機自然停止・起動未発生）/ PASS（隔離ローカル・自動） | 75分監視で mcww online 2→1、running継続・自然停止なし。隔離ローカルで stopped60/starting15/running復帰・取得停止 PASS。自動停止設定不変 |
+| H6-01 ライフサイクル | 部分確認（本番移行後に自然停止を実機確認）/ NOT_RUN（自然起動・starting・実再起動後session変化） | H6 検証75分は自然停止なし。2026-12-17 本番移行後集中監視中に通常運用で自然停止を確認し、statusProbe stopped・60秒間隔・上流取得抑制（初回競合1回除く）・閲覧で自動起動なし・停止中503応答を実機確認。隔離ローカルで starting/running復帰 PASS、自然起動は継続監視 |
 | H6-02 長時間稼働 | PASS | 75分実 Cloudflare ブラウザ接続、63分時点 origin 再起動→120秒 SSE 復帰、有界性・リソース・Worker使用量 |
 | H6-03 公開判定・認証 | PASS | 隔離ローカル障害注入 7/7、遅延イベント順序修正、実ブラウザ認証期限 |
 | H6-04 既存機能・互換性 | PASS（自動）/ NOT_RUN（旧クライアント・JourneyMap） | Hybrid 手動確認は概ね問題なしの記録、個別未確認は合格扱いせず |
 | H6-05 性能・通信効率 | PASS（実測・合成・理論統合） | H5/H6 実測と理論値を区別、誤差原因分類、Free枠余裕 |
-| H6 本番移行計画 | 作成済み・未実施 | 対象 `85d89d1`+docs、バックアップ、更新順、縮退、完全ロールバック定義。本番未変更 |
+| H6 本番移行 | 実行済み（2026-12-17） | 対象 `85d89d1`、本番 Node release dir + Worker version `8483e3e5-7a96-4f4e-91f7-4128b75f0bab`、vars 4追加（secrets/Tunnel/R2/Discord 維持）、Node停止0.102秒、20分集中監視（本番 CF 112 req/0 err）、バックアップ・縮退・ロールバック準備済み。実行記録 [phase7-production-migration-execution-record.md](./phase7-production-migration-execution-record.md) |
 
 ## 3. 統合上の注意
 

@@ -1,7 +1,7 @@
-# Phase 7 H6 本番移行計画（承認依頼用・未実施）
+# Phase 7 H6 本番移行計画（承認・実行済み）
 
-> 対象リポジトリ: `~/src/rail-map`（`feature/vehicle-live-api`）。対象コードコミット: **`85d89d1`**（H6 コード修正済み。検証記録コミットは別途）。作成日: 2026-12-17 JST。
-> 本書は本番移行の計画・承認依頼であり、**本番 Node origin・本番 Worker・本番 Tunnel・DNS・Minecraft・自動停止設定は変更していません**。実行には運用者承認が必要です。
+> 対象リポジトリ: `~/src/rail-map`（`feature/vehicle-live-api`）。対象コードコミット: **`85d89d1`**。作成日: 2026-12-17 JST。
+> **2026-12-17 に運用者承認後に実行済み**。実行結果・監視・バックアップ・ロールバック・未検証事項は [phase7-production-migration-execution-record.md](./phase7-production-migration-execution-record.md) を参照してください。本書は移行手順・縮退/ロールバック手順の基準文書として維持します。
 
 ## 1. 本番環境の読み取り調査結果（2026-12-17 01:xx JST 時点）
 

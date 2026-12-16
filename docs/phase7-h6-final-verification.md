@@ -1,5 +1,7 @@
 # Phase 7 H6 最終検証・本番移行準備 完了報告
 
+> **本番移行の実行結果（2026-12-17 追記）**: 運用者承認のもと本番移行を実行しました。Node origin `~/rail-map-prod/current` → `releases/85d89d1`、本番 Worker version `8483e3e5-7a96-4f4e-91f7-4128b75f0bab`、vars 4追加（secrets/Discord/R2/Tunnel 維持）、Node restart 実測停止0.102秒、集中監視20分（0〜1件の想定内初回競合を除き外部/認証/公開判定/サービス正常、本番 Cloudflare 112 req/0 error）。移行後監視中に Minecraft の自然停止を確認し、停止中 statusProbe・60秒周期・上流抑制・閲覧で自動起動なし・503応答を実機検証しました。詳細・バックアップ・ロールバック・未検証事項・手動確認項目は [phase7-production-migration-execution-record.md](./phase7-production-migration-execution-record.md) を参照。
+>
 > コード SHA: **`85d89d1`**（`feature/vehicle-live-api`。H6 修正: `bd5dd8c`, `86bd904`, `dedbcf1`, `85d89d1`）。検証日: 2026-12-17 JST（長時間計測 2026-12-16 16:13〜17:28 UTC）。実行環境・結果 JSON はローカル `~/minecraft/phase7-h6-20261217/`（0600、秘密・生座標・実車両 ID・非公開路線情報なし）。本番移行計画は [phase7-production-migration-plan.md](./phase7-production-migration-plan.md)。設計は [phase7-hybrid-train-and-sse.md](./phase7-hybrid-train-and-sse.md)、H5 までと手動試験は [phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md)、Phase 6 は [phase6-integration-verification.md](./phase6-integration-verification.md) を参照。Phase 6 の記録は上書きしていません。
 
 ## 1. 採用仕様（確定候補）
@@ -137,7 +139,7 @@ MOD v0.3.0 の 4Hz 更新仕様・Minecraft 設定・自動停止設定・Quadle
 
 ## 10. 未解決事項と本番運用への影響
 
-- 実 Minecraft の自然停止・起動追従は **NOT_RUN（実測75分間は online 2→1 で自然停止・起動が発生せず、プレイヤー在線中の停止禁止・自然発生待ちの条件による）**。本番移行後の通常運用（プレイヤー不在時の自動停止・再接続時の自動起動）で読み取り監視を行い、必要なら運用手順を追加。隔離ローカルでは停止中60秒・取得停止・起動復帰を確認済み。
+- 実 Minecraft の自然停止・起動追従: H6 検証中75分は online 2→1 で自然停止・起動が発生せず H6-01 は NOT_RUN（隔離ローカルでは停止中60秒・取得停止・起動復帰を確認済み）。**本番移行後の集中監視中（2026-12-17 03:24 JST 頃）に通常運用で自然停止を実機確認**し、停止判定・60秒 statusProbe・上流取得抑制（初回競合1回を除く）・閲覧による自動起動なし・停止中503応答を確認しました（詳細は実行記録 §5.1）。自然な起動（プレイヤー再接続等）による starting 判定・起動後自動復帰・実再起動後の旧観測破棄は引き続き継続監視（NOT_RUN）です。
 - 旧 Forge/MTR クライアント互換・JourneyMap は未検証。本番移行はサーバー MOD／Forge/JourneyMap を変更せず、クライアント影響は静的アセット/HTTP/SSE のみだが、必要なら移行後に既存クライアントで確認。
 - 物理 GPU 人手評価（P6-14/16/17/18）は Phase 6 残課題。運用者による Hybrid 手動確認は概ね問題なしの範囲で、個別未確認項目は合格扱いにしていない。
 - 高頻度真値・独立編成別精度・駅停車/遅延回復別誤差・Old route allowlist 変更の実運用検証は未実施。Holdout p95 は僅差で悪化しており、H6 以降も観測データで継続監視。
