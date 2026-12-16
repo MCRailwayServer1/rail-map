@@ -429,3 +429,37 @@
 - 旧 Forge/MTR クライアント互換・JourneyMap 回帰の実クライアント確認は未実施。
 - Node origin への車両中継設定、Tunnel/Worker 経由の `/api/vehicles`、`LIVE_VEHICLES_VISIBILITY=public/all` の実機結合は未実施（Node origin・Tunnel・Worker 変更は引き続き保留）。
 - 実データ由来 fixture のコミット、実車両による位置精度測定（P6-17）、長時間稼働・本番性能測定（P6-18）は未実施。
+
+---
+
+## 7. 実機 Node origin 結合試験（2026-12-16 14:16〜14:19 JST）
+
+### 7.1 条件・構成
+
+- rail-map `feature/vehicle-live-api`（実行時コード SHA `fc20c3e1586af45d76675dd36034b153c2de174d`、文書追加前）を使用。
+- 既存 `rail-map-live.service`（127.0.0.1:8789）は変更・再起動せず、別のループバック一時ポートで `generator/live_server.mjs` を起動（メイン一時 origin ポート 34987、別途 Direct 確認 34385）。一時 `LIVE_UPSTREAM_SECRET` はプロセスごとにランダム生成し記録しない。
+- MOD API: 実機 Minecraft の `127.0.0.1:8890`（v0.3.0、トークンは既存 0600 ファイルから Node プロセス内で読み込み、argv・ログへ出さない）。実 MOD への直接接続と、ループバック一時プロキシ経由の転送を併用（プロキシは実 MOD API と実 MTR API へ転送するだけ）。
+- 実 MTR API: ホストへ直接公開されていないため、既存 `live_mtr.mjs` と同じ読み取り専用 `podman exec minecraft-rail curl http://127.0.0.1:8888/mtr/api/map/stations-and-routes` を一時ループバックプロキシで中継。Minecraft への意図的な負荷・障害操作は行わず、異常系は一時プロキシで注入。
+- 設定: `LIVE_VEHICLES_VISIBILITY=public`、キャッシュ 250ms、公開判定 TTL 60 秒（メタデータ失効試験のみ別の一時 origin で 1000ms に短縮）。
+- 一時 origin・プロキシは試験終了時にすべて停止（指定ポート 34385/34987/45427 は閉塞、既存 `live_server.mjs` PID 603498 のみ 8789 で稼働）。永久設定・Node origin・Tunnel・Worker は未変更。
+
+### 7.2 検証結果
+
+- **実 MTR メタデータによる公開判定**: 実 MTR レスポンスは routes 80（`hidden=true` 6、`hidden=false` 74、欠損 0、非 boolean 0、不正 ID 0）。`parsePublicRouteAllowlist` は `ok=true`、allowlist 74 件（大小文字正規化・先頭ゼロ保持）。実 JAR の boolean `hidden` 契約と一致。
+- **実車両データの取得・中継・契約適合性**: 実 MOD API の同時点サンプルは 85 台（public 80、hidden 1、null route 4、unknown 0、partial false）。Node origin `public` 応答は 200・80 台・`partial=false`・`X-Vehicle-Age-Ms=102`・応答 70,932 bytes・`Content-Type: application/json; charset=utf-8`・`Cache-Control: private, no-store`。rail-map の Node/ブラウザ両 validator 成功、号車数分布 2/3/4/6/8、全 routeId が公開 allowlist に一致。実 MOD API への直接接続確認でも 200・68 台・58,704 bytes・age 255ms・全 routeId 公開形式・秘密漏洩なし。
+- **非公開・所属不明車両の除外**: 実データで hidden 1 台・null route 4 台を確認し、Node origin `public` 応答では hidden/unknown/null/不正形式がすべて 0 台。unknown route 車両は実データサンプルに存在しなかったため、unknown 除外は既存の合成試験（`test/live-vehicles.test.mjs` V-R04、`test/vehicle-integration.test.mjs`）の範囲とし、実機結果と区別する。
+- **メタデータ失効・取得失敗の fail-closed**: 別一時 origin（TTL 1000ms）で初回 200 後、TTL 経過後に一時プロキシのメタデータを 503 に切替。応答は 503 `VEHICLES_VISIBILITY_UNAVAILABLE`、バックオフ中の再要求も同 503、車両上流リクエスト増加 0、snapshot なし、秘密・非公開識別子なし。プロキシ復旧後の再要求は 200・車両上流 1 回・validator 成功で回復。
+- **キャッシュ・並行取得・上流集約**: キャッシュ TTL 内の連続 2 リクエストで車両上流取得 1 回、同一 sequence/capturedAt、age 223→227ms。キャッシュ失効後に一時プロキシで 350ms 遅延させた 12 並行リクエストは全 200、車両上流取得 1 回（集約）、メタデータ上流追加 0 回、一意 sequence 1、wall 368.5ms（遅延込み median 363ms）、最大応答 71,115 bytes。
+- **サーバー停止・起動・セッション変更**: 停止直前の `mcww` 状態で online 0 を確認してから `mcww -s rail stop`（16.8 秒で停止、サービス inactive、ポート解放）。停止中の origin 応答は 503 `VEHICLES_UPSTREAM_HTTP_ERROR`（一時プロキシが上流接続失敗を 502 に変換）で snapshot なし。`mcww -s rail start`（70.0 秒で running）後の初回ポーリングは MTR 起動中メタデータ取得不可により 503 `VEHICLES_VISIBILITY_UNAVAILABLE`、次のポーリングで 200 に回復。sessionId は変化し sequence 4264→2、66 台、両 validator 成功、秘密・非公開漏洩なし。プレイヤー接続中の停止・再起動は行っていません。
+- **既存 `/api/live` 回帰**: 既存 Node origin（変更なし）への認証付き確認は 200・`ok=true`・`source=mtr4`・routes 47・players 0・`Cache-Control: private, no-store`。応答・ヘッダーにシークレットなし。
+- **秘密情報・非公開情報の漏洩防止**: 無認証 `/api/vehicles` は 403、POST は 405 + `Allow: GET`、`/healthz` 200。全確認でトークン、テスト用シークレット、非公開路線 ID・固有名称の応答本文/ヘッダーへの出現は 0。
+- **Node リソース・応答時間・サイズ**（ローカル単一利用者・一時プロセスの参考値で、本番容量ではない）:
+  - メイン一時 origin: RSS 65,908→80,160 kB（+14,252 kB）、CPU 5→20 ticks（100Hz 換算 150ms / wall 100.7 秒）。応答サイズは反復計測で 58,148〜59,684 bytes（20 回連続）、並行時最大 71,115 bytes。
+  - 応答時間（プロキシ遅延なし・20 回連続 300ms 間隔）: median 6.2ms / p95 17.4ms / max 18.9ms、初回 warm 46.4ms、キャッシュヒット 1.9ms。age は median 125ms（13〜239ms）。初回プロキシ経由 warm は 120.8ms（メタデータ取得を含む）、キャッシュヒット 3ms。
+  - 結果 JSON: `~/minecraft/phase6-20261216/results/node-origin-real-integration.json`、`node-origin-direct-mod.json`、`node-origin-response-times.json`。
+
+### 7.3 実機と合成の区別・未検証
+
+- 実機で確認: 実 MOD API からの実車両取得、実 MTR メタデータの公開判定、実データの hidden/null 除外、実機停止/起動時の接続断・復帰・session 変更、既存 `/api/live`、実測の RSS/CPU/応答時間/サイズ、秘密非漏洩。
+- 合成・一時プロキシで確認: unknown route の除外（既存自動テスト）、メタデータ取得失敗の注入、並行取得の遅延注入、短縮 TTL による失効再現。本番 Minecraft に負荷・障害は発生させていません。
+- 未検証（保留継続）: 本番 Node origin の設定変更・再起動、Cloudflare Tunnel / Worker 経由の `/api/vehicles` 実通信、実ブラウザ 2D/3D、`LIVE_VEHICLES_VISIBILITY=all`、本番負荷試験・長時間稼働、main マージ・正式リリース。自動停止設定は未変更で、サーバーは `mcww` 通常運用（online 0、新世代の timer 観測待ち）のままです。

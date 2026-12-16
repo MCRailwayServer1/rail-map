@@ -210,3 +210,13 @@ node --expose-gc generator/bench_vehicles.mjs
 - バックアップ取得・復元検証・ステージングは実施済み（稼働ファイルは未変更）。詳細は `~/minecraft/phase6-20261216/` の `backup/README.md`、`staging/`、`EXECUTION-PLAN.md` を参照。
 - 稼働サーバーは 2026-12-16 13:00 JST に `mcww` の自動停止で停止済み（読み取り確認のみ）。`mcww-autostop@rail.timer` は有効。自動停止は正常な 0 人観測 30 分以上・15 分間隔 timer で判定されるため、実機単体試験は起動から 20〜25 分以内に完了する計画とし、延長時は timer の一時停止承認を別途得る方針です。
 - 本番 MOD 差し替え・External API 有効化・トークン設定・ループバック限定ポート公開・再起動は、`EXECUTION-PLAN.md` の具体的計画に対する運用者承認後に実施します。Node origin・Tunnel・Worker の変更は引き続き保留です。
+
+## 10. Phase 6 実機 Node origin 結合試験（2026-12-16 14:16〜14:19 JST）
+
+- `feature/vehicle-live-api`（`fc20c3e`）の一時 `live_server.mjs` を既存 8789 とは別のループバックポートで起動し、実 MOD API（127.0.0.1:8890、既存トークンファイルをプロセス内参照）と実 MTR API（読み取り専用 `podman exec ... curl ...:8888` を一時プロキシで中継）へ接続しました。`LIVE_VEHICLES_VISIBILITY=public`。
+- 実 MTR: routes 80（hidden true 6 / false 74 / 欠損・不正 0）、公開 allowlist 74。実 MOD raw: 85 台（public 80 / hidden 1 / null route 4 / unknown 0）。Node origin public 応答: 200・80 台・応答 70,932 bytes・age 102ms・両 validator 成功・全 routeId 公開 allowlist 一致。応答/ヘッダーへのトークン・シークレット・非公開 ID/名称漏洩 0。
+- キャッシュ TTL 内 2 連続で上流車両取得 1 回・同一 sequence、12 並行（一時プロキシ 350ms 遅延）で上流車両取得 1 回・メタデータ追加 0・全 200・一意 sequence 1。
+- メタデータ失効/失敗: 別一時 origin（TTL 1000ms）で期限切れ後プロキシ失敗 → 503 `VEHICLES_VISIBILITY_UNAVAILABLE`、車両上流 0、snapshot なし、復旧後 200。
+- `mcww` で online 0 を確認し停止→起動: 停止中は 503（snapshot なし）、起動後は初回 503 `VEHICLES_VISIBILITY_UNAVAILABLE` → 200、sessionId 変化・sequence 4264→2・66 台・契約検証成功。既存 `/api/live` は 200 `ok=true` routes 47 を維持。
+- 一時 origin の実測参考値: RSS 65,908→80,160 kB、CPU 150ms/100.7s（wall）、通常応答 median 6.2ms / p95 17.4ms / max 18.9ms（20 回連続、プロキシ遅延なし）、キャッシュヒット 1.9ms、応答 58,148〜59,684 bytes（並行最大 71,115 bytes）。一時プロセスはすべて停止。
+- 合成試験と区別: unknown route 除外は既存合成テスト、メタデータ失敗/遅延は一時プロキシ注入、TTL 失効は一時 origin の 1000ms 設定。詳細は [phase6-integration-verification.md](./phase6-integration-verification.md) 7 章。
