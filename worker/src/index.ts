@@ -13,7 +13,8 @@ export interface Env extends AuthEnv {
   LIVE_VEHICLES_UPSTREAM_URL?: string; // Optional Tunnel URL serving Node origin /api/vehicles
   LIVE_STREAM_UPSTREAM_URL?: string; // Optional SSE endpoint (test-only named tunnel in H5)
   STREAM_MAX_LIFETIME_SECONDS?: string; // Max SSE relay connection lifetime before re-auth (default 3600)
-  DEFAULT_TRAIN_MODE?: string; // Optional staging default display mode ("hybrid" | "estimate" | "measured")
+  DEFAULT_TRAIN_MODE?: string; // Optional default display mode ("hybrid" | "estimate" | "measured")
+  DISABLED_TRAIN_MODES?: string; // Optional comma-separated disabled modes (e.g. "hybrid" for rollback)
 }
 
 const TILE_RE = /^\/tiles\/(\d+)\/(-?\d+)\/(-?\d+)\.(jxl|webp|auto)$/;
@@ -350,11 +351,28 @@ function parseDefaultTrainMode(raw: string | undefined): DefaultTrainMode | null
   return null;
 }
 
-async function serveIndexWithDefaultMode(request: Request, env: Env, mode: DefaultTrainMode): Promise<Response> {
+function parseDisabledTrainModes(raw: string | undefined): DefaultTrainMode[] {
+  const out: DefaultTrainMode[] = [];
+  for (const token of String(raw || '').split(',')) {
+    const mode = token.trim().toLowerCase();
+    if ((mode === 'hybrid' || mode === 'estimate' || mode === 'measured') && !out.includes(mode)) out.push(mode);
+  }
+  return out;
+}
+
+async function serveIndexWithRuntimeConfig(
+  request: Request,
+  env: Env,
+  config: { defaultMode: DefaultTrainMode | null; disabledModes: DefaultTrainMode[] }
+): Promise<Response> {
   const assetRes = await env.ASSETS.fetch(request);
   if (!assetRes.ok || request.method === 'HEAD') return assetRes;
   const html = await assetRes.text();
-  const configScript = `<script>window.__RAIL_MAP_DEFAULT_TRAIN_MODE=${JSON.stringify(mode)};</script>`;
+  const scripts: string[] = [];
+  if (config.defaultMode) scripts.push(`window.__RAIL_MAP_DEFAULT_TRAIN_MODE=${JSON.stringify(config.defaultMode)};`);
+  if (config.disabledModes.length) scripts.push(`window.__RAIL_MAP_DISABLED_TRAIN_MODES=${JSON.stringify(config.disabledModes)};`);
+  if (!scripts.length) return assetRes;
+  const configScript = `<script>${scripts.join('')}</script>`;
   const injected = html.includes('</head>')
     ? html.replace('</head>', `${configScript}\n</head>`)
     : `${configScript}\n${html}`;
@@ -805,9 +823,10 @@ export default {
     }
 
     const defaultTrainMode = parseDefaultTrainMode(env.DEFAULT_TRAIN_MODE);
-    if (defaultTrainMode && request.method === 'GET'
+    const disabledTrainModes = parseDisabledTrainModes(env.DISABLED_TRAIN_MODES);
+    if ((defaultTrainMode || disabledTrainModes.length) && request.method === 'GET'
       && (url.pathname === '/' || url.pathname === '/index.html')) {
-      return serveIndexWithDefaultMode(request, env, defaultTrainMode);
+      return serveIndexWithRuntimeConfig(request, env, { defaultMode: defaultTrainMode, disabledModes: disabledTrainModes });
     }
 
     return env.ASSETS.fetch(request);

@@ -36,6 +36,35 @@ export function parseTrainMode(searchOrUrl = '') {
   return null;
 }
 
+/**
+ * Resolve the initial train mode from URL query + runtime-provided default/disabled lists.
+ * Disabled modes are never selected; an explicit disabled query falls back safely to the
+ * next available mode (estimate first; legacy null when no defaults are configured).
+ */
+export function resolveInitialTrainMode(searchOrUrl = '', opts = {}) {
+  const allowed = ['hybrid', 'estimate', 'measured'];
+  const fallbackOrder = ['estimate', 'measured', 'hybrid'];
+  const disabled = new Set(
+    (Array.isArray(opts.disabledModes) ? opts.disabledModes : [])
+      .map((m) => String(m || '').toLowerCase())
+      .filter((m) => allowed.includes(m))
+  );
+  const pick = (m) => allowed.includes(m) && !disabled.has(m) ? m : null;
+  const parsed = parseTrainMode(searchOrUrl);
+  if (parsed) {
+    if (!disabled.has(parsed)) return parsed;
+    for (const m of fallbackOrder) { const fb = pick(m); if (fb) return fb; }
+    return null;
+  }
+  const configuredDefault = String(opts.defaultMode || '').toLowerCase();
+  if (allowed.includes(configuredDefault)) {
+    const chosen = pick(configuredDefault);
+    if (chosen) return chosen;
+    for (const m of fallbackOrder) { const fb = pick(m); if (fb) return fb; }
+  }
+  return null;
+}
+
 /** Incremental Server-Sent Events frame parser with a hard per-event byte limit. */
 export class SseEventParser {
   constructor(opts = {}) {

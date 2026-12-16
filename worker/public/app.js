@@ -35,8 +35,8 @@ import {
   evaluateVehicleEstimateComparison,
   normalizeRouteId,
 } from './routing/vehicle-sync.js?v=1';
-import { HybridTrainEngine } from './routing/hybrid-train.js?v=1';
-import { HybridStreamTransport, parseTrainMode } from './routing/hybrid-transport.js?v=1';
+import { HybridTrainEngine } from './routing/hybrid-train.js?v=2';
+import { HybridStreamTransport, resolveInitialTrainMode } from './routing/hybrid-transport.js?v=2';
 import {
   prepareLiveSchedules,
   getRouteTiming as getRouteTimingCore,
@@ -6086,17 +6086,13 @@ async function bootstrap() {
   hudCoords.textContent = `準備完了 | MTR駅:${mtrStations.length} Create駅:${createStations.length} 路線:${overlay.routes.length} | 駅クリックで詳細・乗換案内`;
 
   // Start non-blocking Network topology load and the selected train data mode.
-  let parsedMode = null;
   try {
     const params = new URLSearchParams(location.search);
-    parsedMode = parseTrainMode(location.search);
-    if (parsedMode) trainMode = parsedMode;
-    else {
-      const configuredDefault = typeof window !== 'undefined' ? window.__RAIL_MAP_DEFAULT_TRAIN_MODE : null;
-      if (configuredDefault === 'hybrid' || configuredDefault === 'estimate' || configuredDefault === 'measured') {
-        trainMode = configuredDefault;
-      }
-    }
+    const configuredDefault = typeof window !== 'undefined' ? window.__RAIL_MAP_DEFAULT_TRAIN_MODE : null;
+    const disabledModes = typeof window !== 'undefined' && Array.isArray(window.__RAIL_MAP_DISABLED_TRAIN_MODES)
+      ? window.__RAIL_MAP_DISABLED_TRAIN_MODES : [];
+    const resolvedMode = resolveInitialTrainMode(location.search, { defaultMode: configuredDefault, disabledModes });
+    if (resolvedMode) trainMode = resolvedMode;
     if (params.get('vehicleDiag') === '1') {
       vehicleDiagEnabled = true;
       initVehicleDiagnostics();

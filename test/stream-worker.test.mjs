@@ -177,5 +177,13 @@ test('Worker default train mode: staging config injects mode into index HTML onl
   assert.equal((await legacy.text()).includes('__RAIL_MAP_DEFAULT_TRAIN_MODE'), false);
   const invalid = await workerHandler.fetch(new Request('https://map.example.test/', { headers }), makeEnv({ ASSETS: assets, DEFAULT_TRAIN_MODE: 'legacy' }));
   assert.equal((await invalid.text()).includes('__RAIL_MAP_DEFAULT_TRAIN_MODE'), false);
+  const disabled = await workerHandler.fetch(new Request('https://map.example.test/', { headers }), makeEnv({ ASSETS: assets, DEFAULT_TRAIN_MODE: 'hybrid', DISABLED_TRAIN_MODES: 'hybrid, unknown' }));
+  const disabledHtml = await disabled.text();
+  assert.ok(disabledHtml.includes('window.__RAIL_MAP_DEFAULT_TRAIN_MODE="hybrid";'));
+  assert.ok(disabledHtml.includes('window.__RAIL_MAP_DISABLED_TRAIN_MODES=["hybrid"];'));
+  const disabledOnly = await workerHandler.fetch(new Request('https://map.example.test/', { headers }), makeEnv({ ASSETS: assets, DISABLED_TRAIN_MODES: 'hybrid' }));
+  const disabledOnlyHtml = await disabledOnly.text();
+  assert.equal(disabledOnlyHtml.includes('__RAIL_MAP_DEFAULT_TRAIN_MODE'), false);
+  assert.ok(disabledOnlyHtml.includes('window.__RAIL_MAP_DISABLED_TRAIN_MODES=["hybrid"];'));
 });
 

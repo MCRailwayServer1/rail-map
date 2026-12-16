@@ -4,6 +4,7 @@ import {
   HybridStreamTransport,
   SseEventParser,
   parseTrainMode,
+  resolveInitialTrainMode,
 } from '../worker/public/routing/hybrid-transport.js';
 
 const flush = async () => {
@@ -292,5 +293,17 @@ test('HybridStreamTransport retries SSE after fallback period and returns to pri
   await sched.advance(60000);
   assert.equal(calls.slice(before).filter(c => c.url !== '/api/stream').length, 0, 'no HTTP fallback while SSE open');
   transport.stop();
+});
+
+test('resolveInitialTrainMode honors configured default and disabled mode rollback flags', () => {
+  assert.equal(resolveInitialTrainMode('', { defaultMode: 'hybrid' }), 'hybrid');
+  assert.equal(resolveInitialTrainMode('?trainMode=measured', { defaultMode: 'hybrid' }), 'measured');
+  assert.equal(resolveInitialTrainMode('', { defaultMode: 'hybrid', disabledModes: ['hybrid'] }), 'estimate');
+  assert.equal(resolveInitialTrainMode('?trainMode=hybrid', { defaultMode: 'hybrid', disabledModes: ['hybrid'] }), 'estimate');
+  assert.equal(resolveInitialTrainMode('?trainMode=hybrid', { defaultMode: 'hybrid', disabledModes: ['hybrid', 'estimate'] }), 'measured');
+  assert.equal(resolveInitialTrainMode('?trainMode=hybrid', { defaultMode: 'hybrid', disabledModes: ['hybrid', 'estimate', 'measured'] }), null);
+  assert.equal(resolveInitialTrainMode('', {}), null);
+  assert.equal(resolveInitialTrainMode('', { defaultMode: 'legacy' }), null);
+  assert.equal(resolveInitialTrainMode('?trainMode=estimate', { defaultMode: 'hybrid', disabledModes: ['measured'] }), 'estimate');
 });
 
