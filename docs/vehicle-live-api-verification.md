@@ -175,3 +175,38 @@ node --expose-gc generator/bench_vehicles.mjs
 - 公開設定・既存 `/api/live`・R2・Forge 通信・SDK・発車標・経路探索・Phase 1〜4 の契約は変更していません。
 
 詳細な試験条件・結果・承認待ち項目は [phase6-integration-verification.md](./phase6-integration-verification.md) を参照してください。
+
+## 9. Phase 6 実機単体試験準備・比較検証（2026-12-16 13:50 JST）
+
+### 9.1 3D 診断オーバーレイの修正
+
+- `app.js` の 3D `setLiveProvider` が `pairLines`・`realCenters`・`estimateCenters` を渡していなかったため、3D はマーカー中心に `tr.x/y/z` フォールバックを使い、比較線も手動対応全件（除外対象を含む）へフォールバックし得ました。
+- 3D provider に `pairLines: vehicleDiagPairLines`、`realCenters: vehicleDiagRealCenters`、`estimateCenters: vehicleDiagEstimateCenters` を渡すよう修正しました。
+- `view3d.js` は `pairLines` 配列がある場合のみ比較線を描画し、除外対象を含み得る `manualPairs` へのフォールバックを削除しました。比較線は 2D と同じく `evaluateVehicleEstimateComparison` で採用された pair のみです。
+- `test/vehicle-sync.test.mjs` の V-R09 検査に、3 フィールドの受け渡し・`manualPairs` フォールバック不存在の確認を追加しました。
+- 実行コード SHA: `7eee75836125671b8c4a4e2413f5c12a3e3a6fa8`。`npm test` 100/100 pass、`npm run typecheck` 成功を再確認。
+
+### 9.2 Java 21 での MOD API 自己テスト・JVM 自然終了試験
+
+- JDK 21.0.13.1（OpenJDK 21、実稼働コンテナと同じメジャー）で本番 API クラスと子 JVM 試験を直接実行しました。
+- コマンド: Gradle の test runtimeClasspath を取得し `/usr/lib/jvm/java-21-openjdk-amd64/bin/java -cp <classpath> dev.liquidcatmofu.mtrutilities.api.ApiSelfTest` を実行（親・子 JVM ともに Java 21）。
+- 結果: 17 グループすべて PASS、子 JVM 4 モード（`api-running` / `http-handler-blocked` / `json-worker-blocked` / `stop-requested`）が `System.exit()` なし・タイムアウトなしで自然終了。実行時間約 5.3 秒。
+
+### 9.3 Phase 5 修正版と Phase 6 の同一環境比較ベンチマーク
+
+- 同一環境（Node `v26.15.0`、8 CPU / 31 GiB、`--expose-gc`、同一 `generator/bench_vehicles.mjs`、合成 120km/h・6両、9 トライアル）で、Phase 5 修正版 `86c73a5` の `vehicle-sync.js` と Phase 6 の同モジュールを交互に 11 ラウンド実行しました（各ラウンド別プロセス）。Node 合成マイクロベンチであり、実ブラウザ/Minecraft の代替ではありません。
+- ラウンド中央値の中央値（min〜max はラウンド間）:
+
+| 編成 × 号車 | Phase 5 修正版 median / p95 / heap | Phase 6 median / p95 / heap |
+|---|---|---|
+| 50 × 6 | 0.266 ms (0.256〜0.361) / 0.477 ms / 0.357 MiB | 0.268 ms (0.254〜0.351) / 0.482 ms / 0.356 MiB |
+| 100 × 6 | 0.419 ms (0.406〜1.041) / 0.577 ms / 0.659 MiB | 0.432 ms (0.401〜1.070) / 0.565 ms / 0.659 MiB |
+| 300 × 6 | 1.895 ms (1.345〜2.871) / 4.484 ms / 2.087 MiB | 1.943 ms (1.362〜2.377) / 4.412 ms / 2.087 MiB |
+
+- 差分は実行間ノイズの範囲で、Phase 6 の描画/補間コードに追加した診断有効性判定は描画フレームの補間処理に影響していません（差は最大数 % 程度、heap は同値）。Phase 6 の主な変更は `vehicle-sync.js` の入力検証と診断状態判定、Node/Worker/3D 配線です。
+
+### 9.4 実機単体試験の準備状況（未実行・承認待ち）
+
+- バックアップ取得・復元検証・ステージングは実施済み（稼働ファイルは未変更）。詳細は `~/minecraft/phase6-20261216/` の `backup/README.md`、`staging/`、`EXECUTION-PLAN.md` を参照。
+- 稼働サーバーは 2026-12-16 13:00 JST に `mcww` の自動停止で停止済み（読み取り確認のみ）。`mcww-autostop@rail.timer` は有効。自動停止は正常な 0 人観測 30 分以上・15 分間隔 timer で判定されるため、実機単体試験は起動から 20〜25 分以内に完了する計画とし、延長時は timer の一時停止承認を別途得る方針です。
+- 本番 MOD 差し替え・External API 有効化・トークン設定・ループバック限定ポート公開・再起動は、`EXECUTION-PLAN.md` の具体的計画に対する運用者承認後に実施します。Node origin・Tunnel・Worker の変更は引き続き保留です。
