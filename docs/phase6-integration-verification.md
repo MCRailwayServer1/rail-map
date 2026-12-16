@@ -380,3 +380,52 @@
 - **バックアップ・復元検証・MOD 導入準備**: `~/minecraft/phase6-20261216/` にバックアップ（原本一致確認済み）、ステージング（v0.3.0 JAR SHA-256 `f919f7b6cfa69703865635f321862a0c0bed7800c6a8d065f4e1e99ad3df5a68`、提案 serverconfig/Quadlet、安全な単体試験スクリプト）、復元手順、最終実行計画を配置。非破壊復元シミュレーション成功。稼働ファイル・ワールドは未変更。
 - **実稼働状態**: `mcww` 自動停止により 13:00 JST に停止済み（`runtime=stopped`, `stop_suppressed=true`）。`mcww-autostop@rail.timer` は有効（15 分間隔）。単体試験は起動から 20〜25 分以内で完了する計画とし、延長時は timer 一時停止の別承認を要する。
 - **承認待ち**: 本番 MOD 差し替え・External API 有効化・トークン設定・ホストループバック限定ポート公開・`mcww` による起動/停止/再起動・試験後復元。Node origin・Tunnel・Worker 変更と本番負荷試験・main マージ/正式リリースは保留継続。
+
+---
+
+## 6. 実機 MOD 単体試験（2026-12-16 13:55〜14:00 JST・承認済み実施）
+
+### 6.1 環境・構成
+
+| 項目 | 値 |
+| --- | --- |
+| 実行日時 | 2026-12-16 13:55:48〜14:00 JST |
+| 実機環境 | Minecraft 1.20.1 / Forge 47.4.23 / Java 21 コンテナ / rootless Podman + Quadlet / MTR 4.0.5 / JourneyMap 5.10.3 |
+| 導入 MOD | `mtr_utilities-0.3.0.jar` SHA-256 `f919f7b6cfa69703865635f321862a0c0bed7800c6a8d065f4e1e99ad3df5a68` |
+| 使用 JAR ビルド元 | mtr-utilities `9ccd7c4ffba5fe99527ee220bf13fd181ccf3594` |
+| rail-map 実行コード | `7eee75836125671b8c4a4e2413f5c12a3e3a6fa8` / 文書 `6f6b778d148cb8cf257525f74a1b02ad2a54879e` |
+| バックアップ | `~/minecraft/phase6-20261216/backup/`（旧 JAR・serverconfig・clientconfig・Quadlet。`sha256sum -c` 成功、原本一致確認後に変更） |
+| ステージング・計画・結果 | `~/minecraft/phase6-20261216/staging/`、`EXECUTION-PLAN.md`、`results/` |
+| 実施前状態 | サーバーは 13:00 の mcww 自動停止で停止済み、online 0、timer 有効、8890 未使用 |
+
+### 6.2 実施した変更（実際の差分）
+
+- MOD: `mods/mtr_utilities-0.2.1.jar` を `~/minecraft/phase6-20261216/removed/` へ退避し、`mtr_utilities-0.3.0.jar` を配置（`mods/` に 0.2.1 と 0.3.0 を同居させない）。
+- `world/serverconfig/mtr_utilities-server.toml`: 既存 `[trackSpawnProtection]` を維持し `[externalApi]` を追加。
+  - 有効値: `enabled=true`, `bindAddress="0.0.0.0"`, `port=8890`, `dimensions=["minecraft:overworld"]`, `vehicleRefreshIntervalTicks=5`, `snapshotMaxAgeMillis=2000`。
+  - 起動後に Forge が設定コメントを展開したため実ファイルの SHA-256 は `6f52d3484a71235021f6488357124bdce6d2474fda4aea9a6cf0bf100c14d426`（値は計画どおり）。
+- トークン: `~/.config/rail-map/mtr-utilities-api.env`（0600、`MTR_UTILITIES_API_TOKEN` 64 hex、内容・秘密は記録しない）を新規作成。既存 `live.env`/`tunnel.env`/`r2.env` は変更なし。
+- Quadlet `~/.config/containers/systemd/minecraft-rail.container`: `EnvironmentFile=%h/.config/rail-map/mtr-utilities-api.env` と `PublishPort=127.0.0.1:8890:8890` を追加（他設定不変、`daemon-reload` 実施）。
+- 起動・停止・再起動はすべて `mcww` を使用。ワールドデータ・既存 Node origin・Tunnel・Worker・自動停止設定は変更なし。
+
+### 6.3 試験結果
+
+- **起動・待受**: `mcww -s rail start` 13:55:48→13:57:00 running、ログ `Done (4.225s)` 13:57:00.633。External API セッション起動 13:57:02.516。待受は `127.0.0.1:8890`（ホストループバック限定）、`0.0.0.0:25565`、`127.0.0.1:25575`、既存 `127.0.0.1:8789`。`0.0.0.0:8890` は非待受。
+- **起動直後〜TSC catch-up**: 13:57:05 の取得は 503 `NOT_READY`。13:57:06.912 に TSC の 57 分差分 catch-up（3426 ticks / 2.258 秒）完了後、200 応答を確認。初回取得 snapshot は catch-up の影響で `X-Server-Time - capturedAt` が約 1827ms だったが、安定後は 115〜150ms（median 118ms）に低下。
+- **認証・ヘッダー**: `/healthz`・`/api/v1/info`・`/api/v1/vehicles` の認証なしおよび誤トークンは 401 `UNAUTHORIZED` + `WWW-Authenticate: Bearer`。正トークンは 200。全応答 `Content-Type: application/json; charset=utf-8`、`Cache-Control: no-store`、`X-Server-Time` を確認。
+- **info**: `modVersion=0.3.0`, `apiVersion=1`, `capabilities=["vehicles"]`, `dimensions=["minecraft:overworld"]`, `vehicleRefreshIntervalTicks=5`, `nominalRefreshRateHz=4`, セッション ID あり。
+- **エラー契約**: 対象外 dimension 404 `DIMENSION_NOT_AVAILABLE`、不正/欠損/未知パラメータ 400 `INVALID_REQUEST`、POST 405 `METHOD_NOT_ALLOWED` + `Allow: GET`、未知パス 404 `NOT_FOUND`。
+- **実車両データ**: 200 応答で 90→89→78→77 台（シミュレーション進行で変動）、`partial=false`、観測した号車数は 2/3/4/6/8。全観測で ID は 10 進文字列、routeId は 16 桁 16 進または null、号車 index 重複なし、XYZ 有限値、length/width 正値、`validationErrors=[]`。実車両の生 ID・座標・路線名・プレイヤー情報はログ・文書へ出力していません。
+- **取得頻度（TPS 正常時）**: 8Hz×5 秒（40 リクエスト）で 40 応答成功・一意 sequence 21・重複応答 19、`capturedAt` 間隔 247〜254ms（median 250ms）、世代到着間隔 median 250ms。4Hz×10 秒では 41 リクエストすべて一意 sequence、`capturedAt` 間隔 248〜254ms（median 250ms）。5 ticks = 20 TPS で 250ms 周期（約 4Hz）と一致。重複リクエストは同一 sequence を返し、新しい世代として数えないことを確認。HTTP 応答時間 median 約 2ms・最大 38ms（初回 warmup を含む）。
+- **再起動・セッション分離**: `mcww -s rail stop` 13:58:00→停止完了 13:58:09（`Stopping server`/`Saving players`/`Saving worlds`/`Saving chunks` を確認）、サービス inactive、25565/25575/8890 の待受解放、コンテナ残存なし。`mcww -s rail start` 13:58:11→13:59:22 running、`Done (4.308s)`。API セッション ID が旧 `1731e21c-...` から新 `97185f0a-...` に変化し、sequence は新セッションの 1 から開始。再起動直後 13:59:26・13:59:28 は 503 `NOT_READY`、13:59:30 に 200（初回 age 1702ms）、安定後 13:59:47 の 10 秒計測は全 41 応答成功・一意 sequence 41・`capturedAt` 間隔 210〜290ms（median 250ms）、age 141〜210ms（median 180ms）、77 台、全契約検証成功。
+- **既存機能への影響**: Minecraft ログに mtr_utilities external API のエラー/警告なし。SLP は online 0 / reachable true / generation verified。既存 Node origin `rail-map-live.service` は active のまま `/healthz` 200、既存 `X-Live-Secret` 認証付き `/api/live` は 200・`ok:true`・`source:mtr4`・routes 47・players 0。Tunnel サービス active。Node origin の `/api/vehicles` は稼働中 Node プロセスが変更禁止のため旧コードのままで 404（プレーンテキスト Not Found、変更なし）。静的マップ/Worker の実ブラウザ確認は未実施（Node origin・Worker 未変更）。
+- **自動停止・通常運用**: 自動停止設定・timer は未変更。14:00 の timer が新世代を正常観測し `idle_started`（idle 0s、stop_suppressed false）を記録、次回 14:15、現在 `idle_in_progress`。試験後は復元せず承認どおり v0.3.0・External API・トークン・Quadlet 追加設定・バックアップを維持し、`mcww` 通常運用（サーバー稼働・自動停止有効）へ戻した。
+- **結果ファイル（秘密・生座標なし）**: `~/minecraft/phase6-20261216/results/startup-not-ready.json`、`initial-api.json`、`endpoints-and-steady8hz.json`、`phase5-vs-phase6-benchmark.json`。
+
+### 6.4 未検証・制約
+
+- 実機での `503 SNAPSHOT_STALE`（snapshotMaxAge 超過）・低 TPS 時の取得周期・タイムアウト・HTTP 遅延/過負荷は未再現（本番負荷試験は未承認・未実施）。
+- 2D/3D ブラウザ表示・選択・追尾・診断 `?vehicleDiag=1` の実ブラウザ手動確認は未実施。
+- 旧 Forge/MTR クライアント互換・JourneyMap 回帰の実クライアント確認は未実施。
+- Node origin への車両中継設定、Tunnel/Worker 経由の `/api/vehicles`、`LIVE_VEHICLES_VISIBILITY=public/all` の実機結合は未実施（Node origin・Tunnel・Worker 変更は引き続き保留）。
+- 実データ由来 fixture のコミット、実車両による位置精度測定（P6-17）、長時間稼働・本番性能測定（P6-18）は未実施。
