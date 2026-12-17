@@ -25,7 +25,7 @@ SSE の全データは JSON で、共通の `schema: "rail-map.sse/1"`、`type`�
 
 | イベント | 主なデータ | 意味・鮮度 |
 | --- | --- | --- |
-| `live` | `liveRevision`, `serverTime`, `fetchedAt`, `payload`（`/api/live` と同等の完全スナップショット）, `eventId`, `cached?` | 15 秒周期の基準運行情報。新規・再接続クライアントへ鮮度内有効なキャッシュ全量を配信可能。 |
+| `live` | `liveRevision`, `serverTime`, `fetchedAt`, `payload`（`/api/live` と同等の完全スナップショット）, `eventId`, `cached?` | 15 秒周期の基準運行情報。新規・再接続クライアントへのキャッシュ配信は、状態が running と確認済みかつ鮮度内有効（95 秒以内・非 stale）な場合だけ行い、元の `serverTime` を保持する。 |
 | `vehicles` | `vehiclesRevision`, `eventId`, `ageUpperMs`, `deliveryAllowanceMs`, `visibility`, `payload`（`/api/vehicles` と同等の完全スナップショット）, `cached?` | 15 秒周期の車両実座標観測。`ageUpperMs` は origin 年齢＋emit 遅延の上界。`visibility` は generation・epoch・validUntilMs・validForMs。 |
 | `status` | `state` (`running` / `stopped` / `starting` / `degraded` / `unknown`), `reason`, `changedAtMs`, `normalZero` | Minecraft ライフサイクル・上流状態の通知。正常 0 本は `state=running` かつ `normalZero=true` で `stopped` と区別。 |
 | `invalidate` | `reason`, `generation?` | 公開判定世代変更・失効・手動無効化。受信側は観測補正トラックを即時消去し、必要なら全量再同期。 |
@@ -40,7 +40,11 @@ SSE の全データは JSON で、共通の `schema: "rail-map.sse/1"`、`type`�
 
 - `live` と `vehicles` は別々の単調時計スケジュール（既定 15 秒、`intervalMs`）で管理します。複数クライアントは同じ取得結果を共有し、クライアント数に比例して上流取得しません。遅延・処理中のサイクルをスキップし、追いつくための連続取得（バースト）をしません。
 - クライアント 0 になると `live` / `vehicles` / `status` / `heartbeat` の全タイマーを停止します。HTTP `/api/live`・`/api/vehicles` は従来どおりオンデマンドです。追加の常駐 DB や常設ジョブはありません。
-- 新規クライアント接続時は現在の `status`、キャッシュ済み `live`、鮮度 2,000 ms 以内の `vehicles`（あれば）を送信します。最初のクライアントがいれば直ちに取得を開始し、既存クライアントがいる場合は次の共有スケジュール取得を待ちます。
+- 新規クライアント接続時は現在の `status` を送信し、状態が running と確認済みの場合だけキャッシュ済みの `live` / `vehicles` を送信します。キャッシュ配信ルール:
+  - `live`: `ok === true`、`stale !== true`、`serverTime`（無ければ `fetchedAt`）が現在から未来 10 秒を超えておらず、年齢が `liveCacheFreshMs`（既定 95,000 ms、クライアントの Live stale 境界と同一）以内。元の `serverTime` / `fetchedAt` を書き換えず、古い運行情報を新しい時刻として扱いません。
+  - `vehicles`: 送信時点の年齢上界が 2,000 ms 以内で、`visibility.generation` が非空、`visibility.validUntilMs` が有限かつ現在より未来であること。`visibility.validForMs` は送信時点で再計算します。可視性メタデータ欠落・期限切れは fail-closed で配信しません。
+  - 状態が `unknown` / `stopped` / `starting` / `degraded` のとき、および 0 人期間から状態を未確認へ戻したときはキャッシュを配信しません。停止・起動・未確認へ遷移した時点と 0 人でタイマー停止した時点で `_lastLive` / `_lastVehicleEmission` を破棄し、古い状態・公開判定の再利用を防ぎます。
+- 最初のクライアントがいれば状態確認完了後（running 確認後）に直ちに取得を開始し、既存クライアントがいる場合は次の共有スケジュール取得を待ちます。
 - クライアント数上限は 32、クライアントごとの送信キュー上限は 256 KiB です。書き込みバックプレッシャー中に上限を超えた低速クライアントは `SSE_SLOW_CLIENT_CLOSED` を送って切断し、再接続時に全量再同期します。
 - SSE クライアントの `Last-Event-ID` は補助的な ID として扱い、長期リプレイを保証しません。
 - Node origin の `/api/stream` は `X-Live-Secret` 認証後、クエリ付きの SSE ヘッダー（`Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache, no-transform`, `Connection: keep-alive`, `X-Accel-Buffering: no`）を返します。

@@ -464,3 +464,218 @@ test('SSE hub statusProbe: reconnect during an in-flight probe reuses the result
   assert.ok(c3.events.some(e => e.event === 'status' && e.data.state === 'stopped'));
   hub.removeClient(id3);
 });
+
+function freshLiveSnapshot(nowMs, extra = {}) {
+  return { ok: true, serverTime: T0 + nowMs, fetchedAt: T0 + nowMs, routes: {}, players: [], ...extra };
+}
+function freshVehicleEmission(nowMonoMs, extra = {}) {
+  return {
+    revision: 7,
+    ageUpperMs: 25,
+    visibility: { generation: 'g1', epoch: 1, validUntilMs: T0 + nowMonoMs + 60000, validForMs: 60000 },
+    snapshot: { schemaVersion: 1, sessionId: 's', sequence: 7, capturedAt: T0 + nowMonoMs, dimension: 'minecraft:overworld', partial: false, vehicles: [] },
+    emittedMono: nowMonoMs,
+    ...extra,
+  };
+}
+
+test('SSE hub cached delivery: stopped/starting/unknown reconnects withhold cached live/vehicles and do not fetch until running is confirmed', async () => {
+  const sched = new FakeScheduler();
+  let probeState = 'stopped';
+  let deferredProbe = null;
+  const { hub, counters } = makeHub({
+    sched,
+    intervalMs: 100000,
+    heartbeatMs: 100000,
+    statusProbe: async () => {
+      if (deferredProbe) {
+        const result = await deferredProbe;
+        deferredProbe = null;
+        return result;
+      }
+      return { state: probeState, reason: `probe_${probeState}` };
+    },
+  });
+  const c1 = fakeClient();
+  const id1 = hub.addClient(c1.client);
+  await flush();
+  assert.equal(hub.getInfo().state.state, 'stopped');
+  assert.equal(counters.live, 0);
+  assert.equal(counters.vehicles, 0);
+
+  // Even if previous cache objects exist, stopped state must not deliver them.
+  hub._lastLive = freshLiveSnapshot(sched.now);
+  hub._lastVehicleEmission = freshVehicleEmission(sched.now);
+  const c2 = fakeClient();
+  const id2 = hub.addClient(c2.client);
+  await flush();
+  assert.equal(hub.getInfo().state.state, 'stopped');
+  assert.equal(counters.live, 0);
+  assert.equal(counters.vehicles, 0);
+  assert.equal(c2.events.some(e => e.event === 'live' || e.event === 'vehicles'), false);
+  assert.ok(c2.events.some(e => e.event === 'status' && e.data.state === 'stopped'));
+
+  // Starting state also withholds cache and normal fetches.
+  probeState = 'starting';
+  await sched.advance(60000);
+  assert.equal(hub.getInfo().state.state, 'starting');
+  hub._lastLive = freshLiveSnapshot(sched.now);
+  hub._lastVehicleEmission = freshVehicleEmission(sched.now);
+  const c3 = fakeClient();
+  const id3 = hub.addClient(c3.client);
+  await flush();
+  assert.equal(counters.live, 0);
+  assert.equal(counters.vehicles, 0);
+  assert.equal(c3.events.some(e => e.event === 'live' || e.event === 'vehicles'), false);
+  assert.deepEqual(c3.events.filter(e => e.event === 'status').map(e => e.data.state), ['starting']);
+
+  // Unknown (0→1 with probe pending) also sends no cached data and starts no normal fetch.
+  hub.removeClient(id1);
+  hub.removeClient(id2);
+  hub.removeClient(id3);
+  assert.equal(hub.getInfo().state.state, 'unknown');
+  assert.equal(hub._lastLive, null);
+  assert.equal(hub._lastVehicleEmission, null);
+  let resolveProbe;
+  deferredProbe = new Promise((resolve) => { resolveProbe = resolve; });
+  const c4 = fakeClient();
+  const id4 = hub.addClient(c4.client);
+  assert.equal(hub.getInfo().state.state, 'unknown');
+  await flush();
+  assert.equal(counters.live, 0);
+  assert.equal(counters.vehicles, 0);
+  assert.equal(c4.events.some(e => e.event === 'live' || e.event === 'vehicles'), false);
+  assert.deepEqual(c4.events.filter(e => e.event === 'status').map(e => e.data.state), ['unknown']);
+  resolveProbe({ state: 'running', reason: 'minecraft_running' });
+  await flush();
+  assert.equal(hub.getInfo().state.state, 'running');
+  assert.ok(counters.live >= 1, 'normal live fetch starts only after running is confirmed');
+  assert.equal(c4.events.some(e => e.event === 'live' && e.data.cached === true), false);
+  assert.ok(c4.events.some(e => e.event === 'live' && e.data.payload?.ok === true));
+  await sched.advance(2000);
+  assert.ok(counters.vehicles >= 1, 'normal vehicle fetch follows running confirmation');
+  hub.removeClient(id4);
+});
+
+test('SSE hub cached live: fresh cache is delivered with original timestamp, stale/stale-flagged cache is withheld', async () => {
+  const sched = new FakeScheduler();
+  const { hub, counters } = makeHub({ sched, intervalMs: 1000000, heartbeatMs: 1000000 });
+  const c1 = fakeClient();
+  const id1 = hub.addClient(c1.client);
+  await flush();
+  assert.equal(counters.live, 1);
+
+  // Fresh cached live: delivered to an additional client while running, preserving data timestamp.
+  await sched.advance(1000);
+  const c2 = fakeClient();
+  const id2 = hub.addClient(c2.client);
+  await flush();
+  const live2 = c2.events.find(e => e.event === 'live');
+  assert.ok(live2 && live2.data.cached === true);
+  assert.equal(live2.data.serverTime, T0);
+  assert.equal(live2.data.payload.serverTime, T0, 'cached event must not rewrite an old snapshot timestamp to now');
+  assert.equal(live2.data.emittedAtMs, T0 + 1000);
+  assert.equal(hub.getInfo().state.state, 'running');
+
+  // Move past the live stale boundary without allowing a scheduled refresh.
+  await sched.advance(94001); // now 95001ms after snapshot
+  const c3 = fakeClient();
+  const id3 = hub.addClient(c3.client);
+  await flush();
+  assert.equal(counters.live, 1, 'no refresh happened yet on the long interval');
+  assert.equal(c3.events.some(e => e.event === 'live'), false, 'stale cached live must not be delivered as fresh');
+
+  // Even a recent timestamp is not cache-delivered if the snapshot is explicitly stale.
+  hub._lastLive = freshLiveSnapshot(sched.now, { stale: true });
+  const c4 = fakeClient();
+  const id4 = hub.addClient(c4.client);
+  await flush();
+  assert.equal(c4.events.some(e => e.event === 'live'), false);
+
+  // Missing/invalid timestamps are fail-closed too.
+  hub._lastLive = freshLiveSnapshot(sched.now, { serverTime: null, fetchedAt: null });
+  const c5 = fakeClient();
+  const id5 = hub.addClient(c5.client);
+  await flush();
+  assert.equal(c5.events.some(e => e.event === 'live'), false);
+  hub.removeClient(id1); hub.removeClient(id2); hub.removeClient(id3); hub.removeClient(id4); hub.removeClient(id5);
+});
+
+test('SSE hub cached vehicles: enforces 2s age and explicit visibility validity/generation (fail-closed)', async () => {
+  const sched = new FakeScheduler();
+  const { hub, counters } = makeHub({
+    sched,
+    intervalMs: 1000000,
+    heartbeatMs: 1000000,
+    fetchVehicles: async () => {
+      const nowMs = T0 + sched.now;
+      return {
+        ok: true, ageMs: 25,
+        visibilityGeneration: 3, visibilityEpoch: 9,
+        visibilityValidUntilMs: nowMs + 500,
+        visibilityValidForMs: 500,
+        snapshot: { schemaVersion: 1, sessionId: 's', sequence: 1, capturedAt: nowMs, dimension: 'minecraft:overworld', partial: false, vehicles: [] },
+      };
+    },
+  });
+  const c1 = fakeClient();
+  const id1 = hub.addClient(c1.client);
+  await flush();
+  await sched.advance(2000); // initial vehicle fetch + visibility valid until t=2500
+  assert.equal(counters.vehicles, 1);
+  const emitted = hub._lastVehicleEmission;
+  assert.equal(emitted.visibility.generation, 'g3');
+  assert.equal(emitted.visibility.epoch, 9);
+
+  // At t=2000 the cache is fresh and visibility valid for 500ms.
+  const c2 = fakeClient();
+  const id2 = hub.addClient(c2.client);
+  await flush();
+  const veh2 = c2.events.find(e => e.event === 'vehicles');
+  assert.ok(veh2 && veh2.data.cached === true);
+  assert.equal(veh2.data.ageUpperMs, 25);
+  assert.equal(veh2.data.visibility.generation, 'g3');
+  assert.equal(veh2.data.visibility.epoch, 9);
+  assert.equal(veh2.data.visibility.validUntilMs, T0 + 2500);
+  assert.equal(veh2.data.visibility.validForMs, 500);
+
+  // At t=2600 vehicle age is still <=2s, but visibility expired at t=2500: withhold.
+  await sched.advance(600);
+  const c3 = fakeClient();
+  const id3 = hub.addClient(c3.client);
+  await flush();
+  assert.equal(c3.events.some(e => e.event === 'vehicles'), false, 'expired visibility must not be cached-delivered');
+
+  // Missing visibility metadata must fail closed (not deliver).
+  hub._lastVehicleEmission = {
+    ...emitted,
+    ageUpperMs: 0,
+    emittedMono: sched.now,
+    visibility: { generation: 'g3', epoch: 9 },
+  };
+  const c4 = fakeClient();
+  const id4 = hub.addClient(c4.client);
+  await flush();
+  assert.equal(c4.events.some(e => e.event === 'vehicles'), false, 'missing visibility validity must fail closed');
+
+  // Missing generation must fail closed as well.
+  hub._lastVehicleEmission = {
+    ...emitted,
+    ageUpperMs: 0,
+    emittedMono: sched.now,
+    visibility: { epoch: 9, validUntilMs: T0 + sched.now + 500 },
+  };
+  const c5 = fakeClient();
+  const id5 = hub.addClient(c5.client);
+  await flush();
+  assert.equal(c5.events.some(e => e.event === 'vehicles'), false, 'missing visibility generation must fail closed');
+
+  // Expired by vehicle age (>2000ms) with still-valid visibility: withhold.
+  hub._lastVehicleEmission = freshVehicleEmission(sched.now);
+  await sched.advance(2001);
+  const c6 = fakeClient();
+  const id6 = hub.addClient(c6.client);
+  await flush();
+  assert.equal(c6.events.some(e => e.event === 'vehicles'), false, 'vehicle cache older than 2s must not be delivered');
+  hub.removeClient(id1); hub.removeClient(id2); hub.removeClient(id3); hub.removeClient(id4); hub.removeClient(id5); hub.removeClient(id6);
+});

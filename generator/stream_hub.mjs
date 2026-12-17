@@ -21,6 +21,7 @@ export const STREAM_HUB_DEFAULTS = Object.freeze({
   maxEventBytes: 256 * 1024,
   sseDeliveryAllowanceMs: 250,
   liveVisibilityTtlMs: 60000,
+  liveCacheFreshMs: 95000,
 });
 
 const SCHEMA = 'rail-map.sse/1';
@@ -87,6 +88,7 @@ export class SharedStreamHub {
         maxQueueBytes: this.opts.maxQueueBytes,
         maxEventBytes: this.opts.maxEventBytes,
         sseDeliveryAllowanceMs: this.opts.sseDeliveryAllowanceMs,
+        liveCacheFreshMs: this.opts.liveCacheFreshMs,
       },
       stats: { ...this.stats },
     };
@@ -117,35 +119,14 @@ export class SharedStreamHub {
       reason: this._state.reason, changedAtMs: this._state.changedAtMs,
       normalZero: this._state.normalZero,
     });
-    // Current cached full state for new/reconnecting clients (live may be recent; vehicles only within freshness).
-    if (this._lastLive) {
-      this._sendTo(entry, 'live', {
-        schema: SCHEMA, type: 'live', liveRevision: this._liveRevision,
-        serverTime: this._lastLive.serverTime, fetchedAt: this._lastLive.fetchedAt ?? null,
-        emittedAtMs: this.nowMs(), eventId: `live-${this._liveRevision}`, cached: true,
-        payload: this._lastLive,
-      });
-    }
-    if (this._lastVehicleEmission) {
-      const elapsed = Math.max(0, this.nowMonoMs() - this._lastVehicleEmission.emittedMono);
-      const age = this._lastVehicleEmission.ageUpperMs + Math.ceil(elapsed);
-      const storedVis = this._lastVehicleEmission.visibility || {};
-      const cachedValidFor = Number.isFinite(storedVis.validUntilMs)
-        ? Math.max(0, storedVis.validUntilMs - this.nowMs())
-        : null;
-      if (age <= 2000 && !(Number.isFinite(cachedValidFor) && cachedValidFor <= 0)) {
-        this._sendTo(entry, 'vehicles', {
-          schema: SCHEMA, type: 'vehicles', vehiclesRevision: this._lastVehicleEmission.revision,
-          eventId: `vehicles-${this._lastVehicleEmission.revision}`, emittedAtMs: this.nowMs(),
-          ageUpperMs: age, deliveryAllowanceMs: this.opts.sseDeliveryAllowanceMs,
-          visibility: {
-            ...storedVis,
-            ...(Number.isFinite(cachedValidFor) ? { validForMs: cachedValidFor } : {}),
-          },
-          cached: true,
-          payload: this._lastVehicleEmission.snapshot,
-        });
-      }
+    // Cached full-state delivery is only allowed for a confirmed running session.
+    // While unknown/stopped/starting (including probe-in-flight), wait for fresh data.
+    if (this._state.state === 'running') {
+      const nowMs = this.nowMs();
+      const liveEvent = this._buildCachedLiveEvent(nowMs);
+      if (liveEvent) this._sendTo(entry, 'live', liveEvent);
+      const vehicleEvent = this._buildCachedVehiclesEvent(nowMs, this.nowMonoMs());
+      if (vehicleEvent) this._sendTo(entry, 'vehicles', vehicleEvent);
     }
     if (isFirstClient) {
       if (this.statusProbe) this._probeStatus();
@@ -188,12 +169,71 @@ export class SharedStreamHub {
     if (this._clients.size === 0) this._stopAllTimers();
   }
 
+  _clearCachedStreamData() {
+    this._lastLive = null;
+    this._lastVehicleEmission = null;
+  }
+
+  _buildCachedLiveEvent(nowMs) {
+    const snap = this._lastLive;
+    if (!snap || !this._isFreshLiveSnapshot(snap, nowMs)) return null;
+    return {
+      schema: SCHEMA, type: 'live', liveRevision: this._liveRevision,
+      serverTime: snap.serverTime, fetchedAt: snap.fetchedAt ?? null,
+      emittedAtMs: nowMs, eventId: `live-${this._liveRevision}`, cached: true,
+      payload: snap,
+    };
+  }
+
+  _isFreshLiveSnapshot(snap, nowMs = this.nowMs()) {
+    if (!snap || snap.ok !== true || snap.stale === true) return false;
+    const serverTime = Number(snap.serverTime);
+    const fetchedAt = Number(snap.fetchedAt);
+    const snapTime = Number.isFinite(serverTime) && serverTime > 0
+      ? serverTime
+      : (Number.isFinite(fetchedAt) && fetchedAt > 0 ? fetchedAt : 0);
+    if (!(snapTime > 0) || !Number.isFinite(nowMs)) return false;
+    const ageMs = nowMs - snapTime;
+    if (!Number.isFinite(ageMs) || ageMs < -10_000) return false;
+    return ageMs <= this.opts.liveCacheFreshMs;
+  }
+
+  _buildCachedVehiclesEvent(nowMs, nowMonoMs) {
+    const last = this._lastVehicleEmission;
+    if (!last || !last.snapshot) return null;
+    const ageUpperMs = Number(last.ageUpperMs);
+    const emittedMono = Number(last.emittedMono);
+    if (!Number.isFinite(ageUpperMs) || !Number.isFinite(emittedMono)) return null;
+    const elapsed = Math.max(0, nowMonoMs - emittedMono);
+    const age = ageUpperMs + Math.ceil(elapsed);
+    if (!Number.isFinite(age) || age < 0 || age > 2000) return null;
+    const storedVis = last.visibility;
+    if (!storedVis || typeof storedVis !== 'object') return null;
+    if (typeof storedVis.generation !== 'string' || storedVis.generation.length === 0) return null;
+    const validUntilMs = Number(storedVis.validUntilMs);
+    if (!Number.isFinite(validUntilMs)) return null;
+    const cachedValidFor = validUntilMs - nowMs;
+    if (!Number.isFinite(cachedValidFor) || cachedValidFor <= 0) return null;
+    return {
+      schema: SCHEMA, type: 'vehicles', vehiclesRevision: last.revision,
+      eventId: `vehicles-${last.revision}`, emittedAtMs: nowMs,
+      ageUpperMs: age, deliveryAllowanceMs: this.opts.sseDeliveryAllowanceMs,
+      visibility: {
+        ...storedVis,
+        validForMs: cachedValidFor,
+      },
+      cached: true,
+      payload: last.snapshot,
+    };
+  }
+
   _resetStatusForIdle() {
     this._statusProbedOnce = false;
     this._state = {
       state: 'unknown', reason: 'not_probed', changedAtMs: 0,
       normalZero: false,
     };
+    this._clearCachedStreamData();
   }
 
   _stopAllTimers() {
@@ -212,6 +252,7 @@ export class SharedStreamHub {
       changedAtMs: this.nowMs(),
       normalZero: Boolean(extra.normalZero),
     };
+    if (state !== 'running') this._clearCachedStreamData();
     if (changed) {
       this._broadcast('status', {
         schema: SCHEMA, type: 'status', state, reason,
