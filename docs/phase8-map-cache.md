@@ -1,6 +1,7 @@
 # Phase 8 地図データ配信・キャッシュ最適化
 
-> 状態: **feature ブランチ `feature/phase8-map-cache` で実装・ローカル検証済み（ステージング/本番未反映）**。
+> 状態: **feature ブランチ `feature/phase8-map-cache` で実装済み・ローカル実ブラウザ検証済み・既存 Cloudflare staging Worker 反映済み（本番未反映）**。
+> 2026-12-17 に 2D ズームレベル切替のシームレス描画とヒステリシス（`6ce80be`、`app.js?v=49`）を既存 staging Worker `rail-map-staging` へ反映（Worker version `130948cb-9898-432e-8859-e6601a279375`）。
 > 本番 Worker 更新・本番 R2 変更・新規 Cloudflare リソース作成は実施していません。
 > mtr-utilities、位置推定アルゴリズム、リアルタイム通信仕様（`/api/live` / `/api/vehicles` / `/api/stream` の挙動）は変更していません。
 
@@ -572,4 +573,27 @@ m4 manifest を保持した旧タブを開いたまま m5〜m7 を公開し、m4
 - 2 本指ピンチの実タッチ端末操作（ポインタ/ピンチ処理自体は未変更、今回はホイール・ドラッグ・複合操作とコード経路で確認）。
 - 実 Cloudflare 回線のレイテンシ/パケットロス分布（ローカル Worker アダプタの注入遅延 200/500/1000ms とデコード遅延で代替。staging 実 URL での基本動作は 10.4 で確認）。
 - 本番 Worker・本番 R2・Node origin・Minecraft への反映は本タスクの対象外で未変更。
+
+### 10.4 既存 Cloudflare staging Worker への反映と実環境確認（2026-12-17）
+
+- 対象は既存 `rail-map-staging` のみ。設定は `worker/wrangler.staging.toml`（テストバケット `rail-map-phase8-test` のまま）、`--keep-vars` と既存 vars を明示指定してデプロイし、secrets は指定せず維持。
+- デプロイ前に `6ce80be` を commit / push 済み。アセットは新規/更新 3 件（`/routing/tile-zoom.js`, `/index.html`, `/app.js`）のみアップロード（Read 20 files、15 既存アセットは再利用）。
+- 反映後 Worker version: **`130948cb-9898-432e-8859-e6601a279375`**（Message: `Phase 8 zoom seamless rendering (6ce80be)`）。
+- デプロイ前後で Cloudflare API の settings snapshot と `wrangler secret list` を比較し、差分 0 を確認: bindings は `ASSETS` / `MAP_BUCKET=rail-map-phase8-test` / `AUTH_MODE=password` / `DEFAULT_TRAIN_MODE=hybrid` / 各 LIVE URL / TTL vars、secrets は `LIVE_UPSTREAM_SECRET` / `MAP_PASSWORD` / `SESSION_SECRET` の 3 件で不変。
+- 本番 Worker `rail-map`・本番 R2・Node origin・Named Tunnel・Minecraft には一切操作していません（staging 確認はログイン + GET/読み取りブラウザのみ）。
+
+実 staging URL `https://rail-map-staging.liquidcatmofu.workers.dev` での確認結果（`/home/user/minecraft/phase8-20261217/scripts/phase8-zoom-staging-check.mjs`、結果 `/home/user/minecraft/phase8-20261217/results/zoom-staging-results.json`）:
+
+| 確認項目 | 結果 |
+|---|---|
+| `GET /` | 200、`app.js?v=49` 参照、`update-banner` あり |
+| `GET /app.js?v=49` | 200、`pickHystereticZoomLevel` / `drawChildFallback` / `isRecentFallbackEntry` を含む |
+| `GET /routing/tile-zoom.js?v=1` | 200、`pickHystereticZoomLevel` を含む |
+| `GET /manifest.json`（staging データ） | 200、m7 `1de58065556407fb6d8e3f786efede96`、tiles `1d7f4e0a848d8e47387443d0cca59f91`（staging データは未変更） |
+| 実ブラウザ: ズームアウト（`.16→.105`）+ タイル応答 600ms 遅延注入（実ブラウザ route 遅延、1440×900） | フレーム 175、**最小タイル被覆率 0.819 / 平均 0.945 / 最終 1.000**、タイル消失フレーム 0、fps 59.66（median 16.7 / p95 16.8ms）、タイル取得は 12 件すべて操作終了+settle 後（wheel 324ms に対し取得開始 437ms）で操作中 0、manifest 再取得 0、console/page error 0 |
+| 実ブラウザ: 境界反復（`.118↔.128` 19 wheel イベント、約 0.95 秒） | **タイル取得 0 件**（z3 維持）、最小/平均被覆率 1.000、fps 60.01（median 16.7 / p95 16.8ms）、console/page error 0 |
+
+- 実 staging でも、遅延中にキャッシュ済み z2 子タイルフォールバックが維持され、操作中は Phase 8 の取得抑制で新規タイル取得 0、settle 後に最終 z3 タイル 12 件のみ取得されることを確認しました。境界反復でもヒステリシスによりレベル切替・追加取得は 0 件でした。
+- staging 用の連続スクリーンショットは既存のローカル before/after 記録（10.3.3）および `staging-after-zoom-out.png`（`/home/user/minecraft/phase8-20261217/results/zoom-before-after/`）を参照。
+- 未実施: 物理 GPU/実機体感フレーム、Firefox/Safari、本番反映。staging origin の Minecraft 状態・リアルタイム位置推定ロジックは今回変更/再起動していません。
 
