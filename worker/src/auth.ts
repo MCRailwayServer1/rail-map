@@ -175,7 +175,10 @@ export async function requireAuth(request: Request, env: AuthEnv): Promise<Respo
   if (
     url.pathname.startsWith('/tiles/') ||
     url.pathname.startsWith('/hm/') ||
+    url.pathname.startsWith('/bldg/') ||
+    url.pathname.startsWith('/ground/') ||
     url.pathname.startsWith('/data/') ||
+    url.pathname.startsWith('/v/') ||
     url.pathname === '/api/live' ||
     url.pathname === '/api/vehicles' ||
     url.pathname === '/api/stream' ||
@@ -183,11 +186,20 @@ export async function requireAuth(request: Request, env: AuthEnv): Promise<Respo
   ) {
     return new Response(JSON.stringify({ error: 'Unauthorized' }), {
       status: 401,
-      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        // Long-lived private map data must not remain usable on a shared browser
+        // profile after the session becomes invalid.
+        'Clear-Site-Data': '"cache"',
+      },
     });
   }
 
-  return Response.redirect(`${url.origin}/auth/login`, 302);
+  const redirectRes = Response.redirect(`${url.origin}/auth/login`, 302);
+  const headers = new Headers(redirectRes.headers);
+  headers.set('Clear-Site-Data', '"cache"');
+  return new Response(redirectRes.body, { status: redirectRes.status, headers });
 }
 
 export async function handleAuthRoute(request: Request, env: AuthEnv): Promise<Response> {
@@ -202,6 +214,8 @@ export async function handleAuthRoute(request: Request, env: AuthEnv): Promise<R
       headers: {
         Location: '/auth/login',
         'Set-Cookie': `${COOKIE_NAME}=; ${cookieFlags(url, 0)}`,
+        // Purge cached private map data on explicit logout (shared-device safety).
+        'Clear-Site-Data': '"cache"',
       },
     });
   }

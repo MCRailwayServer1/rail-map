@@ -1,22 +1,37 @@
 #!/usr/bin/env node
 /**
- * Incremental Cloudflare R2 uploader with two-phase cutover:
- *   Phase 1: Upload all tiles, heightmaps, and data/overlay.json in parallel.
- *   Phase 2: Upload manifest.json ONLY after Phase 1 completes 100%.
+ * Incremental Cloudflare R2 uploader with content-versioned immutable objects,
+ * legacy compatibility keys, and strict manifest cutover:
+ *   Phase 1 : Upload changed versioned objects (v/<version>/...) in parallel.
+ *   Phase 1b: Upload legacy unversioned compatibility objects (short-cache endpoints).
+ *   Phase 2 : Upload _manifests/<manifestVersion>.json, then manifest.json LAST (concurrency 1).
+ *   Phase 3 : Prune deleted legacy keys and versioned/manifest generations outside retention.
  *
- * Sync state is scoped per (accountId, bucket, prefix) and fast-skips
- * unchanged files by (mtimeMs, size) before hashing SHA-256.
+ * A partial failure leaves the previous manifest live. The manifest is validated against
+ * actual layer content hashes before upload, and versioned keys are never overwritten
+ * with different content.
  *
  * Required env vars:
  *   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
  * Optional env vars:
  *   R2_BUCKET (overrides config.json r2.bucket)
+ * CLI:
+ *   node generator/sync_r2.mjs [--allow-mass-delete]
+ *   node generator/sync_r2.mjs --rollback-to <manifestVersion>
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { S3Client, PutObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, DeleteObjectsCommand, GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
+import {
+  LAYER_ORDER,
+  VERSION_PATTERN,
+  collectLayerFiles,
+  computeManifestVersion,
+  finalizeManifestFile,
+  stableStringify,
+} from './data_versions.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -66,9 +81,190 @@ function contentTypeFor(rel) {
   return 'application/octet-stream';
 }
 
-function cacheControlFor(rel) {
-  if (rel.endsWith('.json')) return 'private, max-age=60, must-revalidate';
-  return 'private, max-age=3600';
+export const CACHE_CONTROL = {
+  manifest: 'private, no-cache',
+  immutable: 'private, max-age=31536000, immutable',
+  legacyJson: 'private, max-age=60, must-revalidate',
+  legacyAsset: 'private, max-age=3600',
+};
+
+function cacheControlFor(rel, { versioned = false } = {}) {
+  if (versioned) return CACHE_CONTROL.immutable;
+  if (rel === 'manifest.json') return CACHE_CONTROL.manifest;
+  if (rel.endsWith('.json')) return CACHE_CONTROL.legacyJson;
+  return CACHE_CONTROL.legacyAsset;
+}
+
+export function isVersionedKey(key, prefix = '') {
+  const pfx = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  const rel = pfx && key.startsWith(`${pfx}/`) ? key.slice(pfx.length + 1) : key;
+  return /^v\/[0-9a-f]{16,64}\//.test(rel);
+}
+
+export function extractVersionFromKey(key, prefix = '') {
+  const pfx = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  const rel = pfx && key.startsWith(`${pfx}/`) ? key.slice(pfx.length + 1) : key;
+  const m = rel.match(/^v\/([0-9a-f]{16,64})\//);
+  return m ? m[1] : null;
+}
+
+export function isManifestArchiveKey(key, prefix = '') {
+  return extractArchiveVersionFromKey(key, prefix) !== null;
+}
+
+export function extractArchiveVersionFromKey(key, prefix = '') {
+  const pfx = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  const rel = pfx && key.startsWith(`${pfx}/`) ? key.slice(pfx.length + 1) : key;
+  const m = rel.match(/^_manifests\/([0-9a-f]{16,64})\.json$/);
+  return m ? m[1] : null;
+}
+
+/**
+ * Build the immutable versioned + legacy compatibility upload plan for a finalized manifest.
+ * Versioned keys always contain the exact content version in their R2 path, so a URL
+ * for version X can never be served from an object uploaded for another version.
+ */
+export function buildPublishPlan(outDir, manifest, { prefix = '', layerData = null } = {}) {
+  const pfx = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  const makeKey = (rel) => (pfx ? `${pfx}/${rel}` : rel);
+  if (!manifest || typeof manifest !== 'object') throw new Error('buildPublishPlan: manifest required');
+  if (!VERSION_PATTERN.test(String(manifest.manifestVersion || ''))) {
+    throw new Error('buildPublishPlan: manifest.manifestVersion is missing or invalid');
+  }
+  if (!manifest.versions || typeof manifest.versions !== 'object') {
+    throw new Error('buildPublishPlan: manifest.versions is missing');
+  }
+  const layerFiles = layerData?.layers || collectLayerFiles(outDir, manifest);
+  const fileHashes = layerData?.fileHashes || null;
+  if (layerData?.versions) {
+    if (stableStringify(layerData.versions) !== stableStringify(manifest.versions)) {
+      throw new Error('buildPublishPlan: manifest.versions does not match current layer content hashes');
+    }
+  }
+  if (computeManifestVersion(manifest) !== manifest.manifestVersion) {
+    throw new Error('buildPublishPlan: manifestVersion does not match manifest content');
+  }
+
+  const versionedItems = [];
+  for (const layer of LAYER_ORDER) {
+    const version = manifest.versions[layer];
+    if (version == null) continue;
+    if (!VERSION_PATTERN.test(String(version))) {
+      throw new Error(`buildPublishPlan: invalid version for layer ${layer}`);
+    }
+    const rels = layerFiles[layer] || [];
+    for (const rel of rels) {
+      versionedItems.push({
+        full: path.join(outDir, rel),
+        rel,
+        key: makeKey(`v/${version}/${rel}`),
+        versioned: true,
+        layer,
+        version,
+        cacheControl: CACHE_CONTROL.immutable,
+        knownHash: fileHashes ? fileHashes[rel] || null : null,
+      });
+    }
+  }
+
+  const legacyFiles = collectManifestFiles(outDir, manifest);
+  const legacyItems = [];
+  for (const f of legacyFiles) {
+    if (f.rel === 'manifest.json') continue;
+    legacyItems.push({
+      ...f,
+      key: makeKey(f.rel),
+      versioned: false,
+      cacheControl: cacheControlFor(f.rel, { versioned: false }),
+      knownHash: fileHashes ? fileHashes[f.rel] || null : null,
+    });
+  }
+  const archiveRel = `_manifests/${manifest.manifestVersion}.json`;
+  const archiveItem = {
+    full: path.join(outDir, 'manifest.json'),
+    rel: archiveRel,
+    key: makeKey(archiveRel),
+    versioned: false,
+    cacheControl: CACHE_CONTROL.manifest,
+    knownHash: null,
+  };
+  const manifestItem = {
+    full: path.join(outDir, 'manifest.json'),
+    rel: 'manifest.json',
+    key: makeKey('manifest.json'),
+    versioned: false,
+    cacheControl: CACHE_CONTROL.manifest,
+    knownHash: null,
+  };
+  return { versionedItems, legacyItems, archiveItem, manifestItem, layerFiles };
+}
+
+function hasAnyVersion(map) {
+  if (!map || typeof map !== 'object') return false;
+  return Object.values(map).some((v) => typeof v === 'string' && v.length > 0);
+}
+
+function filterVersionMap(map) {
+  const out = {};
+  if (!map || typeof map !== 'object') return out;
+  for (const layer of LAYER_ORDER) {
+    if (typeof map[layer] === 'string' && map[layer]) out[layer] = map[layer];
+  }
+  return out;
+}
+
+export function nextRetentionMeta(prevMeta, manifest, retentionGenerations) {
+  const retentionNum = Number(retentionGenerations);
+  const retention = Math.max(0, Number.isFinite(retentionNum) ? Math.floor(retentionNum) : 1);
+  const currentVersions = filterVersionMap(manifest.versions);
+  const prevVersionMap = filterVersionMap(prevMeta?.currentVersions);
+  const prevHistory = Array.isArray(prevMeta?.versionHistory)
+    ? prevMeta.versionHistory.map(filterVersionMap).filter(hasAnyVersion)
+    : [];
+  const prevManifestHistory = Array.isArray(prevMeta?.manifestHistory)
+    ? prevMeta.manifestHistory.filter((v) => typeof v === 'string' && VERSION_PATTERN.test(v))
+    : [];
+  const changed = !prevMeta?.manifestVersion || prevMeta.manifestVersion !== manifest.manifestVersion;
+  let versionHistory;
+  let manifestHistory;
+  if (changed) {
+    versionHistory = [];
+    if (hasAnyVersion(prevVersionMap)) versionHistory.push(prevVersionMap);
+    for (const h of prevHistory) {
+      if (versionHistory.length >= retention) break;
+      if (stableStringify(h) === stableStringify(prevVersionMap)) continue;
+      versionHistory.push(h);
+    }
+    versionHistory = versionHistory.slice(0, retention);
+    manifestHistory = [];
+    if (typeof prevMeta?.manifestVersion === 'string' && VERSION_PATTERN.test(prevMeta.manifestVersion)) {
+      manifestHistory.push(prevMeta.manifestVersion);
+    }
+    for (const mv of prevManifestHistory) {
+      if (manifestHistory.length >= retention) break;
+      if (manifestHistory.includes(mv)) continue;
+      manifestHistory.push(mv);
+    }
+    manifestHistory = manifestHistory.filter((mv) => mv !== manifest.manifestVersion).slice(0, retention);
+  } else {
+    versionHistory = prevHistory.slice(0, retention);
+    manifestHistory = prevManifestHistory.filter((mv) => mv !== manifest.manifestVersion).slice(0, retention);
+  }
+  const retainedVersions = new Set(Object.values(currentVersions));
+  for (const h of versionHistory) for (const v of Object.values(h)) retainedVersions.add(v);
+  const retainedManifests = new Set([manifest.manifestVersion, ...manifestHistory]);
+  return {
+    meta: {
+      version: 1,
+      currentVersions,
+      versionHistory,
+      manifestVersion: manifest.manifestVersion,
+      manifestHistory,
+      updatedAt: new Date().toISOString(),
+    },
+    retainedVersions,
+    retainedManifests,
+  };
 }
 
 function writeAtomicJson(filePath, obj) {
@@ -91,13 +287,37 @@ async function uploadBatch(s3, bucket, items, concurrency, onDone) {
         Key: item.key,
         Body: body,
         ContentType: contentTypeFor(item.rel),
-        CacheControl: cacheControlFor(item.rel),
+        CacheControl: item.cacheControl || cacheControlFor(item.rel, { versioned: Boolean(item.versioned) }),
       }));
       done++;
-      onDone(item, done, items.length);
+      if (onDone) onDone(item, done, items.length);
     }
   });
-  await Promise.all(workers);
+  // Wait for all in-flight uploads to settle before propagating the first error so no
+  // background writes race with state persistence or a retry.
+  const settled = await Promise.allSettled(workers);
+  const failed = settled.find((r) => r.status === 'rejected');
+  if (failed) throw failed.reason;
+}
+
+async function bodyToText(body) {
+  if (body && typeof body.transformToString === 'function') {
+    return await body.transformToString();
+  }
+  const chunks = [];
+  for await (const chunk of body) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function verifyVersionLayerPresent(s3, bucket, keyPrefix) {
+  const res = await s3.send(new ListObjectsV2Command({
+    Bucket: bucket,
+    Prefix: keyPrefix,
+    MaxKeys: 1,
+  }));
+  return Boolean(res?.Contents && res.Contents.length > 0);
 }
 
 export function validateNetworkData(network) {
@@ -458,25 +678,147 @@ export function checkMissingOptionalLayers(prevScope, currentKeys, prefix = '', 
   }
 }
 
-async function main() {
-  const allowMassDelete = process.argv.includes('--allow-mass-delete');
-  const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
-  const outDir = path.resolve(ROOT, cfg.outputDir || './dist');
-  const cacheDir = path.resolve(ROOT, cfg.cacheDir || './.cache');
-  const accountId = process.env.R2_ACCOUNT_ID || cfg.r2?.accountId;
-  const bucket = process.env.R2_BUCKET || cfg.r2?.bucket;
-  const accessKeyId = process.env.R2_ACCESS_KEY_ID;
-  const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
-  const prefix = (cfg.r2?.prefix || '').replace(/^\/+|\/+$/g, '');
-  const concurrency = Math.max(1, Number(cfg.r2?.concurrency || 16));
-
-  if (!accountId || !bucket || !accessKeyId || !secretAccessKey) {
-    console.error('Missing R2 credentials. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (and R2_BUCKET).');
-    process.exit(1);
+function loadSyncState(statePath) {
+  let allState = {};
+  let allMeta = {};
+  if (fs.existsSync(statePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (parsed && parsed.scopes && typeof parsed.scopes === 'object') {
+        allState = parsed.scopes;
+      }
+      if (parsed && parsed.meta && typeof parsed.meta === 'object') {
+        allMeta = parsed.meta;
+      }
+    } catch {
+      allState = {};
+      allMeta = {};
+    }
   }
+  return { allState, allMeta };
+}
+
+export async function rollbackManifestInR2({
+  s3,
+  bucket,
+  prefix = '',
+  targetScope,
+  cacheDir,
+  rollbackTo,
+  retentionGenerations = 1,
+}) {
+  const pfx = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  const makeKey = (rel) => (pfx ? `${pfx}/${rel}` : rel);
+  const statePath = path.join(cacheDir, 'r2_sync_state.json');
+  const { allState, allMeta } = loadSyncState(statePath);
+  const prevScope = allState[targetScope] || {};
+  const prevMeta = allMeta[targetScope] || {};
+
+  if (!VERSION_PATTERN.test(String(rollbackTo || ''))) {
+    throw new Error(`Invalid manifest version for rollback: ${rollbackTo}`);
+  }
+  const archiveKey = makeKey(`_manifests/${rollbackTo}.json`);
+  const archiveRes = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: archiveKey }));
+  const archiveText = await bodyToText(archiveRes.Body);
+  let targetManifest;
+  try {
+    targetManifest = JSON.parse(archiveText);
+  } catch (err) {
+    throw new Error(`Archived manifest ${archiveKey} is malformed: ${err?.message || err}`);
+  }
+  if (targetManifest.manifestVersion !== rollbackTo || computeManifestVersion(targetManifest) !== rollbackTo) {
+    throw new Error(`Archived manifest ${archiveKey} failed manifestVersion integrity check`);
+  }
+  if (!targetManifest.versions || typeof targetManifest.versions !== 'object') {
+    throw new Error('Archived manifest is missing versions');
+  }
+  for (const layer of LAYER_ORDER) {
+    const version = targetManifest.versions[layer];
+    if (version == null) continue;
+    if (!VERSION_PATTERN.test(String(version))) {
+      throw new Error(`Archived manifest has invalid ${layer} version`);
+    }
+    const exists = await verifyVersionLayerPresent(s3, bucket, makeKey(`v/${version}/`));
+    if (!exists) {
+      throw new Error(`Cannot roll back: versioned ${layer} objects (${version}) are no longer retained`);
+    }
+  }
+  await s3.send(new PutObjectCommand({
+    Bucket: bucket,
+    Key: makeKey('manifest.json'),
+    Body: Buffer.from(archiveText),
+    ContentType: contentTypeFor('manifest.json'),
+    CacheControl: CACHE_CONTROL.manifest,
+  }));
+  const retention = Math.max(0, Number.isFinite(Number(retentionGenerations))
+    ? Math.floor(Number(retentionGenerations)) : 1);
+  const currentVersions = filterVersionMap(targetManifest.versions);
+  const oldCurrent = filterVersionMap(prevMeta.currentVersions);
+  const versionHistory = [];
+  if (hasAnyVersion(oldCurrent)) versionHistory.push(oldCurrent);
+  for (const h of (Array.isArray(prevMeta.versionHistory) ? prevMeta.versionHistory : [])) {
+    if (versionHistory.length >= retention) break;
+    const filtered = filterVersionMap(h);
+    if (!hasAnyVersion(filtered)) continue;
+    if (versionHistory.some((e) => stableStringify(e) === stableStringify(filtered))) continue;
+    versionHistory.push(filtered);
+  }
+  const manifestHistory = [];
+  if (typeof prevMeta.manifestVersion === 'string' && VERSION_PATTERN.test(prevMeta.manifestVersion)
+    && prevMeta.manifestVersion !== rollbackTo) {
+    manifestHistory.push(prevMeta.manifestVersion);
+  }
+  for (const mv of (Array.isArray(prevMeta.manifestHistory) ? prevMeta.manifestHistory : [])) {
+    if (manifestHistory.length >= retention) break;
+    if (typeof mv !== 'string' || mv === rollbackTo || manifestHistory.includes(mv)) continue;
+    manifestHistory.push(mv);
+  }
+  const nextMeta = {
+    version: 1,
+    currentVersions,
+    versionHistory: versionHistory.slice(0, retention),
+    manifestVersion: rollbackTo,
+    manifestHistory: manifestHistory.slice(0, retention),
+    updatedAt: new Date().toISOString(),
+  };
+  const nextScope = { ...prevScope };
+  const manifestHash = crypto.createHash('sha256').update(archiveText).digest('hex');
+  nextScope[makeKey('manifest.json')] = {
+    hash: manifestHash,
+    mtimeMs: 0,
+    size: Buffer.byteLength(archiveText),
+  };
+  if (!nextScope[archiveKey]?.hash) {
+    nextScope[archiveKey] = { hash: manifestHash, mtimeMs: 0, size: Buffer.byteLength(archiveText) };
+  }
+  allState[targetScope] = nextScope;
+  allMeta[targetScope] = nextMeta;
+  writeAtomicJson(statePath, { version: 3, scopes: allState, meta: allMeta });
+  console.log(`[sync_r2] Rolled back manifest.json to ${rollbackTo} (versioned data retained; no data deleted).`);
+  return { manifestVersion: rollbackTo };
+}
+
+export async function syncMapDataToR2({
+  s3,
+  bucket,
+  prefix = '',
+  targetScope,
+  outDir,
+  cacheDir,
+  concurrency = 16,
+  allowMassDelete = false,
+  retentionGenerations = 1,
+}) {
+  const pfx = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  const makeKey = (rel) => (pfx ? `${pfx}/${rel}` : rel);
+  const statePath = path.join(cacheDir, 'r2_sync_state.json');
+  const { allState, allMeta } = loadSyncState(statePath);
+  const prevScope = allState[targetScope] || {};
+  const prevMeta = allMeta[targetScope] || {};
+  const liveKey = makeKey('live.json');
 
   // Safety check: verify manifest.json, overlay.json, network.json, and all indexed tiles/heightmaps before touching R2!
-  const manifest = validateDistDir(outDir);
+  validateDistDir(outDir);
   let currentNetworkCounts = null;
   const networkPath = path.join(outDir, 'data', 'network.json');
   if (fs.existsSync(networkPath)) {
@@ -492,106 +834,151 @@ async function main() {
     };
   }
 
-  const s3 = new S3Client({
-    region: 'auto',
-    endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
-    credentials: { accessKeyId, secretAccessKey },
-  });
+  // Canonicalize manifest.json with independent content-hash versions and per-file hashes.
+  const finalized = finalizeManifestFile(outDir, { cacheDir });
+  const manifest = finalized.manifest;
+  const plan = buildPublishPlan(outDir, manifest, { prefix: pfx, layerData: finalized.data });
 
-  const targetScope = `${accountId}/${bucket}/${prefix}`;
-  const statePath = path.join(cacheDir, 'r2_sync_state.json');
-  let allState = {};
-  if (fs.existsSync(statePath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-      if (parsed && parsed.scopes && typeof parsed.scopes === 'object') {
-        allState = parsed.scopes;
-      }
-    } catch {
-      allState = {};
-    }
-  }
-  const prevScope = allState[targetScope] || {};
   const nextScope = { ...prevScope };
-
-  // Build sync list strictly from manifest.json (never sync leftover format/zoom files!)
-  const files = collectManifestFiles(outDir, manifest);
   const currentKeys = new Set();
-  const phase1 = []; // tiles, heightmaps, data/overlay.json
-  const phase2 = []; // manifest.json (strictly uploaded last!)
+  const uploadVersioned = [];
+  const uploadLegacy = [];
 
-  for (const f of files) {
-    const st = fs.statSync(f.full);
-    const mtimeMs = Math.trunc(st.mtimeMs);
-    const size = st.size;
-    const key = prefix ? `${prefix}/${f.rel}` : f.rel;
-    currentKeys.add(key);
-    const prev = prevScope[key];
+  const prepareItem = (item) => {
+    const st = fs.statSync(item.full);
+    let hash = item.knownHash;
+    if (!hash) {
+      const buf = fs.readFileSync(item.full);
+      hash = crypto.createHash('sha256').update(buf).digest('hex');
+    }
+    const prev = prevScope[item.key];
+    if (item.versioned && prev && prev.hash && prev.hash !== hash) {
+      throw new Error(
+        `Aborting R2 sync: immutable versioned key ${item.key} already exists with different content ` +
+        `(existing=${prev.hash}, new=${hash})`
+      );
+    }
+    return {
+      ...item,
+      mtimeMs: Math.trunc(st.mtimeMs),
+      size: st.size,
+      hash,
+    };
+  };
+  const stateRecord = (item) => {
+    const rec = { hash: item.hash, mtimeMs: item.mtimeMs, size: item.size };
+    if (item.rel === 'data/network.json' && currentNetworkCounts) rec.meta = currentNetworkCounts;
+    return rec;
+  };
 
-    // Fast path: skip hashing when mtimeMs and size are identical to last synced state
-    if (prev && prev.mtimeMs === mtimeMs && prev.size === size && prev.hash) {
-      if (f.rel === 'data/network.json' && currentNetworkCounts && !prev.meta) {
-        nextScope[key] = { ...prev, meta: currentNetworkCounts };
+  for (const rawItem of [...plan.versionedItems, ...plan.legacyItems]) {
+    const item = prepareItem(rawItem);
+    currentKeys.add(item.key);
+    const prev = prevScope[item.key];
+    if (prev && prev.hash === item.hash) {
+      const rec = stateRecord(item);
+      if (item.rel === 'data/network.json' && !prev.meta && rec.meta) {
+        nextScope[item.key] = { ...prev, meta: rec.meta };
       }
       continue;
     }
-
-    const buf = fs.readFileSync(f.full);
-    const hash = crypto.createHash('sha256').update(buf).digest('hex');
-    if (prev && prev.hash === hash) {
-      nextScope[key] = f.rel === 'data/network.json' && currentNetworkCounts
-        ? { hash, mtimeMs, size, meta: currentNetworkCounts }
-        : { hash, mtimeMs, size };
-      continue;
-    }
-
-    const item = { ...f, key, hash, mtimeMs, size };
-    if (f.rel === 'manifest.json' || f.rel === 'bldg/index.json') phase2.push(item);
-    else phase1.push(item);
+    if (item.versioned) uploadVersioned.push(item);
+    else uploadLegacy.push(item);
   }
+  const archiveItem = prepareItem(plan.archiveItem);
+  const manifestItem = prepareItem(plan.manifestItem);
+  currentKeys.add(archiveItem.key);
+  currentKeys.add(manifestItem.key);
+  const uploadArchive = !(prevScope[archiveItem.key] && prevScope[archiveItem.key].hash === archiveItem.hash);
+  const uploadManifest = !(prevScope[manifestItem.key] && prevScope[manifestItem.key].hash === manifestItem.hash);
 
-  checkMissingOptionalLayers(prevScope, currentKeys, prefix, { allowMassDelete });
-  checkNetworkShrinkage(prevScope, currentNetworkCounts, prefix, { allowMassDelete });
+  checkMissingOptionalLayers(prevScope, currentKeys, pfx, { allowMassDelete });
+  checkNetworkShrinkage(prevScope, currentNetworkCounts, pfx, { allowMassDelete });
 
-  const liveKey = prefix ? `${prefix}/live.json` : 'live.json';
-  const staleKeys = Object.keys(prevScope).filter((k) => !currentKeys.has(k) && k !== liveKey);
-  const prevTotal = Object.keys(prevScope).length;
-  const massThreshold = Math.max(50, Math.floor(prevTotal * 0.35));
-
-  // Safety check BEFORE touching R2 (protects both existing tiles and the currently published manifest!)
-  if (!allowMassDelete && staleKeys.length > massThreshold) {
+  const legacyPrevKeys = Object.keys(prevScope).filter(
+    (k) => !isVersionedKey(k, pfx) && !isManifestArchiveKey(k, pfx)
+  );
+  const staleLegacyForGuard = legacyPrevKeys.filter((k) => !currentKeys.has(k) && k !== liveKey);
+  const legacyPrevTotal = legacyPrevKeys.length;
+  const massThreshold = Math.max(50, Math.floor(legacyPrevTotal * 0.35));
+  if (!allowMassDelete && staleLegacyForGuard.length > massThreshold) {
     throw new Error(
-      `Aborting R2 sync: ${staleKeys.length}/${prevTotal} previously synced objects are missing from ${outDir} ` +
+      `Aborting R2 sync: ${staleLegacyForGuard.length}/${legacyPrevTotal} previously synced objects are missing from ${outDir} ` +
       `(exceeds safety threshold ${massThreshold}). Check for partial/broken build, or re-run with --allow-mass-delete if intentional.`
     );
   }
 
-  const totalChanged = phase1.length + phase2.length;
-  console.log(`[sync_r2] Target=${targetScope} | Uploading ${totalChanged}/${files.length} changed files (phase1=${phase1.length}, manifest=${phase2.length}, prune=${staleKeys.length})...`);
+  const { meta: nextMeta, retainedVersions, retainedManifests } = nextRetentionMeta(prevMeta, manifest, retentionGenerations);
+  const staleKeys = Object.keys(prevScope).filter((k) => {
+    if (k === liveKey || currentKeys.has(k)) return false;
+    if (isVersionedKey(k, pfx)) {
+      const v = extractVersionFromKey(k, pfx);
+      return !retainedVersions.has(v);
+    }
+    if (isManifestArchiveKey(k, pfx)) {
+      const mv = extractArchiveVersionFromKey(k, pfx);
+      return !retainedManifests.has(mv);
+    }
+    return true;
+  });
 
+  const totalChanged = uploadVersioned.length + uploadLegacy.length
+    + (uploadArchive ? 1 : 0) + (uploadManifest ? 1 : 0);
+  console.log(
+    `[sync_r2] Target=${targetScope} | manifest=${manifest.manifestVersion} ` +
+    `versioned=${uploadVersioned.length}, legacy=${uploadLegacy.length}, manifestUpload=${uploadManifest ? 1 : 0}, ` +
+    `archiveUpload=${uploadArchive ? 1 : 0}, prune=${staleKeys.length}, totalChanged=${totalChanged}`
+  );
+  console.log(
+    `[sync_r2] Versions: ${JSON.stringify(manifest.versions)} (retentionPreviousGenerations=${Math.max(0, Number(retentionGenerations) || 0)})`
+  );
+
+  let committed = false;
   const saveState = () => {
     allState[targetScope] = nextScope;
-    writeAtomicJson(statePath, { version: 2, scopes: allState });
+    if (committed) allMeta[targetScope] = nextMeta;
+    writeAtomicJson(statePath, { version: 3, scopes: allState, meta: allMeta });
   };
 
+  let prunedCount = 0;
   try {
-    // Phase 1: Upload all tiles, heightmaps, and overlay.json first and wait for 100% completion
-    await uploadBatch(s3, bucket, phase1, concurrency, (item, done, total) => {
-      nextScope[item.key] = item.rel === 'data/network.json' && currentNetworkCounts
-        ? { hash: item.hash, mtimeMs: item.mtimeMs, size: item.size, meta: currentNetworkCounts }
-        : { hash: item.hash, mtimeMs: item.mtimeMs, size: item.size };
+    // Phase 1: versioned immutable objects first. Old manifest keeps serving old versioned keys
+    // if anything fails or the process is interrupted here.
+    await uploadBatch(s3, bucket, uploadVersioned, concurrency, (item, done, total) => {
+      nextScope[item.key] = stateRecord(item);
       if (done % 100 === 0 || done === total) {
-        console.log(`[sync_r2]   phase1: ${done}/${total}`);
+        console.log(`[sync_r2]   phase1 versioned: ${done}/${total}`);
       }
     });
 
-    // Phase 2: Cutover manifest.json ONLY after every tile & overlay is safely in R2
-    await uploadBatch(s3, bucket, phase2, 1, (item) => {
-      nextScope[item.key] = { hash: item.hash, mtimeMs: item.mtimeMs, size: item.size };
-      console.log(`[sync_r2]   phase2 (cutover): ${item.rel}`);
+    // Phase 1b: legacy unversioned compatibility copies (short cache endpoints).
+    await uploadBatch(s3, bucket, uploadLegacy, concurrency, (item, done, total) => {
+      nextScope[item.key] = stateRecord(item);
+      if (done % 100 === 0 || done === total) {
+        console.log(`[sync_r2]   phase1 legacy: ${done}/${total}`);
+      }
     });
 
-    // Phase 3: Prune deleted objects from R2 ONLY after manifest cutover has succeeded
+    // Phase 2: archive manifest, then cut over manifest.json strictly last (concurrency 1).
+    if (uploadArchive) {
+      await uploadBatch(s3, bucket, [archiveItem], 1, (item) => {
+        nextScope[item.key] = stateRecord(item);
+        console.log(`[sync_r2]   phase2 archive: ${item.rel}`);
+      });
+    }
+    if (uploadManifest) {
+      await uploadBatch(s3, bucket, [manifestItem], 1, (item) => {
+        nextScope[item.key] = stateRecord(item);
+        console.log(`[sync_r2]   phase2 cutover: manifest.json (${manifest.manifestVersion})`);
+      });
+    } else {
+      console.log(`[sync_r2]   phase2 unchanged: manifest.json (${manifest.manifestVersion})`);
+    }
+
+    committed = true;
+    allMeta[targetScope] = nextMeta;
+
+    // Phase 3: prune stale legacy objects and versioned objects outside retention window.
     if (staleKeys.length > 0) {
       let pruned = 0;
       let failedTotal = 0;
@@ -611,14 +998,69 @@ async function main() {
           }
         }
       }
+      prunedCount = pruned;
       console.log(`[sync_r2]   phase3 (prune): deleted ${pruned}/${staleKeys.length} stale objects${failedTotal ? ` (${failedTotal} failed, will retry next sync)` : ''}`);
     }
   } finally {
-    // Persist progress even if interrupted partway so retries resume cleanly
+    // Persist progress even if interrupted partway so retries resume cleanly.
     saveState();
   }
 
   console.log('[sync_r2] Sync complete.');
+  return {
+    manifest,
+    manifestVersion: manifest.manifestVersion,
+    uploadedVersioned: uploadVersioned.length,
+    uploadedLegacy: uploadLegacy.length,
+    uploadedArchive: uploadArchive,
+    uploadedManifest: uploadManifest,
+    pruned: prunedCount,
+  };
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const allowMassDelete = argv.includes('--allow-mass-delete');
+  let rollbackTo = null;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--rollback-to' && argv[i + 1] && !argv[i + 1].startsWith('--')) {
+      rollbackTo = argv[i + 1];
+      i++;
+    } else if (argv[i].startsWith('--rollback-to=')) {
+      rollbackTo = argv[i].slice('--rollback-to='.length);
+    }
+  }
+  const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
+  const outDir = path.resolve(ROOT, cfg.outputDir || './dist');
+  const cacheDir = path.resolve(ROOT, cfg.cacheDir || './.cache');
+  const accountId = process.env.R2_ACCOUNT_ID || cfg.r2?.accountId;
+  const bucket = process.env.R2_BUCKET || cfg.r2?.bucket;
+  const accessKeyId = process.env.R2_ACCESS_KEY_ID;
+  const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
+  const prefix = (cfg.r2?.prefix || '').replace(/^\/+|\/+$/g, '');
+  const concurrency = Math.max(1, Number(cfg.r2?.concurrency || 16));
+  const retentionGenerations = cfg.r2?.versionRetentionGenerations ?? 1;
+
+  if (!accountId || !bucket || !accessKeyId || !secretAccessKey) {
+    console.error('Missing R2 credentials. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (and R2_BUCKET).');
+    process.exit(1);
+  }
+
+  const s3 = new S3Client({
+    region: 'auto',
+    endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+    credentials: { accessKeyId, secretAccessKey },
+  });
+  const targetScope = `${accountId}/${bucket}/${prefix}`;
+  if (rollbackTo) {
+    await rollbackManifestInR2({
+      s3, bucket, prefix, targetScope, cacheDir, rollbackTo, retentionGenerations,
+    });
+    return;
+  }
+  await syncMapDataToR2({
+    s3, bucket, prefix, targetScope, outDir, cacheDir, concurrency, allowMassDelete, retentionGenerations,
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

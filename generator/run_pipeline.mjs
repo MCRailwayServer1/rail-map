@@ -131,3 +131,9 @@ const gndWebpArgs = [
 if (workers > 0) gndWebpArgs.push('--workers', String(workers));
 if (args.force) gndWebpArgs.push('--force');
 run('encode_ground_webp', 'node', gndWebpArgs);
+
+run('finalize_manifest', 'node', [
+  path.join(__dirname, 'finalize_manifest.mjs'),
+  '--output', outputDir,
+  '--cache', cacheDir,
+]);

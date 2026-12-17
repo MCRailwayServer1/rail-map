@@ -16,6 +16,7 @@ import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
+import { stableStringify } from './data_versions.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -458,9 +459,8 @@ async function main() {
     tileIndex[String(z)] = arr;
   }
 
-  const manifest = {
+  const manifestBase = {
     version: 1,
-    generatedAt: new Date().toISOString(),
     dimension: cfg.dimension || 'minecraft:overworld',
     tileSize: 512,
     format,
@@ -482,6 +482,28 @@ async function main() {
       formatBytes,
     },
     tileIndex,
+  };
+  const prevManifestPath = path.join(outDir, 'manifest.json');
+  let generatedAt = new Date().toISOString();
+  if (fs.existsSync(prevManifestPath)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(prevManifestPath, 'utf8'));
+      const prevCore = { ...prev };
+      const curCore = { ...manifestBase };
+      for (const key of ['generatedAt', 'manifestSchema', 'manifestVersion', 'versions']) {
+        delete prevCore[key];
+      }
+      if (stableStringify(prevCore) === stableStringify(curCore) && typeof prev.generatedAt === 'string') {
+        generatedAt = prev.generatedAt;
+      }
+    } catch {
+      // ignore malformed previous manifest
+    }
+  }
+  const manifest = {
+    version: manifestBase.version,
+    generatedAt,
+    ...manifestBase,
   };
 
   fs.mkdirSync(outDir, { recursive: true });

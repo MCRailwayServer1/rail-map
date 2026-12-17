@@ -7,6 +7,8 @@
  *  - Crisp Retina 2D-projected station pins & Japanese labels
  */
 
+import { createDataUrls } from './routing/data-urls.js?v=1';
+
 const GAUGE_RGB = [
   [0.753, 0.518, 0.988], // 0: Create standard (#c084fc)
   [0.984, 0.573, 0.235], // 1: Monorail (#fb923c)
@@ -217,6 +219,9 @@ export class RailMap3D {
     this.gridVertCount = 0;
     this.terrainIdxBuf = null;
     this.terrainIdxCount = 0;
+    this._dataUrls = null;
+    this._lastCameraInputAt = -Infinity;
+    this._cameraSettleTimer = 0;
     this.terrainCache = new Map(); // "rx,rz" -> { state, vbo, tex, hm, ts, retryAt, abort }
     this.maxTerrainRegions = 72;
     this._inflightSet = new Set();
@@ -355,7 +360,9 @@ export class RailMap3D {
 
   setData(manifest, overlay, mtrStations, createStations, tileExt) {
     this.tileExt = tileExt;
-    this.tileVer = String(Date.parse(manifest.generatedAt || '') || Date.now());
+    this._dataUrls = createDataUrls(manifest);
+    this.tileVer = this._dataUrls.legacyVer;
+    this.bldgVer = this._dataUrls.versions.buildings || this.tileVer;
     this.z0TileSet.clear();
     const z0 = (manifest.tileIndex && manifest.tileIndex['0']) || [];
     for (let i = 0; i < z0.length; i += 2) {
@@ -582,6 +589,10 @@ export class RailMap3D {
       }
     }
 
+    // During active camera drag/zoom, reuse cached terrain only; the settle timer
+    // schedules a render that fetches the final visible region rings.
+    if (Number.isFinite(this._lastCameraInputAt) && now - this._lastCameraInputAt < 100) return null;
+
     // Throttle concurrent fetches so fast panning doesn't saturate network/GPU
     if (this._inflightSet.size >= 8) return null;
 
@@ -606,23 +617,38 @@ export class RailMap3D {
     this.terrainCache.set(key, entry);
     this._inflightSet.add(entry);
 
+    const legacyTileUrl = `/tiles/0/${rx}/${rz}.${this.tileExt}?v=${this.tileVer}`;
+    const tileFallbackUrl = this._dataUrls ? this._dataUrls.tile(0, rx, rz, this.tileExt) : legacyTileUrl;
     const tileUrl = useGroundTex
-      ? `/ground/${rx}/${rz}.webp?v=${this.bldgVer}`
-      : `/tiles/0/${rx}/${rz}.${this.tileExt}?v=${this.tileVer}`;
+      ? (this._dataUrls ? this._dataUrls.terrainTexture(rx, rz, this.bldgVer) : `/ground/${rx}/${rz}.webp?v=${this.bldgVer}`)
+      : tileFallbackUrl;
+    const hmUrl = this._dataUrls ? this._dataUrls.elevation(rx, rz) : `/hm/${rx}/${rz}.bin?v=${this.tileVer}`;
+    let permanentMissing = false;
     const fetchTex = () =>
       fetch(tileUrl, { signal: abort.signal })
         .then((r) => {
-          if (r.ok) return r.blob();
-          if (useGroundTex) {
-            return fetch(`/tiles/0/${rx}/${rz}.${this.tileExt}?v=${this.tileVer}`, { signal: abort.signal })
-              .then((r2) => (r2.ok ? r2.blob() : null));
+          if (r.status === 404) {
+            if (useGroundTex) {
+              return fetch(tileFallbackUrl, { signal: abort.signal }).then((r2) => {
+                if (r2.status === 404) { permanentMissing = true; return null; }
+                if (!r2.ok) throw new Error(`HTTP ${r2.status}`);
+                return r2.blob();
+              });
+            }
+            permanentMissing = true;
+            return null;
           }
-          return null;
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.blob();
         })
         .then((b) => (b ? createImageBitmap(b) : null));
 
     Promise.all([
-      fetch(`/hm/${rx}/${rz}.bin?v=${this.tileVer}`, { signal: abort.signal }).then((r) => (r.ok ? r.arrayBuffer() : null)),
+      fetch(hmUrl, { signal: abort.signal }).then((r) => {
+        if (r.status === 404) { permanentMissing = true; return null; }
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.arrayBuffer();
+      }),
       fetchTex(),
     ])
       .then(([hmBuf, bmp]) => {
@@ -634,6 +660,11 @@ export class RailMap3D {
         if (!hmBuf || !bmp) {
           if (bmp && typeof bmp.close === 'function') bmp.close();
           entry.abort = null;
+          if (permanentMissing) {
+            entry.state = 'missing';
+            entry.retryAt = Infinity;
+            return;
+          }
           entry.state = 'err';
           entry.retryAt = performance.now() + 15_000;
           this._scheduleTerrainRetry();
@@ -775,7 +806,8 @@ export class RailMap3D {
   _loadBldgIndex() {
     if (this._bldgIndexLoaded) return;
     this._bldgIndexLoaded = true;
-    fetch(`/bldg/index.json?v=${this.tileVer}`)
+    const idxUrl = this._dataUrls ? this._dataUrls.buildingsIndex() : `/bldg/index.json?v=${this.tileVer}`;
+    fetch(idxUrl)
       .then((r) => (r.ok ? r.json() : null))
       .then((idx) => {
         if (!idx || !Array.isArray(idx.regions)) return;
@@ -783,7 +815,8 @@ export class RailMap3D {
         for (let i = 0; i < idx.regions.length; i += 2) {
           this.bldgSet.add(`${idx.regions[i]},${idx.regions[i + 1]}`);
         }
-        this.bldgVer = String(Date.parse(idx.generatedAt || '') || this.tileVer);
+        if (this._dataUrls?.versions?.buildings) this.bldgVer = this._dataUrls.versions.buildings;
+        else this.bldgVer = String(Date.parse(idx.generatedAt || '') || this.tileVer);
         // Evict any terrain tiles that loaded before bldgSet arrived so they swap to clean natural-ground textures
         if (this.showBuildings) {
           for (const [k, v] of Array.from(this.terrainCache.entries())) {
@@ -896,6 +929,7 @@ export class RailMap3D {
         return entry;
       }
     }
+    if (Number.isFinite(this._lastCameraInputAt) && now - this._lastCameraInputAt < 100) return null;
     if (this._bldgInflight.size >= 4) return null;
 
     // Evict strictly farther regions before fetching; never thrash closer visible regions!
@@ -918,19 +952,36 @@ export class RailMap3D {
     this.bldgCache.set(key, entry);
     this._bldgInflight.add(entry);
 
-    fetch(`/bldg/${rx}/${rz}.bin?v=${this.bldgVer}`, { signal: abort.signal })
-      .then((r) => (r.ok ? r.arrayBuffer() : null))
-      .then(async (rawBuf) => {
-        if (!rawBuf || rawBuf.byteLength < 16) return null;
+    const bldgUrl = this._dataUrls
+      ? this._dataUrls.building(rx, rz, this.bldgVer)
+      : `/bldg/${rx}/${rz}.bin?v=${this.bldgVer}`;
+    fetch(bldgUrl, { signal: abort.signal })
+      .then((r) => {
+        if (r.status === 404) return { notFound: true };
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.arrayBuffer().then((buf) => ({ buf }));
+      })
+      .then(async (asset) => {
+        if (!asset || asset.notFound) return { notFound: true };
+        const rawBuf = asset.buf;
+        if (!rawBuf || rawBuf.byteLength < 16) return { buf: null };
         const u8 = new Uint8Array(rawBuf);
+        let buf = rawBuf;
         if (u8[0] === 0x1f && u8[1] === 0x8b && typeof DecompressionStream === 'function') {
           const ds = new DecompressionStream('gzip');
-          return await new Response(new Blob([rawBuf]).stream().pipeThrough(ds)).arrayBuffer();
+          buf = await new Response(new Blob([rawBuf]).stream().pipeThrough(ds)).arrayBuffer();
         }
-        return rawBuf;
+        return { buf };
       })
-      .then((buf) => {
+      .then((result) => {
         if (!this.active || this.bldgCache.get(key) !== entry) return;
+        if (result?.notFound) {
+          entry.abort = null;
+          entry.state = 'missing';
+          entry.retryAt = Infinity;
+          return;
+        }
+        const buf = result?.buf || null;
         if (!buf || buf.byteLength < 16) {
           entry.abort = null;
           entry.state = 'err';
@@ -1036,6 +1087,11 @@ export class RailMap3D {
 
   close() {
     this.active = false;
+    if (this._cameraSettleTimer) {
+      clearTimeout(this._cameraSettleTimer);
+      this._cameraSettleTimer = 0;
+    }
+    this._lastCameraInputAt = -Infinity;
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this._onVisChange);
     }
@@ -2073,6 +2129,19 @@ export class RailMap3D {
     this.callbacks.onUserPan?.();
   }
 
+  _noteCameraInput() {
+    try {
+      this._lastCameraInputAt = performance.now();
+      if (this._cameraSettleTimer) clearTimeout(this._cameraSettleTimer);
+      this._cameraSettleTimer = setTimeout(() => {
+        this._cameraSettleTimer = 0;
+        if (this.active && !(typeof document !== 'undefined' && document.hidden)) this.scheduleRender();
+      }, 110);
+    } catch {
+      // ignore in non-browser tests
+    }
+  }
+
   _bindControls() {
     const el = this.glCanvas;
     const ptrs = new Map();
@@ -2117,6 +2186,7 @@ export class RailMap3D {
             this.yaw -= dx * 0.0065;
             this.pitch = Math.max(0.08, Math.min(1.48, this.pitch + dy * 0.0065));
           }
+          this._noteCameraInput();
           this.scheduleRender();
         } else if (ptrs.size === 2) {
           const [a, b] = Array.from(ptrs.values());
@@ -2130,6 +2200,7 @@ export class RailMap3D {
           }
           prevPinch = d;
           prevMid = mid;
+          this._noteCameraInput();
           this.scheduleRender();
         }
         return;
@@ -2166,6 +2237,7 @@ export class RailMap3D {
     el.addEventListener('wheel', (e) => {
       e.preventDefault();
       this.dist = Math.max(40, Math.min(5000, this.dist * Math.pow(1.0015, e.deltaY)));
+      this._noteCameraInput();
       this.scheduleRender();
     }, { passive: false });
   }

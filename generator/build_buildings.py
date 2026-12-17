@@ -929,26 +929,47 @@ def main():
 
     idx_path = os.path.join(bldg_dir, "index.json")
     prev_idx = _load_json_safe(idx_path) or {}
-    changed = (len(pending_jobs) > 0) or (removed_count > 0) or (prev_idx.get("regions") != flat_regions) or not os.path.isfile(idx_path)
+    prev_text = None
+    if os.path.isfile(idx_path):
+        try:
+            prev_text = open(idx_path, encoding="utf-8").read()
+        except Exception:
+            prev_text = None
+    # Deterministic totals (never per-run rebuild counters) so an unchanged
+    # building set keeps byte-identical index.json and therefore the same
+    # manifest content version.
+    total_quads = 0
+    total_bytes = 0
+    total_chunks = 0
+    for rx, rz in all_emitted:
+        st = next_state.get(f"{rx},{rz}") or {}
+        total_quads += int(st.get("quads", 0) or 0)
+        total_bytes += int(st.get("bytes", 0) or 0)
+        total_chunks += int(st.get("chunks", 0) or 0)
+    now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    prev_generated = prev_idx.get("generatedAt") if isinstance(prev_idx.get("generatedAt"), str) else None
     idx_obj = {
         "version": 1,
-        "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if changed else prev_idx.get("generatedAt", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+        "generatedAt": prev_generated or now_str,
         "regions": flat_regions,
         "stats": {
             "regions": len(all_emitted),
-            "rebuiltLastRun": len(pending_jobs),
-            "skippedLastRun": skipped_count,
-            "quadsLastRun": tot_quads,
-            "bytesLastRun": tot_bytes,
-            "chunksLastRun": tot_chunks,
+            "quads": total_quads,
+            "bytes": total_bytes,
+            "chunks": total_chunks,
         },
     }
     if "hasGround" in prev_idx:
         idx_obj["hasGround"] = bool(prev_idx["hasGround"])
 
-    with open(idx_path + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(idx_obj, f)
-    os.replace(idx_path + ".tmp", idx_path)
+    serialized = json.dumps(idx_obj)
+    if serialized != prev_text:
+        if prev_generated:
+            idx_obj["generatedAt"] = now_str
+            serialized = json.dumps(idx_obj)
+        with open(idx_path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(serialized)
+        os.replace(idx_path + ".tmp", idx_path)
 
     # Save incremental state atomically ONLY after bldg/index.json is committed
     state_obj = {

@@ -15,6 +15,7 @@
     "bucket": "rail-map-tiles",
     "accountId": "",
     "prefix": "",
-    "concurrency": 16
+    "concurrency": 16,
+    "versionRetentionGenerations": 1
   }
 }

@@ -1335,8 +1335,7 @@ def main():
     out_dir = os.path.join(args.output, "data")
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, "overlay.json")
-    payload = {
-        "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    fields = {
         "stations": stations,
         "createStations": create_stations,
         "routes": routes,
@@ -1348,9 +1347,28 @@ def main():
         "depthCounts": depth_counts,
         "ftbClaims": ftb_claims,
     }
-    with open(out_path + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-    os.replace(out_path + ".tmp", out_path)
+    prev_generated = None
+    prev_text = None
+    if os.path.isfile(out_path):
+        try:
+            prev_text = open(out_path, encoding="utf-8").read()
+            prev_obj = json.loads(prev_text)
+            if isinstance(prev_obj, dict) and isinstance(prev_obj.get("generatedAt"), str):
+                prev_generated = prev_obj["generatedAt"]
+        except Exception:
+            prev_generated = None
+            prev_text = None
+    now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    payload = {"generatedAt": prev_generated or now_str, **fields}
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    overlay_changed = serialized != (prev_text or "")
+    if overlay_changed and prev_generated:
+        payload["generatedAt"] = now_str
+        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if overlay_changed:
+        with open(out_path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(serialized)
+        os.replace(out_path + ".tmp", out_path)
     dt = time.monotonic() - t0
     print(
         f"[extract_overlay] Done in {dt:.2f}s -> MTR stations={len(stations)}, routes={len(routes)}, "

@@ -45,7 +45,17 @@ const TILE_RE = /^\/tiles\/(\d+)\/(-?\d+)\/(-?\d+)\.(jxl|webp|auto)$/;
 const HM_RE = /^\/hm\/(-?\d+)\/(-?\d+)\.bin$/;
 const BLDG_RE = /^\/bldg\/(-?\d+)\/(-?\d+)\.bin$/;
 const GROUND_RE = /^\/ground\/(-?\d+)\/(-?\d+)\.webp$/;
+const VERSIONED_TILE_RE = /^\/v\/([0-9a-f]{16,64})\/tiles\/(\d+)\/(-?\d+)\/(-?\d+)\.(jxl|webp|auto)$/;
+const VERSIONED_HM_RE = /^\/v\/([0-9a-f]{16,64})\/hm\/(-?\d+)\/(-?\d+)\.bin$/;
+const VERSIONED_BLDG_RE = /^\/v\/([0-9a-f]{16,64})\/bldg\/(-?\d+)\/(-?\d+)\.bin$/;
+const VERSIONED_BLDG_INDEX_RE = /^\/v\/([0-9a-f]{16,64})\/bldg\/index\.json$/;
+const VERSIONED_GROUND_RE = /^\/v\/([0-9a-f]{16,64})\/ground\/(-?\d+)\/(-?\d+)\.webp$/;
+const VERSIONED_OVERLAY_RE = /^\/v\/([0-9a-f]{16,64})\/data\/overlay\.json$/;
+const VERSIONED_NETWORK_RE = /^\/v\/([0-9a-f]{16,64})\/data\/network\.json$/;
 const SITE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const MANIFEST_CACHE_CONTROL = 'private, no-cache';
+const IMMUTABLE_CACHE_CONTROL = 'private, max-age=31536000, immutable';
+const NO_STORE_CACHE_CONTROL = 'private, no-store';
 
 function contentTypeFor(key: string): string {
   const lower = key.toLowerCase();
@@ -308,41 +318,105 @@ async function handleCompanySites(request: Request, env: Env, url: URL): Promise
   });
 }
 
+function normalizeEtagValue(raw: string): string {
+  return String(raw || '').trim().replace(/^W\//i, '').replace(/^"|"$/g, '');
+}
+
+function parseIfNoneMatch(raw: string | null): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  for (const part of raw.split(',')) {
+    const value = part.trim();
+    if (!value) continue;
+    out.push(value === '*' ? '*' : normalizeEtagValue(value));
+  }
+  return out;
+}
+
+function ifNoneMatchMatches(raw: string | null, etag: string): boolean {
+  const candidates = parseIfNoneMatch(raw);
+  if (candidates.length === 0) return false;
+  const normalized = normalizeEtagValue(etag);
+  return candidates.some((candidate) => candidate === '*' || candidate === normalized);
+}
+
+function singleIfNoneMatchEtag(raw: string | null): string | null {
+  const candidates = parseIfNoneMatch(raw);
+  if (candidates.length !== 1 || candidates[0] === '*') return null;
+  return candidates[0];
+}
+
+function mapDataHeaders(
+  key: string,
+  obj: { httpEtag?: string; etag?: string; httpMetadata?: { contentType?: string } },
+  cacheControl: string,
+  extraHeaders?: Record<string, string>
+): Headers {
+  const etag = obj.httpEtag || (obj.etag ? `"${obj.etag}"` : '');
+  return new Headers({
+    'Content-Type': obj.httpMetadata?.contentType || contentTypeFor(key),
+    ETag: etag,
+    'Cache-Control': cacheControl,
+    ...(extraHeaders || {}),
+  });
+}
+
 async function serveFromR2(
   request: Request,
   env: Env,
   relKey: string,
-  cacheSeconds: number,
+  cacheControl: string,
   extraHeaders?: Record<string, string>
 ): Promise<Response> {
   const prefix = (env.R2_PREFIX || '').replace(/^\/+|\/+$/g, '');
   const key = prefix ? `${prefix}/${relKey}` : relKey;
-
-  const obj = await env.MAP_BUCKET.get(key);
-  if (!obj) {
-    return new Response('Not Found', { status: 404 });
-  }
-
-  const etag = obj.httpEtag;
   const inm = request.headers.get('If-None-Match');
-  if (inm && inm === etag) {
+  const isHead = request.method === 'HEAD';
+  const notFound = () => new Response('Not Found', {
+    status: 404,
+    headers: { 'Cache-Control': NO_STORE_CACHE_CONTROL },
+  });
+  const notModified = (etag: string) => new Response(null, {
+    status: 304,
+    headers: {
+      ETag: etag,
+      'Cache-Control': cacheControl,
+      ...(extraHeaders || {}),
+    },
+  });
+
+  // HEAD avoids reading the object body from R2.
+  if (isHead && typeof env.MAP_BUCKET.head === 'function') {
+    const headObj = await env.MAP_BUCKET.head(key);
+    if (!headObj) return notFound();
+    const etag = headObj.httpEtag || (headObj.etag ? `"${headObj.etag}"` : '');
+    if (ifNoneMatchMatches(inm, etag)) return notModified(etag);
     return new Response(null, {
-      status: 304,
-      headers: {
-        ETag: etag,
-        'Cache-Control': `private, max-age=${cacheSeconds}`,
-        ...(extraHeaders || {}),
-      },
+      status: 200,
+      headers: mapDataHeaders(key, headObj, cacheControl, extraHeaders),
     });
   }
 
-  const headers = new Headers({
-    'Content-Type': obj.httpMetadata?.contentType || contentTypeFor(key),
-    ETag: etag,
-    'Cache-Control': `private, max-age=${cacheSeconds}`,
-    ...(extraHeaders || {}),
-  });
-  return new Response(obj.body, { status: 200, headers });
+  // Forward a single If-None-Match to R2's conditional GET (etagDoesNotMatch)
+  // so a matching ETag returns object metadata without transferring/reading the
+  // body. Mocks without `onlyIf` still work because the ETag is checked below.
+  const singleEtag = singleIfNoneMatchEtag(inm);
+  const obj = singleEtag
+    ? await env.MAP_BUCKET.get(key, { onlyIf: { etagDoesNotMatch: singleEtag } } as R2GetOptions)
+    : await env.MAP_BUCKET.get(key);
+  if (!obj) return notFound();
+
+  const etag = obj.httpEtag || (obj.etag ? `"${obj.etag}"` : '');
+  const hasBody = 'body' in obj;
+  if (ifNoneMatchMatches(inm, etag) || (!hasBody && singleEtag)) {
+    return notModified(etag);
+  }
+  if (!hasBody) {
+    return new Response('Upstream Error', { status: 502, headers: { 'Cache-Control': NO_STORE_CACHE_CONTROL } });
+  }
+
+  const headers = mapDataHeaders(key, obj, cacheControl, extraHeaders);
+  return new Response(isHead ? null : (obj as R2ObjectBody).body, { status: 200, headers });
 }
 
 const VEHICLE_AGE_CEILING_MS = 2000;
@@ -773,8 +847,7 @@ export default {
         }
       }
       // Method 2: R2 live.json pushed by generator/push_live_r2.mjs (never shared-cached)
-      const r2Res = await serveFromR2(request, env, 'live.json', 0, {
-        'Cache-Control': 'private, no-store',
+      const r2Res = await serveFromR2(request, env, 'live.json', NO_STORE_CACHE_CONTROL, {
         'X-Server-Time': String(Date.now()),
       });
       if (r2Res.status !== 404) return r2Res;
@@ -784,38 +857,95 @@ export default {
       });
     }
 
+    // Versioned immutable map data URLs (content-hash in path, written by sync_r2).
+    const vTile = url.pathname.match(VERSIONED_TILE_RE);
+    if (vTile) {
+      const [, version, z, tx, ty, reqExt] = vTile;
+      if (reqExt === 'auto') {
+        const accept = request.headers.get('Accept') || '';
+        const prefersJxl = accept.includes('image/jxl');
+        const primary = prefersJxl ? 'jxl' : 'webp';
+        const fallback = prefersJxl ? 'webp' : 'jxl';
+        const res = await serveFromR2(request, env, `v/${version}/tiles/${z}/${tx}/${ty}.${primary}`, IMMUTABLE_CACHE_CONTROL, {
+          Vary: 'Accept',
+        });
+        if (res.status !== 404) return res;
+        return serveFromR2(request, env, `v/${version}/tiles/${z}/${tx}/${ty}.${fallback}`, IMMUTABLE_CACHE_CONTROL, {
+          Vary: 'Accept',
+        });
+      }
+      return serveFromR2(request, env, `v/${version}/tiles/${z}/${tx}/${ty}.${reqExt}`, IMMUTABLE_CACHE_CONTROL);
+    }
+    const vHm = url.pathname.match(VERSIONED_HM_RE);
+    if (vHm) {
+      const [, version, rx, rz] = vHm;
+      return serveFromR2(request, env, `v/${version}/hm/${rx}/${rz}.bin`, IMMUTABLE_CACHE_CONTROL);
+    }
+    const vBldgIndex = url.pathname.match(VERSIONED_BLDG_INDEX_RE);
+    if (vBldgIndex) {
+      const [, version] = vBldgIndex;
+      return serveFromR2(request, env, `v/${version}/bldg/index.json`, IMMUTABLE_CACHE_CONTROL);
+    }
+    const vBldg = url.pathname.match(VERSIONED_BLDG_RE);
+    if (vBldg) {
+      const [, version, rx, rz] = vBldg;
+      return serveFromR2(request, env, `v/${version}/bldg/${rx}/${rz}.bin`, IMMUTABLE_CACHE_CONTROL);
+    }
+    const vGround = url.pathname.match(VERSIONED_GROUND_RE);
+    if (vGround) {
+      const [, version, rx, rz] = vGround;
+      return serveFromR2(request, env, `v/${version}/ground/${rx}/${rz}.webp`, IMMUTABLE_CACHE_CONTROL);
+    }
+    const vOverlay = url.pathname.match(VERSIONED_OVERLAY_RE);
+    if (vOverlay) {
+      const [, version] = vOverlay;
+      return serveFromR2(request, env, `v/${version}/data/overlay.json`, IMMUTABLE_CACHE_CONTROL);
+    }
+    const vNetwork = url.pathname.match(VERSIONED_NETWORK_RE);
+    if (vNetwork) {
+      const [, version] = vNetwork;
+      return serveFromR2(request, env, `v/${version}/data/network.json`, IMMUTABLE_CACHE_CONTROL);
+    }
+
+    if (url.pathname.startsWith('/v/')) {
+      return new Response('Not Found', { status: 404, headers: { 'Cache-Control': NO_STORE_CACHE_CONTROL } });
+    }
+
+    const legacyJsonCache = 'private, max-age=60';
+    const legacyAssetCache = `private, max-age=${tileCache}`;
+
     if (url.pathname === '/manifest.json') {
-      return serveFromR2(request, env, 'manifest.json', 60);
+      return serveFromR2(request, env, 'manifest.json', MANIFEST_CACHE_CONTROL);
     }
 
     if (url.pathname === '/data/overlay.json') {
-      return serveFromR2(request, env, 'data/overlay.json', 60);
+      return serveFromR2(request, env, 'data/overlay.json', legacyJsonCache);
     }
 
     if (url.pathname === '/data/network.json') {
-      return serveFromR2(request, env, 'data/network.json', 60);
+      return serveFromR2(request, env, 'data/network.json', legacyJsonCache);
     }
 
     if (url.pathname === '/bldg/index.json') {
-      return serveFromR2(request, env, 'bldg/index.json', 60);
+      return serveFromR2(request, env, 'bldg/index.json', legacyJsonCache);
     }
 
     const hm = url.pathname.match(HM_RE);
     if (hm) {
       const [, rx, rz] = hm;
-      return serveFromR2(request, env, `hm/${rx}/${rz}.bin`, tileCache);
+      return serveFromR2(request, env, `hm/${rx}/${rz}.bin`, legacyAssetCache);
     }
 
     const bm = url.pathname.match(BLDG_RE);
     if (bm) {
       const [, rx, rz] = bm;
-      return serveFromR2(request, env, `bldg/${rx}/${rz}.bin`, tileCache);
+      return serveFromR2(request, env, `bldg/${rx}/${rz}.bin`, legacyAssetCache);
     }
 
     const gm = url.pathname.match(GROUND_RE);
     if (gm) {
       const [, rx, rz] = gm;
-      return serveFromR2(request, env, `ground/${rx}/${rz}.webp`, tileCache);
+      return serveFromR2(request, env, `ground/${rx}/${rz}.webp`, legacyAssetCache);
     }
 
     const tm = url.pathname.match(TILE_RE);
@@ -826,15 +956,15 @@ export default {
         const prefersJxl = accept.includes('image/jxl');
         const primary = prefersJxl ? 'jxl' : 'webp';
         const fallback = prefersJxl ? 'webp' : 'jxl';
-        const res = await serveFromR2(request, env, `tiles/${z}/${tx}/${ty}.${primary}`, tileCache, {
+        const res = await serveFromR2(request, env, `tiles/${z}/${tx}/${ty}.${primary}`, legacyAssetCache, {
           Vary: 'Accept',
         });
         if (res.status !== 404) return res;
-        return serveFromR2(request, env, `tiles/${z}/${tx}/${ty}.${fallback}`, tileCache, {
+        return serveFromR2(request, env, `tiles/${z}/${tx}/${ty}.${fallback}`, legacyAssetCache, {
           Vary: 'Accept',
         });
       }
-      return serveFromR2(request, env, `tiles/${z}/${tx}/${ty}.${reqExt}`, tileCache);
+      return serveFromR2(request, env, `tiles/${z}/${tx}/${ty}.${reqExt}`, legacyAssetCache);
     }
 
     if (url.pathname === '/sdk' || url.pathname.startsWith('/sdk/')) {

@@ -28,6 +28,7 @@ Minecraft (Forge 1.20.1 / **MTR 4** / **Create** / **FTB Chunks**) ワールド�
   - 2D / 3D 両対応の縮尺バーとクリックで北上に戻るコンパス。
 - **プライベート配信（Cloudflare Workers + R2）**
   - Discord OAuth2（ギルド／ロール制限対応）、共有パスワード、または Cloudflare Access（`AUTH_MODE="none"`）に対応。
+  - Phase 8: manifest を更新確認先とし、2Dタイル・3D地形テクスチャ・標高・3D建物・overlay・network を独立した内容ハッシュでバージョン管理。バージョン付き URL は `private, max-age=31536000, immutable`、manifest は `private, no-cache`、旧データは短期 private キャッシュを維持。詳細は [docs/phase8-map-cache.md](./docs/phase8-map-cache.md)。
 - **鉄道各社向け静的サイトホスティング & 運行・配線 API SDK（`/sites/<company>/`・`/sdk/live.js`・`/data/network.json`）**
   - 同じ認証境界・同一オリジン上で各社の静的サイト（Astro / 素の HTML 等）を R2 から配信でき、共通クライアント SDK（`/sdk/live.js`）で運行状況・発車標・マップディープリンク・物理配線グラフ＆系統別走行経路（`/data/network.json`）を簡単に連動可能（詳細は [docs/company-sites-api.md](./docs/company-sites-api.md)・[docs/network-api.md](./docs/network-api.md)）。
 
@@ -106,6 +107,8 @@ npm run serve:local
    export R2_SECRET_ACCESS_KEY="your-r2-secret-key"
    npm run sync:r2
    ```
+   - `sync:r2` は内容ハッシュ版付きキー（`v/<version>/...`）と旧クライアント互換キーをアップロードし、`_manifests/<manifestVersion>.json` の後に `manifest.json` を最後にカットオーバーします。未変更データは再アップロードしません。
+   - 既定で現行＋直前1世代の versioned データを保持します（`config.json` の `r2.versionRetentionGenerations`）。旧 manifest へのロールバックは `node generator/sync_r2.mjs --rollback-to <manifestVersion>` です。詳細・容量影響・移行手順は [docs/phase8-map-cache.md](./docs/phase8-map-cache.md) を参照してください。
 5. **（任意）本番環境でリアルタイム列車・プレイヤーを有効化**
    - **方式 A（Cloudflare Tunnel・R2 書き込みゼロ・推奨）**:
      1. サーバ側で専用の軽量中継オリジンを起動（`LIVE_UPSTREAM_SECRET` は必須・未設定時は起動拒否）：
@@ -139,6 +142,8 @@ EnvironmentFile=%h/.config/rail-map/r2.env
 ExecStart=/usr/bin/env npm run generate -- --workers 4
 ExecStart=/usr/bin/env npm run sync:r2
 ```
+
+`run_pipeline.mjs` は生成物確定後に manifest の層別バージョンを最終化するため、未変更データでは `sync_r2.mjs` のアップロードは発生しません。
 
 `~/.config/systemd/user/rail-map-update.timer`:
 ```ini

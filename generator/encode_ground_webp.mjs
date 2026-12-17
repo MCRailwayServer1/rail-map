@@ -107,13 +107,12 @@ async function main() {
     await Promise.all(pool);
   }
 
-  // Mark hasGround=true and bump generatedAt only when ground textures actually changed
-  const needIndexWrite = jobs.length > 0 || pruned > 0 || idx.hasGround !== true;
+  // Mark hasGround=true without changing the buildings layer content/version.
+  // Ground textures have their own manifest layer version, so a ground-only update
+  // must not invalidate building meshes or their index.
+  const needIndexWrite = idx.hasGround !== true;
   if (needIndexWrite) {
     idx.hasGround = true;
-    if (jobs.length > 0 || pruned > 0) {
-      idx.generatedAt = new Date().toISOString();
-    }
     fs.writeFileSync(idxPath + '.tmp', JSON.stringify(idx));
     fs.renameSync(idxPath + '.tmp', idxPath);
   }

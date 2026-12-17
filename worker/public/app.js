@@ -23,7 +23,8 @@ import {
   sampleTrainOnNetworkTrack,
   validateOverlayNetworkRouteAlignment,
 } from './routing/network-track.js?v=2';
-import { RailMap3D } from './view3d.js?v=39';
+import { RailMap3D } from './view3d.js?v=40';
+import { createDataUrls } from './routing/data-urls.js?v=1';
 import {
   VEHICLE_BADGE_LABELS,
   VEHICLE_MAX_JSON_BYTES,
@@ -131,6 +132,11 @@ const tileSets = new Map();
 const tileCache = new Map();
 let tileExt = 'jxl';
 let tileVer = '1';
+let dataUrls = null;
+// Debounce new tile fetches while dragging/zooming so intermediate tiles are not requested.
+const VIEWPORT_SETTLE_MS = 100;
+let lastViewportInputPerf = -Infinity;
+let viewportSettleTimer = 0;
 
 // Unified Y-aware spatial index for Painter's Algorithm grade-separated rendering
 // Each cell stores a Float32Array of 6-tuples: [x1, z1, x2, z2, yBand, styleCode]
@@ -546,6 +552,19 @@ function scheduleTileRetry() {
   }, delay);
 }
 
+function noteViewportInteraction(now = performance.now()) {
+  lastViewportInputPerf = now;
+  if (viewportSettleTimer) clearTimeout(viewportSettleTimer);
+  viewportSettleTimer = setTimeout(() => {
+    viewportSettleTimer = 0;
+    if (!document.hidden && (!view3d || !view3d.active)) scheduleRender();
+  }, VIEWPORT_SETTLE_MS + 10);
+}
+
+function isViewportInteracting(now = performance.now()) {
+  return now - lastViewportInputPerf < VIEWPORT_SETTLE_MS;
+}
+
 function getTile(z, tx, ty) {
   const zSet = tileSets.get(z);
   if (!zSet || !zSet.has(`${tx},${ty}`)) return null;
@@ -560,14 +579,26 @@ function getTile(z, tx, ty) {
       return entry;
     }
   }
+  // During active drag/zoom, render cached tiles/parent fallback only; the settle
+  // timer triggers one render that fetches the final visible tiles only.
+  if (isViewportInteracting(now)) return null;
+
   const abort = new AbortController();
   entry = { state: 'loading', bmp: null, ts: now, retryAt: 0, abort };
   tileCache.set(key, entry);
   evictOldTiles();
 
-  fetch(`/tiles/${z}/${tx}/${ty}.${tileExt}?v=${tileVer}`, { signal: abort.signal })
+  const url = dataUrls
+    ? dataUrls.tile(z, tx, ty, tileExt)
+    : `/tiles/${z}/${tx}/${ty}.${tileExt}?v=${tileVer}`;
+  fetch(url, { signal: abort.signal })
     .then((res) => {
       if (res.status === 401) { location.href = '/auth/login'; throw new Error('Unauthorized'); }
+      if (res.status === 404) {
+        const err = new Error('HTTP 404');
+        err.status = 404;
+        throw err;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.blob();
     })
@@ -584,9 +615,16 @@ function getTile(z, tx, ty) {
       entry.ts = performance.now();
       scheduleRender();
     })
-    .catch(() => {
+    .catch((err) => {
       if (tileCache.get(key) === entry) {
         entry.abort = null;
+        if (err?.status === 404) {
+          // Missing tile: remember the negative result for this cache entry instead
+          // of retrying a 404 every 15 seconds while it stays visible.
+          entry.state = 'missing';
+          entry.retryAt = Infinity;
+          return;
+        }
         entry.state = 'err';
         entry.retryAt = performance.now() + 15_000;
         scheduleTileRetry();
@@ -950,7 +988,7 @@ function loadNetworkTracksAsync() {
   if (networkLoadPromise) return networkLoadPromise;
 
   networkLoadState = 'loading';
-  networkLoadPromise = fetch('/data/network.json')
+  networkLoadPromise = fetch(dataUrls ? dataUrls.network() : '/data/network.json')
     .then(async (res) => {
       if (res.status === 401) {
         location.href = '/auth/login';
@@ -5281,6 +5319,7 @@ canvas.addEventListener('pointermove', (e) => {
       }
       camX -= dx / scale;
       camZ -= dy / scale;
+      noteViewportInteraction();
       scheduleRender();
     } else if (pointers.size === 2) {
       const [a, b] = Array.from(pointers.values());
@@ -5291,6 +5330,7 @@ canvas.addEventListener('pointermove', (e) => {
         scale = Math.max(0.008, Math.min(8, scale * (dist / prevPinchDist)));
         camX = wx - (midX - viewW * 0.5) / scale;
         camZ = wz - (midY - viewH * 0.5) / scale;
+        noteViewportInteraction();
         scheduleRender();
       }
       prevPinchDist = dist;
@@ -5365,6 +5405,7 @@ canvas.addEventListener('wheel', (e) => {
   scale = Math.max(0.008, Math.min(8, scale * factor));
   camX = wx - (e.clientX - viewW * 0.5) / scale;
   camZ = wz - (e.clientY - viewH * 0.5) / scale;
+  noteViewportInteraction();
   updateHash();
   scheduleRender();
 }, { passive: false });
@@ -6067,13 +6108,19 @@ async function bootstrap() {
   window.addEventListener('resize', resize);
 
   // L-09: Load only manifest + overlay before first paint; load network.json asynchronously without blocking initial map!
-  const [mRes, oRes, supportsJxl] = await Promise.all([
-    fetch('/manifest.json'),
-    fetch('/data/overlay.json'),
+  // manifest is private, no-cache (revalidated with ETag); it is also the update
+  // check point that supplies immutable versioned URLs for all map data layers.
+  const mRes = await fetch('/manifest.json', { cache: 'no-cache' });
+  if (mRes.status === 401) { location.href = '/auth/login'; return; }
+  if (!mRes.ok) throw new Error(`manifest HTTP ${mRes.status}`);
+  manifest = await mRes.json();
+  dataUrls = createDataUrls(manifest);
+  const [oRes, supportsJxl] = await Promise.all([
+    fetch(dataUrls.overlay()),
     detectJxlSupport(),
   ]);
-  if (mRes.status === 401 || oRes.status === 401) { location.href = '/auth/login'; return; }
-  manifest = await mRes.json();
+  if (oRes.status === 401) { location.href = '/auth/login'; return; }
+  if (!oRes.ok) throw new Error(`overlay HTTP ${oRes.status}`);
   overlay = await oRes.json();
 
   const availableExts = Array.isArray(manifest.availableExts) && manifest.availableExts.length
@@ -6084,7 +6131,7 @@ async function bootstrap() {
   } else {
     tileExt = manifest.primaryExt || availableExts[0] || 'jxl';
   }
-  tileVer = String(Date.parse(manifest.generatedAt || '') || Date.now());
+  tileVer = dataUrls.legacyVer;
   const badgeFmt = tileExt === 'webp' ? 'WebP' : tileExt.toUpperCase();
   const badgeText = `${badgeFmt} q${manifest.quality}`;
   fmtBadge.textContent = badgeText;
