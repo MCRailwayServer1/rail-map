@@ -93,6 +93,7 @@ test('all JS modules pass real Node syntax checks', () => {
     'worker/public/routing/vehicle-sync.js',
     'worker/public/routing/transit.js',
     'worker/public/routing/data-urls.js',
+    'worker/public/routing/data-update.js',
     'worker/public/sdk/live.js',
     'generator/bench_cache.mjs',
     'generator/bench_vehicles.mjs',

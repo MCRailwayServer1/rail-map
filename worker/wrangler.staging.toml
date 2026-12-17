@@ -17,7 +17,8 @@ run_worker_first = true
 
 [[r2_buckets]]
 binding = "MAP_BUCKET"
-bucket_name = "rail-map-tiles"
+# Phase 8 staging verification uses the dedicated test bucket (never production R2).
+bucket_name = "rail-map-phase8-test"
 
 [vars]
 AUTH_MODE = "password"

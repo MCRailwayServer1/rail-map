@@ -25,6 +25,7 @@ import {
 } from './routing/network-track.js?v=2';
 import { RailMap3D } from './view3d.js?v=40';
 import { createDataUrls } from './routing/data-urls.js?v=1';
+import { createManifestUpdateChecker } from './routing/data-update.js?v=1';
 import {
   VEHICLE_BADGE_LABELS,
   VEHICLE_MAX_JSON_BYTES,
@@ -65,6 +66,9 @@ const fmtBadge = document.getElementById('fmt-badge');
 const searchInput = document.getElementById('station-search');
 const searchResults = document.getElementById('search-results');
 const toastEl = document.getElementById('toast');
+const updateBannerEl = document.getElementById('update-banner');
+const updateBannerTextEl = document.getElementById('update-banner-text');
+const btnUpdateReload = document.getElementById('btn-update-reload');
 const followBannerEl = document.getElementById('follow-banner');
 const followBannerInfoBtn = document.getElementById('follow-banner-info');
 const followBannerTextEl = document.getElementById('follow-banner-text');
@@ -133,6 +137,7 @@ const tileCache = new Map();
 let tileExt = 'jxl';
 let tileVer = '1';
 let dataUrls = null;
+let manifestUpdateChecker = null;
 // Debounce new tile fetches while dragging/zooming so intermediate tiles are not requested.
 const VIEWPORT_SETTLE_MS = 100;
 let lastViewportInputPerf = -Infinity;
@@ -574,6 +579,35 @@ function isViewportInteracting(now = performance.now()) {
   return now - lastViewportInputPerf < VIEWPORT_SETTLE_MS;
 }
 
+function showUpdateBanner() {
+  if (!updateBannerEl) return;
+  updateBannerTextEl.textContent = '新しいバージョンの地図データが公開されました。ページを更新してください。';
+  updateBannerEl.classList.remove('hidden');
+}
+
+function fetchManifestForCheck() {
+  return fetch('/manifest.json', { cache: 'no-cache' }).then(async (res) => {
+    if (res.status === 401) {
+      location.href = '/auth/login';
+      throw new Error('Unauthorized');
+    }
+    if (!res.ok) throw new Error(`manifest HTTP ${res.status}`);
+    return await res.json();
+  });
+}
+
+function reportVersionedDataNotFound(url) {
+  if (!manifestUpdateChecker) return Promise.resolve('legacy_missing');
+  return manifestUpdateChecker.reportVersionedNotFound(url).catch(() => 'check_failed');
+}
+
+if (btnUpdateReload) {
+  btnUpdateReload.addEventListener('click', () => {
+    btnUpdateReload.disabled = true;
+    location.reload();
+  });
+}
+
 function getTile(z, tx, ty) {
   const zSet = tileSets.get(z);
   if (!zSet || !zSet.has(`${tx},${ty}`)) return null;
@@ -629,9 +663,16 @@ function getTile(z, tx, ty) {
         entry.abort = null;
         if (err?.status === 404) {
           // Missing tile: remember the negative result for this cache entry instead
-          // of retrying a 404 every 15 seconds while it stays visible.
+          // of retrying a 404 every 15 seconds while it stays visible. For versioned
+          // URLs, re-check manifest once to distinguish old-generation pruning from a
+          // normally missing object and prompt a manual page update.
           entry.state = 'missing';
           entry.retryAt = Infinity;
+          if (dataUrls?.hasVersioning) {
+            reportVersionedDataNotFound(url).then((kind) => {
+              if (kind === 'stale' && tileCache.get(key) === entry) entry.state = 'stale';
+            });
+          }
           return;
         }
         entry.state = 'err';
@@ -5469,6 +5510,9 @@ function ensureView3d() {
         updateCompass(yaw, true);
         updateScaleBar(pxPerBlock, true);
       },
+      onVersionedDataNotFound: (url) => {
+        reportVersionedDataNotFound(url);
+      },
       onClickStation: (st) => {
         if (mapPickTarget) {
           applyMapPickStation(st);
@@ -6120,11 +6164,13 @@ async function bootstrap() {
   // L-09: Load only manifest + overlay before first paint; load network.json asynchronously without blocking initial map!
   // manifest is private, no-cache (revalidated with ETag); it is also the update
   // check point that supplies immutable versioned URLs for all map data layers.
-  const mRes = await fetch('/manifest.json', { cache: 'no-cache' });
-  if (mRes.status === 401) { location.href = '/auth/login'; return; }
-  if (!mRes.ok) throw new Error(`manifest HTTP ${mRes.status}`);
-  manifest = await mRes.json();
+  manifest = await fetchManifestForCheck();
   dataUrls = createDataUrls(manifest);
+  manifestUpdateChecker = createManifestUpdateChecker({
+    getCurrentManifest: () => manifest,
+    fetchManifest: fetchManifestForCheck,
+    onUpdateAvailable: () => showUpdateBanner(),
+  });
   const [oRes, supportsJxl] = await Promise.all([
     fetch(dataUrls.overlay()),
     detectJxlSupport(),

@@ -190,7 +190,7 @@ npm run sync:r2                  # 要 R2_* 認証情報
 
 - `npm run typecheck`（Worker TypeScript）: PASS
 - `python3 -m py_compile generator/render_regions.py generator/extract_overlay.py generator/extract_network.py generator/build_buildings.py generator/build_ground_tex.py`: PASS
-- `npm test`: **149 tests / 149 pass**（Phase 8 追加 7 テスト含む）
+- `npm test`: **150 tests / 150 pass**（Phase 8 追加 8 テスト含む）
   - 追加: `test/phase8-cache.test.mjs`
     - 層別コンテンツハッシュ独立性・未変更 manifest 不変・CLI finalizer
     - 同期 plan の versioned/legacy/archive キーと manifestVersion 改ざん拒否
@@ -286,7 +286,9 @@ npm run sync:r2                  # 要 R2_* 認証情報
 - 3D パン中のリクエストは 2→0、最終的に必要な 2 件は settle 後に取得。SwiftShader の 3D は fps 中央値同等（39.05→39.52）・50ms 超フレーム数同等。**追加検証中に、低速な SwiftShader では pointermove 間隔が 100ms を超え、settle タイマーがドラッグ中に発火してしまう問題を発見**したため、ポインタキャプチャ中はタイマー発火させず pointerup で単一 settle を予約するよう修正し（2D/3D 両方）、上記 3 回反復で操作中リクエスト 0 を確認しました。
 - 操作後の最終タイル完了までの時間はローカル 2D で中央値 214ms（100ms settle + 読み込み/デコード）。操作不能・長時間ブランク・console error はありません。物理 GPU 実機での体感確認は未実施です。
 
-### 8.5 実 Cloudflare 検証に必要な試験用 R2 データの配置方法・容量・撤去方法（提案・未実施）
+### 8.5 実 Cloudflare 検証に必要な試験用 R2 データの配置方法・容量・撤去方法（提案）
+
+> 実 Cloudflare staging 検証は 2026-12-17 に実施済み。実際の結果は 9 章を参照してください。
 
 現行 staging Worker `rail-map-staging` は本番と同じ `rail-map-tiles` バケットを参照します（`worker/wrangler.staging.toml`）。本番 R2 を書き換えずに実 Cloudflare 検証するため、**いずれも別途承認後**に以下のどちらかを選択します。
 
@@ -354,3 +356,122 @@ EOF
 - 実 Cloudflare staging / 本番 R2 での versioned 配信・条件付き GET・analytics・課金メトリクス（8.5 の承認後実施）
 - 物理 GPU 実機での 2D/3D 操作感、長時間（2 時間超）の実時間 cache 期限切れ、複数利用者・高負荷
 - 共用 OS ブラウザプロファイルを直接使う利用者間のキャッシュ分離（`Clear-Site-Data` はログアウト・401 で有効だが、ブラウザプロファイル自体の共用は運用で分離が必要）
+
+
+## 9. Cloudflare staging 実検証（2026-12-17・承認済み範囲）
+
+### 9.1 実施環境・境界
+
+| 項目 | 設定・結果 |
+|---|---|
+| 試験 R2 バケット | **新規作成** `rail-map-phase8-test`（APAC / Standard）。本番 `rail-map-tiles`・`rail-map-sites` は未変更 |
+| Worker | 既存 `rail-map-staging` を更新。Phase 8 最終コード/アセットへデプロイ（コード version `3add168a-f782-4602-9732-4212c5786216`、その後一時秘密削除で version `e6957cbb-383e-4736-97ae-49e0ecdb6a2a`） |
+| 認証・vars | 既存 staging password 認証を維持。`MAP_PASSWORD` / `SESSION_SECRET` / `LIVE_UPSTREAM_SECRET` の 3 secret のみ（一時アップロード用 secret は削除済み）。`DEFAULT_TRAIN_MODE=hybrid`、`SESSION_TTL_SECONDS=3600`、`TILE_CACHE_SECONDS=3600`、Named Tunnel の live/vehicles/stream URL を維持 |
+| Node origin / Tunnel | 既存 staging origin `127.0.0.1:8790` / Named Tunnel `railmap-sse-staging.liquidcatmofu.dev` を変更なしで利用 |
+| データ | フル `dist/`（4,280 versioned + 4,280 legacy + archive + manifest）。保持世代は現行＋直前1世代 |
+| 本番環境 | 本番 Worker `rail-map`・本番 R2・DNS・Tunnel・Minecraft/MOD/mcww・Node 本番 origin は変更なし |
+| 一時ハーネス | Cloudflare 内部 R2 API のレート制限（約4 ops/s）を避けるため、検証中のみ staging Worker に secret 保護の `/__phase8_test/*` アップロード経路を一時デプロイし、検証後にコード・secret を除去。本番コード/本リポジトリには含まれません |
+
+### 9.2 事前確認（契約・使用量）
+
+- 契約: `Teams Free Base`（price 0）、既存 `R2 Paid`（price 0）。有料プラン変更なし。
+- 検証前: `rail-map-tiles` 4,281 objects / 115,147,116 bytes、`rail-map-sites` 74 objects / 27,528,327 bytes。
+- Workers 24h（08:29 UTC）: 本番 4,848 / staging 3,625 / staging-estimate 19 requests。新規バケット作成前の時点で Free 枠（100,000/day）に十分な余裕（約8.5%）。
+- `rail-map-phase8-test` を空の状態で作成後、初回同期から実測を開始。
+
+### 9.3 実 R2 公開・更新・失敗復旧・世代管理・ロールバック結果
+
+実 R2 バケット上の同期結果（`syncMapDataToR2` / `rollbackManifestInR2` を実際の R2 binding 経由で実行）:
+
+| 段階 | 操作 | versioned upload | legacy upload | archive/manifest | prune | 結果・検証 |
+|---|---|---:|---:|---:|---:|---|
+| m1 初回同期 | フル `dist/` | 4,280 | 4,280 | 1 / 1 | 0 | 8,562 PUT / 230,294,962 bytes / 82.5s。manifest を最後に公開 |
+| m1 再同期 | 内容変更なし | 0 | 0 | 0 / 0 | 0 | 0 PUT・0 delete、manifest のバージョン/bytes 不変 |
+| m2 | 路線情報のみ更新（overlay+network） | 2 | 2 | 1 / 1 | 0 | 他4層（tiles/terrain/elevation/buildings）の version 不変。旧 m1 overlay versioned は内容・ハッシュ不変で保持 |
+| m3 | 地図タイルのみ更新（z0 tile 1件差替え） | 2,402 | 1 | 1 / 1 | 3 | 他5層の version 不変。legacy tile と versioned tile の hash 一致。旧 m1 overlay は prune |
+| m4 失敗注入 | 路線情報更新の overlay versioned PUT を注入失敗 | — | — | — | — | **manifest は m3 のまま**（前後で `860f926...` 不変）、state meta も m3 のまま。再試行で残りを完了 |
+| m4 再試行 | 同更新を再実行 | 1 | 2 | 1 / 1 | 2,403 | manifest m4 `6c53d44...` に更新。旧 m1/m2 の archive は prune、旧 m1 tile/overlay URL は 404 `private, no-store` |
+| m3 ロールバック | `--rollback-to m3` | — | restored 2 / skipped 4,278 | — | 0 | 対象 versioned 全件検証後、legacy overlay/network を m3 内容へ復元して manifest を m3 `860f926...` に切替。legacy/versioned hash 一致（overlay/network/tile）、cache-control も legacy 短期 / versioned immutable を維持 |
+| m4 ロールフォワード | ローカル m4 を再同期 | 0 | 2 | 0 / 1 | 0 | m4 `6c53d44...` に復帰。legacy overlay/tile hash が m4 versioned と一致 |
+| m5（ブラウザ検証中） | overlay のみ部分更新 | 1 | 1 | 1 / 1 | 3 | 変更層のみ。ブラウザ再読み込みは manifest+overlay の2リクエストのみ |
+| m6 / m7（ブラウザ検証中） | buildings のみ更新を2回（旧 m4 buildings を削除させる） | 541 / 541 | 1 / 1 | 1 / 1 | 2 / 542 | m4 の buildings version が prune され、旧世代 404 検出・更新案内・手動更新復旧を実ブラウザで確認 |
+| 最終状態 | m7 `1de5806...` | 現行 versioned + 直前 buildings 世代 | legacy 互換キー | archive 2 + manifest | — | 実際の一覧: **9,104 objects / 239,953,142 bytes** |
+
+- 同じバージョン付き URL は更新前後で同一内容を返すこと、新バージョンは別 versioned キーにのみ書き込まれること、manifest が常に最後に切り替わることを実 R2 で確認。
+- 旧世代削除後の URL は `404` + `Cache-Control: private, no-store`。保持期間（現行＋直前1世代）内の前世代は 200 で保持される。
+- 注: Cloudflare の `GET /accounts/{id}/r2/buckets/rail-map-phase8-test/usage` は検証終了時点で objectCount=0 を返す状態だったが、実際の R2 object list API / `wrangler r2 bucket info` の一覧では 9,104 objects / 239,953,142 bytes が存在し、Worker からの読み出しも成功。Usage summary の集計遅延/不整合として一覧 API の実測値を採用しました。
+
+### 9.4 実 Cloudflare 実ブラウザ検証（headless Chromium 156・DevTools cache 有効）
+
+実 staging URL `https://rail-map-staging.liquidcatmofu.workers.dev` にログインし、`Network.setCacheDisabled=false`（Disable cache 無効）の実ブラウザで計測。転送バイトは Cloudflare の実際の圧縮後ネットワーク転送量（CDP encodedDataLength）。比較は同一ローカル実ブラウザ検証（8.3/8.4）および旧実装挙動に対して行っています。
+
+| シナリオ | 実 HTTP network Req | 200 / 304 / 404 (実測) | Cache hit (mem/disk) | 転送bytes | 備考 |
+|---|---:|---:|---:|---:|---|
+| 1 初回表示（キャッシュなし） | 14 | 14 / 0 / 0 | 0 / 0 | 1,190,660 | 1.19MB（Cloudflare Brotli 後）。ready 1,076ms |
+| 2 新地域へ移動 | 14 | 14 / 0 / 0 | 0 / 0 | 349,225 | 新規タイルのみ |
+| 3 閲覧済み地域へ復帰 | 0 | 0 / 0 / 0 | 0 / 0 | 0 | JS/HTTP キャッシュヒット |
+| 4 高速ズーム（12連続wheel） | 操作中 0 / 合計 6 | 6 / 0 / 0 | 0 / 0 | 約65KB | 操作中リクエスト0、settle後6。58.99fps、p95 16.8ms、long>50ms 0 |
+| 4b 高速2Dドラッグ（別途未訪問地域） | 操作中 0 / 合計 14 | 14 / 0 / 0 | 0 / 0 | — | 操作中0、settle〜tile完了262ms、60fps（median16.7 / p95 16.8ms）、最終canvas非空白 |
+| 5 2D/3D切替 | 25（15件完了時点） | 15 / 0 / 0 | 0 / 1 | 162,421 | 3D terrain/bldg読み込み。glError 0、contextLost false、screenshot std 30.05 |
+| 5b 3D→2D復帰 | 0 | 0 / 0 / 0 | 0 / 0 | 0 | cache再利用 |
+| 6 通常再読み込み | 1 | manifest revalidationのみ | 0 / 8 | 466 | manifest のみ再検証（直接HTTPで304確認）。他キャッシュデータへの304 0件 |
+| 7 ブラウザ再起動後再訪問 | 1 | manifest revalidationのみ | 0 / 13 | 471 | 永続プロファイルのディスクキャッシュから復元、manifestのみ再確認 |
+| 8 overlay 部分更新後の再読み込み | 2 | manifest+overlay 200 / 0 / 0 | 0 / 12 | 410,472 | 変更なしの tiles/network/bldg等はdisk hit。旧実装相当の全タイル再取得なし |
+| 旧世代削除後の旧タブ復旧 | 旧 bldg index 1件404 + manifest再確認1件 | 期待どおり | — | — | 下記 9.5 |
+
+- 性能・メモリ（実 Cloudflare / SwiftShader 1440×900）: 2D idle **60.0fps**（median16.7 / p95 16.7ms）、JS heap **12.66MB**（3.3.2後 13.62MB）。3D idle screenshot 746,970B / mean40.5 / std30.05、glError 0。3D Shift+ドラッグ中 39.07fps（median16.7 / p95 83.4ms）。初回表示 ready 1,076ms。
+- ローカル事前検証（8.3）の 65秒後/2時間相当と合わせ、**変更されていないキャッシュ済み地図データへの304は0件**（通常再読み込み・再起動後はいずれも manifest の条件付き再検証1回のみ、直接HTTP検証では manifest 304 / versioned tile 304 / HEAD 200 body 0 bytes）。
+- 直接HTTP追加確認: versioned URL は `private, max-age=31536000, immutable`、manifest は `private, no-cache`、旧/未知 version は `404 private, no-store`、未認証 versioned は `401 no-store` + `Clear-Site-Data: "cache"`、`HEAD /manifest.json` と `HEAD /v/.../bldg/index.json` は 200 body0。`app.js?v=48` に 404 更新案内ロジックが含まれる。
+
+### 9.5 旧世代削除後の画面復旧（実 Cloudflare・実ブラウザ）
+
+m4 manifest を保持した旧タブを開いたまま m5〜m7 を公開し、m4 の buildings version を prune させました。
+
+- 旧タブが 3D を開いた際、prune 済み `buildings` index が **404** を返した。
+- フロントは通常のタイル不存在と区別するため `/manifest.json` を **1回だけ**再確認。新 manifest m7 を検出し、`#update-banner`（「新しいバージョンの地図データが公開されました。ページを更新してください。」）を表示。
+- 追加待機後も manifest 再確認は **1件のまま**、`window` のロードマーカーと URL は不変で**自動再読み込みなし**（ループなし）。
+- ユーザーが「更新」ボタンを押した場合のみ手動リロードし、m7 読み込み・バナー非表示・準備完了を確認。
+- 通常の不存在オブジェクト（manifest 不変）は cooldown 内の単一 manifest 確認で `current_missing` となり、更新バナーを出さないことを自動テストで確認。
+
+### 9.6 認証・ログアウト・セッション失効（実 Cloudflare）
+
+- 未認証 `/manifest.json`・versioned `/v/...` は 401 `Cache-Control: no-store` + `Clear-Site-Data: "cache"`。
+- 実ブラウザでログアウト後、直前にキャッシュしていた versioned タイルを取得すると **401**（ログアウト応答の `Clear-Site-Data: "cache"` により HTTP キャッシュ消去）。ログイン画面へ遷移。
+- 4秒期限の署名トークンでセッション失効を再現: 失効後の manifest 再検証は401、キャッシュ済みタイル取得も **401**、再読み込みでログイン画面へリダイレクト。
+- 長期 private キャッシュ残存リスク: ブラウザプロファイルを共用する同一 OS ユーザー間では、ログアウト・401 時の `Clear-Site-Data` が効かないブラウザや、ブラウザプロファイル自体を直接操作できる場合にキャッシュが残る可能性があります。共用端末ではプロファイル分離・ログアウト後のブラウザデータ消去を運用で徹底し、サーバー側認証・session TTL は維持します（本検証で新たな認証バイパスはありません）。
+- R2 条件付き GET / HEAD: 直接HTTPで manifest 304 / versioned tile 304 / HEAD body0 を確認。Cloudflare 側でも getObject 数と 304 再検証の削減を analytics で確認（9.7）。
+
+### 9.7 既存機能回帰（実 Cloudflare）
+
+- **Hybrid+SSE**: `?hybridDiag=1` で `trainMode=hybrid`, `transport.mode=sse`, `sseConnects=1`, `sseOpenCount=1`, `sseEvents=4`, `sseErrors=0`、通常時 API は `/api/stream` 1本のみ（`/api/live`・`/api/vehicles` なし）。
+- **15秒 HTTP fallback**: ブラウザで `/api/stream` を中断すると `transport.mode=fallback`、`sseErrors=2`、`/api/live` 1回・`/api/vehicles` 1回の fallback 取得を確認（既存の15秒周期仕様・位置推定ロジックは未変更）。
+- **Estimate**: `?trainMode=estimate` で `/api/live` のみ。**Measured**: `?trainMode=measured` で `/api/live` + `/api/vehicles`。
+- 検証時の staging origin は `state=stopped` / `reason=runtime_stopped`（Minecraft 稼働停止状態、`/api/stream-stats` で確認）だったため、live バッジは `○ 取得停止`、`/api/live` は `ok:false`、`/api/vehicles` は `503 VEHICLES_VISIBILITY_UNAVAILABLE` でした。これは既存 upstream 稼働状態によるもので、Phase 8 の転送・表示ロジック変更による回帰ではありません（SSE接続・fallback・各モードのリクエスト経路は正常）。
+- **SDK**: `/sdk/v1/live.js` 200、`private, no-cache`、35,395 bytes、`x-railmap-sdk-major: 1`、`summarizeRoutes` 含む。**favicon**: `/favicon.svg`・`/favicon.ico` 200、`public, max-age=86400`。**地図 UI**: `app.js?v=48` 読み込み、エラーは旧世代404と upstream 503 の想定内のみ、pageerror 0。
+- **自動テスト**: `npm run typecheck` PASS、Python 構文チェック PASS、`npm test` **150 / 150 pass**（404 更新復旧の単体テストを含む）。位置推定・通信仕様・mtr-utilities は未変更。
+
+### 9.8 Cloudflare 使用量（検証前後・Free 枠）
+
+- 検証開始前（08:29 UTC）→ 検証後（09:00 UTC 頃）:
+  - 本番 Worker `rail-map`: 24h 4,848 → 4,742（通常変動、エージェントは本番未変更）。本番 R2 2バケットのオブジェクト数・容量は不変（`rail-map-tiles` 4,281 / 115,147,116 bytes、`rail-map-sites` 74 / 27,528,327 bytes）。
+  - staging Worker `rail-map-staging`: 24h requests 3,625 → 15,621（検証中のデータ同期・一時アップロードハーネス・ブラウザ検証を含む。24h 合計でも 100,000/day の約15.6%、Free 枠内。ローリング24h窓のため既存通常トラフィック分が含まれる）。errors 2 → 2（増加0）。CPU P50 883µs → 438µs、P90 1,834µs → 967µs。
+  - staging 推定補助 Worker: 低頻度利用のみで本検証による増加なし。
+  - **R2 試験バケット**（直接 object list 実測）: 0 → **9,104 objects / 239,953,142 bytes**（現行 versioned 4,821 objects 125,011,207 bytes（うち直前 buildings 世代 541 objects 10,091,823 bytesを含む）+ legacy 4,280 objects 115,147,116 bytes + archive 2 + manifest 1）。R2 操作（検証期間中の GraphQL 集計、テストバケット）: PutObject **14,382**（responseObjectSize 合計 420,644,211 bytes）、DeleteObjects 31、DeleteObject 4、GetObject **256回 / 46,682,715 bytes**、HeadObject 4、HeadBucket 9、ListObjects 116、PutBucket 1、ReportUsageSummary 3。既存の R2 バケット操作は本検証で増加なし。
+  - 参考: 初回同期は 8,562 PutObject / 230MB。更新は overlay のみ 4 PUT、tiles 更新 2,405 PUT（96MB）、buildings 更新 541 PUT（10MB）と変更層に比例。Cloudflare の `r2/buckets/.../usage` 集計は検証終了時点で新バケットを 0 と返す遅延/不整合があったため、object list API 実測を採用しました。
+- 有料プラン変更・新規 Workers/R2 以外のリソース作成・本番変更はありません。試験バケットと staging 環境は承認境界に従い**撤去せず維持**しています。
+
+### 9.9 本番移行・ロールバック確定手順（承認後）
+
+1. 本番反映前に運用者承認: 本ドキュメントと staging 実測（3add168a/e6957cbb、テストバケット 9,104 objects/240MB）を提示。
+2. 本番 Worker `rail-map` の更新承認後、新 Worker（versioned + legacy 両対応、404 更新案内含む）をデプロイ。既存 Discord auth / guild / role / secrets / custom domain / R2 bindings は変更しない。先に staging で最終確認した同一コード/アセットを使用。
+3. 本番 R2 (`rail-map-tiles`) への初回 Phase 8 sync は別途承認後に実施（既存 `r2.env` の地図用トークンを使用）。初回は versioned 4,280 + legacy 4,280 + archive/manifest を書くため約230MB増・約8.6k Put。既存 R2 は既に4,281 objects/115MBで、合算約345MB以内（Free/既存R2枠内、有料プラン変更なし）。既存 production `rail-map-tiles` は本検証中どおり未変更。sync は manifest を最後に公開し、未変更再実行は0 upload。
+4. 定期更新（systemd timer）は既存 `npm run generate` → `npm run sync:r2` のまま。更新は変更層のみ versioned 追加＋legacy 更新＋manifest cutover、旧世代は `versionRetentionGenerations=1` で prune。
+5. 本番検証: Cloudflare analytics で staging と同様に manifest 以外の304が原則0、Worker/R2 reads 削減、404 旧世代→更新バナー、ログアウト/401 Clear-Site-Data、Hybrid/SSE/fallback/Estimate/Measured を確認。
+6. ロールバック: Worker は `wrangler deployments` で旧 version に戻す（旧コードは legacy キーを読む。切り戻し中も legacy キーは現行内容）。データは `node generator/sync_r2.mjs --rollback-to <前回 manifestVersion>`（archive/versioned 全件検証 + legacy キー復元 + manifest 切替）。保持期間外はロールバック不可のため即時復旧は再生成/sync。本番 R2 データは削除しない。
+7. 本番安定後に staging Worker/試験バケットの撤去は別承認。今回の承認範囲では撤去しません。
+
+### 9.10 staging 確認 URL
+
+- URL: `https://rail-map-staging.liquidcatmofu.workers.dev`（既存 staging パスワード認証。認証情報はリポジトリ/ドキュメントに記載しない）
+- 現在の manifest: m7 `1de58065556407fb6d8e3f786efede96`（versioned/legacy 両方稼働、current + previous buildings 世代を保持）
+- 注意: 検証時点で staging origin の Minecraft は `stopped` のため、リアルタイム列車は取得停止表示になります。地図キャッシュ・更新案内・認証・SSE接続/fallback は確認可能です。

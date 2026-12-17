@@ -1743,3 +1743,24 @@ html, body {
     height: 38px;
   }
 }
+
+.update-banner {
+  position: fixed;
+  left: 50%;
+  bottom: 58px;
+  transform: translateX(-50%);
+  max-width: min(92vw, 560px);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  background: rgba(13, 17, 23, 0.96);
+  color: #e6edf3;
+  font-size: 12.5px;
+  line-height: 1.45;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  z-index: 70;
+}
+.update-banner.hidden { display: none; }

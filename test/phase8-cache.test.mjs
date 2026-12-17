@@ -28,6 +28,11 @@ import {
 import { signSession } from '../worker/src/auth.ts';
 import workerHandler from '../worker/src/index.ts';
 import { createDataUrls, resolveDataVersions } from '../worker/public/routing/data-urls.js';
+import {
+  createManifestUpdateChecker,
+  isManifestNewer,
+  parseVersionedDataUrl,
+} from '../worker/public/routing/data-update.js';
 import { RailMap3D } from '../worker/public/view3d.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -831,4 +836,100 @@ test('Phase 8 rollback consistency: legacy compatibility keys restored, partial 
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+
+test('Phase 8 versioned 404 recovery: distinguish old generation pruning, single-flight manifest check, cooldown, update prompt without auto reload', async () => {
+  assert.deepEqual(parseVersionedDataUrl('/v/' + 'a'.repeat(32) + '/tiles/0/1/2.jxl'), {
+    version: 'a'.repeat(32),
+    rel: 'tiles/0/1/2.jxl',
+    layer: 'tiles',
+    pathname: '/v/' + 'a'.repeat(32) + '/tiles/0/1/2.jxl',
+  });
+  assert.equal(parseVersionedDataUrl('/tiles/0/1/2.jxl?v=1'), null);
+  assert.equal(parseVersionedDataUrl('/v/not-a-version/tiles/0/1/2.jxl'), null);
+
+  const current = {
+    manifestSchema: 2,
+    manifestVersion: '1'.repeat(32),
+    versions: { tiles: 'a'.repeat(32), overlay: 'b'.repeat(32), network: 'c'.repeat(32) },
+  };
+  const newer = {
+    manifestSchema: 2,
+    manifestVersion: '2'.repeat(32),
+    versions: { tiles: 'd'.repeat(32), overlay: 'b'.repeat(32), network: 'c'.repeat(32) },
+  };
+  assert.equal(isManifestNewer(newer, current), true);
+  assert.equal(isManifestNewer(current, current), false);
+  assert.equal(isManifestNewer({ versions: { tiles: 'e'.repeat(32) } }, current), true);
+  assert.equal(isManifestNewer({ manifestSchema: 1 }, current), false);
+
+  // Old generation deleted: concurrent 404s trigger one manifest fetch and one prompt; no reload.
+  let fetches = 0;
+  let prompts = 0;
+  const checker = createManifestUpdateChecker({
+    getCurrentManifest: () => current,
+    fetchManifest: async () => { fetches++; await new Promise((r) => setTimeout(r, 10)); return newer; },
+    onUpdateAvailable: () => { prompts++; },
+    cooldownMs: 10_000,
+  });
+  const url = `/v/${'a'.repeat(32)}/tiles/0/0/0.jxl`;
+  const results = await Promise.all([
+    checker.reportVersionedNotFound(url),
+    checker.reportVersionedNotFound(`/v/${'a'.repeat(32)}/hm/0/0.bin`),
+    checker.reportVersionedNotFound(url),
+  ]);
+  assert.deepEqual(results, ['stale', 'stale', 'stale']);
+  assert.equal(fetches, 1, 'manifest re-check is deduplicated per concurrent 404 burst');
+  assert.equal(prompts, 1, 'update prompt is shown only once');
+  assert.equal(checker.isUpdateAvailable(), true);
+  assert.equal(await checker.reportVersionedNotFound(url), 'stale');
+  assert.equal(fetches, 1, 'later 404s reuse known updateAvailable without refetching');
+  assert.equal(prompts, 1, 'no repeated prompt / reload loop');
+
+  // Normal missing object with unchanged manifest: no prompt, cooldown suppresses duplicate fetch.
+  let now = 1000;
+  let sameFetches = 0;
+  let samePrompts = 0;
+  const sameChecker = createManifestUpdateChecker({
+    getCurrentManifest: () => current,
+    fetchManifest: async () => { sameFetches++; return structuredClone(current); },
+    onUpdateAvailable: () => { samePrompts++; },
+    now: () => now,
+    cooldownMs: 10_000,
+  });
+  const sameResults = [];
+  sameResults.push(await sameChecker.reportVersionedNotFound(url));
+  sameResults.push(await sameChecker.reportVersionedNotFound(url));
+  sameResults.push(await sameChecker.reportVersionedNotFound(url));
+  assert.deepEqual(sameResults, ['current_missing', 'current_missing', 'current_missing']);
+  assert.equal(sameFetches, 1, 'manifest is not repeatedly fetched for normal missing objects');
+  assert.equal(samePrompts, 0, 'normal missing object does not show the old-generation update prompt');
+  now += 10_001;
+  assert.equal(await sameChecker.reportVersionedNotFound(url), 'current_missing');
+  assert.equal(sameFetches, 2, 'a check is allowed again after cooldown');
+  // Legacy unversioned URL never triggers manifest re-check.
+  const beforeLegacy = sameFetches;
+  assert.equal(await sameChecker.reportVersionedNotFound('/tiles/0/0/0.jxl?v=1'), 'legacy_missing');
+  assert.equal(sameFetches, beforeLegacy);
+
+  // UI wiring: persistent banner with manual reload button, no automatic reload in 404 handler.
+  const index = fs.readFileSync(path.join(ROOT, 'worker/public/index.html'), 'utf8');
+  const app = fs.readFileSync(path.join(ROOT, 'worker/public/app.js'), 'utf8');
+  const view3d = fs.readFileSync(path.join(ROOT, 'worker/public/view3d.js'), 'utf8');
+  const css = fs.readFileSync(path.join(ROOT, 'worker/public/style.css'), 'utf8');
+  assert.ok(index.includes('id="update-banner"'));
+  assert.ok(index.includes('id="btn-update-reload"'));
+  assert.ok(index.includes('src="/app.js?v=48"'));
+  assert.ok(css.includes('.update-banner'));
+  assert.ok(app.includes('createManifestUpdateChecker'));
+  assert.ok(app.includes('reportVersionedDataNotFound(url)'));
+  assert.ok(app.includes('entry.state = \'stale\''));
+  assert.ok(app.includes("btnUpdateReload.addEventListener('click'"));
+  assert.ok(view3d.includes('onVersionedDataNotFound'));
+  assert.ok(view3d.includes('_notifyVersionedDataNotFound'));
+  const handlerStart = app.indexOf('function reportVersionedDataNotFound');
+  const handlerEnd = app.indexOf('if (btnUpdateReload)', handlerStart);
+  const handlerBody = app.slice(handlerStart, handlerEnd);
+  assert.ok(!handlerBody.includes('location.reload'), '404 handling must not auto-reload the page');
 });

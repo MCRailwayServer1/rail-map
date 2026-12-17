@@ -629,9 +629,14 @@ export class RailMap3D {
       fetch(tileUrl, { signal: abort.signal })
         .then((r) => {
           if (r.status === 404) {
+            this._notifyVersionedDataNotFound(tileUrl);
             if (useGroundTex) {
               return fetch(tileFallbackUrl, { signal: abort.signal }).then((r2) => {
-                if (r2.status === 404) { permanentMissing = true; return null; }
+                if (r2.status === 404) {
+                  this._notifyVersionedDataNotFound(tileFallbackUrl);
+                  permanentMissing = true;
+                  return null;
+                }
                 if (!r2.ok) throw new Error(`HTTP ${r2.status}`);
                 return r2.blob();
               });
@@ -646,7 +651,11 @@ export class RailMap3D {
 
     Promise.all([
       fetch(hmUrl, { signal: abort.signal }).then((r) => {
-        if (r.status === 404) { permanentMissing = true; return null; }
+        if (r.status === 404) {
+          this._notifyVersionedDataNotFound(hmUrl);
+          permanentMissing = true;
+          return null;
+        }
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.arrayBuffer();
       }),
@@ -804,12 +813,21 @@ export class RailMap3D {
     return this.bldgCache.size <= targetRegions && this.bldgBytes <= targetBytes;
   }
 
+  _notifyVersionedDataNotFound(url) {
+    if (!url || !this._dataUrls?.hasVersioning) return;
+    if (!String(url).startsWith('/v/')) return;
+    try { this.callbacks?.onVersionedDataNotFound?.(url); } catch { /* ignore */ }
+  }
+
   _loadBldgIndex() {
     if (this._bldgIndexLoaded) return;
     this._bldgIndexLoaded = true;
     const idxUrl = this._dataUrls ? this._dataUrls.buildingsIndex() : `/bldg/index.json?v=${this.tileVer}`;
     fetch(idxUrl)
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (r.status === 404) this._notifyVersionedDataNotFound(idxUrl);
+        return r.ok ? r.json() : null;
+      })
       .then((idx) => {
         if (!idx || !Array.isArray(idx.regions)) return;
         this.bldgSet.clear();
@@ -958,7 +976,10 @@ export class RailMap3D {
       : `/bldg/${rx}/${rz}.bin?v=${this.bldgVer}`;
     fetch(bldgUrl, { signal: abort.signal })
       .then((r) => {
-        if (r.status === 404) return { notFound: true };
+        if (r.status === 404) {
+          this._notifyVersionedDataNotFound(bldgUrl);
+          return { notFound: true };
+        }
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.arrayBuffer().then((buf) => ({ buf }));
       })
