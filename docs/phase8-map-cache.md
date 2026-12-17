@@ -1,5 +1,7 @@
 # Phase 8 地図データ配信・キャッシュ最適化
 
+> **履歴文書（実装設計・検証記録・現行仕様ではない）**: manifest バージョン管理・キャッシュ・ズームフォールバックの設計・実測・staging 検証・移行計画の記録です。実装済みの現行仕様は [map-delivery-spec.md](map-delivery-spec.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 > 状態: **feature ブランチ `feature/phase8-map-cache` で実装済み・ローカル実ブラウザ検証済み・staging 実環境検証済み・2026-12-17 に運用者承認のもと本番移行実行済み**。
 > 2026-12-17 に 2D ズームレベル切替のシームレス描画とヒステリシス（`6ce80be`、`app.js?v=49`）を既存 staging Worker `rail-map-staging` へ反映（Worker version `130948cb-9898-432e-8859-e6601a279375`）。
 > 本番移行: 対象 commit `8d6c13c`、本番 Worker `rail-map` version `8a9c9284-0563-4d65-8028-6b9bff90a1f0`、本番 manifest `2c235b0ddef60c32878f6b0dba7aed47`、本番 R2 8,562 objects / 230,294,962 bytes（旧 manifest/legacy 全件とバックアップ保存済み）。詳細・監視・復元手順は [phase8-production-migration-execution-record.md](./phase8-production-migration-execution-record.md) を参照。main マージ・正式リリース・staging 撤去・試験バケット削除は別工程。

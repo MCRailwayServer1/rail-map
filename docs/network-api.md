@@ -3,7 +3,7 @@
 `GET /data/network.json` は、MTR 4 の保存データ（`stations` / `platforms` / `rails` / `sidings` / `depots` / `routes`）を **読み取り専用** で抽出し、**物理配線グラフ・番線・車庫・系統別走行経路** を公開する静的 JSON データセットです。
 
 - **認証境界**: 既存の `/data/overlay.json`・`/api/live` と同一の `rail-map` 認証（Discord OAuth2 / パスワード等）配下で配信されます。
-- **キャッシュ**: `Cache-Control: private, max-age=60`（ETag / 304 対応）
+- **キャッシュ**: 旧パス `/data/network.json` は `Cache-Control: private, max-age=60`（ETag / 304 対応）。manifest schema 2 のバージョン付き URL `/v/<networkVersion>/data/network.json` は `private, max-age=31536000, immutable`（詳細は [map-delivery-spec.md](./map-delivery-spec.md)）。
 - **既存 API との互換性**: `/data/overlay.json` や `/api/live` への破壊的変更はありません（純粋な追加エンドポイント）。
 - **推奨用途**: 会社サイトや外部ツールでの路線図・駅構内配線図・番線案内・車両基地/回送経路の可視化・共用区間の分析など。
 - **非対象（明示的なスコープ外）**: 運賃表・計画ダイヤ・業務マスタの自動生成、MTR 閉塞信号・連動装置の完全シミュレーション。

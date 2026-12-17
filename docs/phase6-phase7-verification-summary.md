@@ -1,5 +1,7 @@
 # Phase 6 / Phase 7 検証記録 統合サマリ
 
+> **履歴文書（検証統合サマリ・現行仕様ではない）**: 当時の検証状況の統合記録です。現行仕様は [vehicle-position-estimation.md](vehicle-position-estimation.md) / [communication-spec.md](communication-spec.md) / [map-delivery-spec.md](map-delivery-spec.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 > 2026-12-17 JST 時点。詳細記録は上書きせず、[phase6-integration-verification.md](./phase6-integration-verification.md)、[phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md)、[phase7-h6-final-verification.md](./phase7-h6-final-verification.md) を参照する統合索引です。本番移行計画は [phase7-production-migration-plan.md](./phase7-production-migration-plan.md)。
 
 ## 1. Phase 6（MTR Utilities External API v1 → 2D/3D 地図）最終状態

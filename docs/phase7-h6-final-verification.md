@@ -1,5 +1,7 @@
 # Phase 7 H6 最終検証・本番移行準備 完了報告
 
+> **履歴文書（検証記録・現行仕様ではない）**: Hybrid/SSE の H6 検証・移行準備時点の記録です。現行仕様は [vehicle-position-estimation.md](vehicle-position-estimation.md) / [communication-spec.md](communication-spec.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 > **本番移行の実行結果（2026-12-17 追記）**: 運用者承認のもと本番移行を実行しました。Node origin `~/rail-map-prod/current` → `releases/85d89d1`、本番 Worker version `8483e3e5-7a96-4f4e-91f7-4128b75f0bab`、vars 4追加（secrets/Discord/R2/Tunnel 維持）、Node restart 実測停止0.102秒、集中監視20分（0〜1件の想定内初回競合を除き外部/認証/公開判定/サービス正常、本番 Cloudflare 112 req/0 error）。移行後監視中に Minecraft の自然停止を確認し、停止中 statusProbe・60秒周期・上流抑制・閲覧で自動起動なし・503応答を実機検証しました。詳細・バックアップ・ロールバック・未検証事項・手動確認項目は [phase7-production-migration-execution-record.md](./phase7-production-migration-execution-record.md) を参照。
 >
 > コード SHA: **`85d89d1`**（`feature/vehicle-live-api`。H6 修正: `bd5dd8c`, `86bd904`, `dedbcf1`, `85d89d1`）。検証日: 2026-12-17 JST（長時間計測 2026-12-16 16:13〜17:28 UTC）。実行環境・結果 JSON はローカル `~/minecraft/phase7-h6-20261217/`（0600、秘密・生座標・実車両 ID・非公開路線情報なし）。本番移行計画は [phase7-production-migration-plan.md](./phase7-production-migration-plan.md)。設計は [phase7-hybrid-train-and-sse.md](./phase7-hybrid-train-and-sse.md)、H5 までと手動試験は [phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md)、Phase 6 は [phase6-integration-verification.md](./phase6-integration-verification.md) を参照。Phase 6 の記録は上書きしていません。

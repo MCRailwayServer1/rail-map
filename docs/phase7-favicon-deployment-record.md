@@ -1,5 +1,7 @@
 # ファビコン追加・本番 Worker 反映記録（2026-12-17 UTC）
 
+> **履歴文書（実行記録・現行手順ではない）**: favicon 追加時の検証・本番デプロイ記録です。現行の配信・認証・運用は [setup.md](setup.md) / [operations.md](operations.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 > 対象コード: **`f695a5aa8a7c6e024d36aeeb3931cb7275bca0ea`**（`feature/vehicle-live-api`）。本番 Worker のコード/アセットのみを反映し、Node origin・Tunnel・DNS・Minecraft/MOD・Quadlet・R2・認証設定は変更していません。秘密値・認証クッキー等は記録に含めていません。結果 JSON / ログはローカル `~/minecraft/phase7-h6-20261217/favicon-deploy/`（mode 0700）に保存しています。
 
 ## 1. 追加・変更内容

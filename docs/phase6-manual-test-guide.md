@@ -1,5 +1,7 @@
 # Phase 6 運用者向け手動試験案内（Cloudflare 試験環境）
 
+> **履歴文書（当時の手動試験案内・現行手順ではない）**: 当時の Cloudflare 試験環境向け手順です。現在の構築・運用は [setup.md](setup.md) / [operations.md](operations.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 > 2026-12-16 時点の案内です。認証値（パスワード等）は本書・チャット・Git には記載していません。試験専用の認証情報はローカルファイル **`~/minecraft/phase6-20261216/cloudflare-staging/operator-manual-test-credentials.txt`**（mode 0600）にのみ保存しています。本番の認証情報・本番 URL は使用しないでください。
 >
 > **Phase 7 H5 更新（2026-12-16）**: staging main Worker の既定表示は **Hybrid** に変更され、SSE は Named Tunnel `railmap-sse-staging.liquidcatmofu.dev`（systemd `rail-map-staging-sse-tunnel.service`）経由になりました。Phase 6 の実座標手順を比較・確認する場合は `?trainMode=measured`、推定のみは `?trainMode=estimate` をログイン後に付けて開きます。詳細・H5 実測は [phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md) を参照してください。**Phase 7 H6 最終検証・本番移行計画は [phase7-h6-final-verification.md](./phase7-h6-final-verification.md) / [phase7-production-migration-plan.md](./phase7-production-migration-plan.md)**（本番移行は未実施・承認待ち）。

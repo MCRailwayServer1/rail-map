@@ -1,5 +1,7 @@
 # Phase 7 実装設計・契約: 観測補正型列車位置推定と SSE 配信
 
+> **履歴文書（実装指示・設計契約・現行仕様ではない）**: 実装開始時点の設計契約と検証計画を含みます。実装済みの現行仕様は [vehicle-position-estimation.md](vehicle-position-estimation.md) / [communication-spec.md](communication-spec.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 > 実装基準 SHA: `85d89d1`（`feature/vehicle-live-api`。H0〜H4 `d864c9e`、H5前提修正 `c7c1318`、H5 `aff910d`、H6 最終修正 `bd5dd8c`/`86bd904`/`dedbcf1`/`85d89d1`）。関連検証は [phase7-verification-and-manual-tests.md](./phase7-verification-and-manual-tests.md)（H5 まで）と [phase7-h6-final-verification.md](./phase7-h6-final-verification.md)（H6 最終）、本番移行計画は [phase7-production-migration-plan.md](./phase7-production-migration-plan.md)、統合索引は [phase6-phase7-verification-summary.md](./phase6-phase7-verification-summary.md)。既存 Phase 6 の記録・総合判定（[phase6-integration-verification.md](./phase6-integration-verification.md)）は変更していません。
 >
 > **状態**: H0〜H5 を実装・検証済み、H6 最終検証・本番移行準備も完了（H6-02 75分実 Cloudflare、H6-03 隔離障害注入、H6-04 実ブラウザ自動確認、H6-05 実測統合）。**2026-12-17 に運用者承認のもと本番移行を実行済み**（Node origin release `85d89d1`、本番 Worker version `8483e3e5-7a96-4f4e-91f7-4128b75f0bab`、本番既定 Hybrid・SSE主系・15秒周期・public、Tunnel/DNS/Minecraft/MOD/R2 は未変更）。実行結果・バックアップ・ロールバック・監視は [phase7-production-migration-execution-record.md](./phase7-production-migration-execution-record.md)。実機自然停止は移行後監視中に確認、自然起動/開始判定は継続監視です。ステージング環境は稼働維持（`DEFAULT_TRAIN_MODE=hybrid`）。

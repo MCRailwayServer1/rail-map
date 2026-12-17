@@ -1,5 +1,7 @@
 # Phase 5 車両実座標 API 検証記録（修正版 V-R01〜V-R07）
 
+> **履歴文書（検証記録・現行仕様ではない）**: 車両実座標 API の V-R 系検証と追加修正の記録です。現行仕様は [vehicle-live-api.md](vehicle-live-api.md) / [vehicle-position-estimation.md](vehicle-position-estimation.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 > 更新注記（2026-12-16 16:45 JST）: 以下の履歴は各実施時点の記録です。Phase 6 の Cloudflare 試験環境実通信、Workers redirect 互換修正、P6-01〜19 の最終状態は [phase6-integration-verification.md](./phase6-integration-verification.md)（特に 2.1・3・10章）、手動試験案内は [phase6-manual-test-guide.md](./phase6-manual-test-guide.md)、Phase 7 設計比較は [phase7-transport-efficiency-design.md](./phase7-transport-efficiency-design.md) を参照してください。Tunnel/Worker 経由の未実施記載は 13章で更新しています。
 
 ## 1. 基準コミット・作業ブランチ

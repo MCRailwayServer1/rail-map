@@ -1,5 +1,7 @@
 # Phase 6 横断結合検証記録（MTR Utilities External API v1 → 2D/3D 地図）
 
+> **履歴文書（検証記録・現行仕様ではない）**: External API v1 と地図の横断結合検証の記録です。検証当時の対象コミット・環境・実測値・未検証項目を保持しています。現行仕様は [architecture.md](architecture.md) / [setup.md](setup.md) / [vehicle-position-estimation.md](vehicle-position-estimation.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 
 > 最終更新注記（2026-12-16 17:45 JST）: 本文 1〜5章は初回時点の記録、6〜9章は実機 MOD・直接 Node origin・headless Chromium の記録です。最新の Cloudflare 試験環境実通信（CF-01〜10）、Workers redirect 修正、試験 Tunnel 復旧、P6-01〜19 の最新状態と総合判定は **2.1・3・10章**、実座標補間スキップ不具合の調査・修正・実ブラウザ比較は **11章** を参照してください。手動試験案内は [phase6-manual-test-guide.md](./phase6-manual-test-guide.md)、Phase 7 設計比較は [phase7-transport-efficiency-design.md](./phase7-transport-efficiency-design.md) です。
 

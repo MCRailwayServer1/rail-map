@@ -1,5 +1,7 @@
 # Phase 7 本番移行 実行記録（2026-12-17 JST）
 
+> **履歴文書（実行記録・現行手順ではない）**: 本番移行時のバックアップ・監視・ロールバック・未検証項目の記録です。現行の運用・復旧手順は [operations.md](operations.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 > 実行日時: 2026-12-16 18:00〜18:33 UTC（2026-12-17 03:00〜03:33 JST）。対象コード: **`85d89d1ae9d50ef339dcb0ef540426d39a39012d`**（`feature/vehicle-live-api`。文書 HEAD は `49a12a5` 系だが Worker/Node のデプロイ対象追跡ファイルは `85d89d1` と一致を確認）。基本手順: [phase7-production-migration-plan.md](./phase7-production-migration-plan.md) ＋運用者指示書。
 > 本番環境の秘密値・認証クッキー・実車両 ID・非公開路線情報は本書・ログ・コミットへ含めていません。結果 JSON はローカル `~/minecraft/phase7-h6-20261217/prod-migration/`（mode 0600）。
 

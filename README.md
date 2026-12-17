@@ -1,166 +1,75 @@
 # rail-map
 
-Minecraft (Forge 1.20.1 / **MTR 4** / **Create** / **FTB Chunks**) ワールド向けの、**2D + 軽量 WebGL 3D オービット表示**・**リアルタイム列車運行マップ**・**差分タイル生成** 対応の Web 鉄道地図プロジェクトです。
+Minecraft の鉄道ワールド（MTR 4 / Create / FTB Chunks）をブラウザで閲覧するための 2D・3D Web 地図と、その生成・配信・リアルタイム運行表示を行うプロジェクトです。
 
-フロントエンド（`worker/public/*`）および Cloudflare Worker（`worker/src/index.ts`）は **外部ライブラリ依存ゼロ**（標準 Canvas 2D / WebGL / Web Crypto API のみ）で動作します。
+- **静的配信**: Minecraft ワールドからタイル・標高・建物・駅/路線データをオフライン生成し、Cloudflare Workers + R2 で認証付き配信します。
+- **リアルタイム表示**: MTR 4 の運行データと、任意で MTR Utilities External API v1 の車両実座標を Node origin → Cloudflare Tunnel → Worker 経由でブラウザへ届けます。
+- **依存方針**: ブラウザ UI は Canvas 2D / WebGL / Web Crypto などの標準 API のみで動作し、外部 CDN やフロントエンドフレームワークに依存しません。
 
----
+## 主要機能
 
-## 主な機能
-
-- **2D タイルマップ & オフライン差分生成**
-  - `.mca` から 512×512（1ブロック＝1px）＋ズームピラミッド（`z0..z4`）と 64×64 ハイトマップ（`/hm/{rx}/{rz}.bin`）を **差分生成**（変更のないリージョンはスキップ）。
-  - 画像フォーマットは `config.json` の `tileFormat` で切替可能：`"jxl"`（JPEG XL、デフォルト） / `"webp"` / `"both"`（`Accept: image/jxl` 自動ネゴシエーション）。
-- **軽量 WebGL 3D オービットビュー**
-  - 地形メッシュ（2パス深度プリパスによる正確な半透明奥行き表現・高さ倍率 `1x/2x/3x`）＋3D 線路リボン・高架橋脚・直方体 3D 列車。
-  - 2D と統一された上部バー・サイドパネル・駅／列車クリック・路線ハイライト・列車追尾に対応。
+- **2D タイルマップ / WebGL 3D オービット表示**
+  - 512×512 タイルとズームピラミッド（JPEG XL / WebP / 自動交渉）、ハイトマップ、3D 地形・建物・地面テクスチャ。
+  - ズーム操作中の親・子タイルフォールバックとズームレベルヒステリシスにより、読み込み中も地図を表示し続けます。
 - **MTR 4 / Create / FTB Chunks オーバーレイ**
-  - **MTR 4**: `RailMath`（`QUADRATIC` / `TWO_RADII`）準拠の正確な曲線線路、交通種別（鉄道・ロープウェイ・航路・航空）、地上／高架／地下表示。
-  - **Create**: ベジェ曲線線路・軌間別カラー（標準・モノレール・狭軌・広軌）および駅。
-  - **FTB Chunks**: 保護チャンクエリア表示。
-- **リアルタイム MTR 4 列車・プレイヤー表示**
-  - MTR 4 Web API から運行データ・発車時刻・オンラインプレイヤーを取得し、実編成両数・台形加減速プロファイルで滑らかに描画。
-  - **Phase 5 車両実座標（任意）**: MTR Utilities External API v1 の TSC 車両座標を専用中継 `GET /api/vehicles` 経由で取得し、2D/3D 地図・追尾・列車詳細に実座標表示。取得不能時は従来の推定表示へ全体単位でフォールバック。設定・契約・診断・ロールバックは [docs/vehicle-live-api.md](./docs/vehicle-live-api.md) を参照。
-  - 列車詳細カード（号車編成図・速度／遅延・駅間リアルタイム走行位置タイムライン・`📍 追尾` モード）。実座標モードでは「実座標 / 実座標（一部欠損） / 推定 / 取得停止」を明記。
-- **ユニバーサル検索・駅間距離計測・縮尺＆コンパス**
-  - 駅・路線・運行中列車・プレイヤー・座標（`X, Z`）を横断検索（`/` キー対応）。
-  - 経由駅・直通／乗換あり／指定路線／物理線路モード対応の距離・所要時間計測（`📍地図` クリック選択対応）。
-  - 2D / 3D 両対応の縮尺バーとクリックで北上に戻るコンパス。
-- **プライベート配信（Cloudflare Workers + R2）**
-  - Discord OAuth2（ギルド／ロール制限対応）、共有パスワード、または Cloudflare Access（`AUTH_MODE="none"`）に対応。
-  - Phase 8: manifest を更新確認先とし、2Dタイル・3D地形テクスチャ・標高・3D建物・overlay・network を独立した内容ハッシュでバージョン管理。バージョン付き URL は `private, max-age=31536000, immutable`、manifest は `private, no-cache`、旧データは短期 private キャッシュを維持。詳細は [docs/phase8-map-cache.md](./docs/phase8-map-cache.md)。
-- **鉄道各社向け静的サイトホスティング & 運行・配線 API SDK（`/sites/<company>/`・`/sdk/live.js`・`/data/network.json`）**
-  - 同じ認証境界・同一オリジン上で各社の静的サイト（Astro / 素の HTML 等）を R2 から配信でき、共通クライアント SDK（`/sdk/live.js`）で運行状況・発車標・マップディープリンク・物理配線グラフ＆系統別走行経路（`/data/network.json`）を簡単に連動可能（詳細は [docs/company-sites-api.md](./docs/company-sites-api.md)・[docs/network-api.md](./docs/network-api.md)）。
+  - MTR 4 の曲線線路・交通種別・高架/地下、Create の線路・駅、FTB Chunks の保護エリアを描画します。
+- **列車位置表示モード**
+  - **Hybrid（観測補正型推定）**: 15 秒周期の観測で基準予測を補正し、観測途絶や公開範囲失効時は安全側に表示を切り替えます。
+  - **Estimate（推定）**: MTR 標準 API の時刻表・遅延に基づく推定表示。
+  - **Measured（実座標・診断用）**: MTR Utilities External API v1 の車両座標を 1Hz + 補間で表示。
+  - 設定された既定モードはハイブリッドで、URL の `?trainMode=hybrid|estimate|measured` で切替できます。詳細は [車両位置推定](docs/vehicle-position-estimation.md)。
+- **リアルタイム通信**
+  - Node origin の共有 SSE ハブ（`/api/stream`）を主系とし、障害時は 15 秒周期の HTTP fallback（`/api/live`・`/api/vehicles`）へ自動切替します。タブ非表示中・閲覧者 0 人・Minecraft 停止中は取得を抑制します。詳細は [通信仕様](docs/communication-spec.md)。
+- **地図データのバージョン管理とキャッシュ**
+  - manifest schema 2 の層別コンテンツハッシュにより、2D タイル・3D 地形テクスチャ・標高・建物・overlay・network を独立してバージョン管理します。バージョン付き URL は `private, max-age=31536000, immutable` で配信し、旧世代の 404 は更新バナーで通知します。詳細は [地図配信仕様](docs/map-delivery-spec.md)。
+- **地図操作・検索・案内**
+  - 駅・路線・列車・プレイヤー・座標の検索、駅間距離計測、経路探索・乗換案内、駅の発車標、路線詳細、列車追尾、2D/3D 切替、共有リンク、座標ピン、コンパス・縮尺表示。
+- **会社サイト向け API / SDK**
+  - 同一オリジン・同一認証で `/sites/<company>/` の静的サイトを配信でき、`/sdk/v1/live.js` から運行状況・発車標・ディープリンク・物理配線グラフを利用できます。詳細は [SDK](docs/sdk.md) と [network.json API](docs/network-api.md)。
+- **認証**
+  - Discord OAuth2（ギルド/ロール制限）、パスワード、または Cloudflare Access 等の前段認証と併用する `AUTH_MODE=none` に対応します。詳細は [セットアップ](docs/setup.md)。
 
----
+## 対応環境
 
-## 1. セットアップとローカル生成
+| 対象 | 動作確認・前提 |
+| --- | --- |
+| ブラウザ | Canvas 2D / WebGL / ES Modules 対応のモダンブラウザ。JPEG XL 非対応環境では WebP にフォールバックします。 |
+| 生成・配信 | Node.js 22 / Python 3.12 を CI で検証。Cloudflare Workers と R2、必要に応じて Cloudflare Tunnel。 |
+| ワールドデータ | Minecraft 1.20.1 / Forge 1.20.1、MTR 4.0.5、Create 1.20.1、FTB Chunks。抽出対象は Overworld（`config.json` の `dimension`）。 |
+| 実車両座標（任意） | MTR Utilities 0.3.0 の External API v1（Dedicated Server、任意で有効化）と Node origin。 |
+
+## 導入方法（概要）
 
 ```bash
 git clone https://github.com/MCRailwayServer1/rail-map.git
 cd rail-map
 npm install
 cp config.example.json config.json
+# config.json の worldPath などを環境に合わせて編集
+npm run generate        # タイル・overlay・network・manifest を差分生成
+npm run serve:local     # http://127.0.0.1:8788/ でローカルプレビュー
 ```
 
-`config.json` でワールドパスや画像フォーマットを設定します：
+Cloudflare へは Worker と R2 を設定し、`npm run sync:r2` で生成物をアップロードします。リアルタイム表示を有効にする場合は Node origin（`npm run serve:live`）を Cloudflare Tunnel 経由で Worker に接続します。認証・環境変数・ビルド手順の詳細は [セットアップ](docs/setup.md) を参照してください。
 
-```json
-{
-  "worldPath": "/path/to/minecraft/world",
-  "tileFormat": "jxl",
-  "tileQuality": 85,
-  "tileLossless": false,
-  "zoomMax": 4
-}
-```
+## ドキュメント
 
-### 生成・プレビューコマンド
-
-```bash
-# デフォルト設定（config.json の tileFormat = jxl）で差分生成
-npm run generate
-
-# 稼働中サーバと同じマシンで負荷を抑えて生成する例（ワーカー数制限）
-npm run generate -- --workers 4
-
-# 一部エリアだけ試す場合は出力先とキャッシュを本番と分けることを推奨
-npm run generate -- --box -2,3,-3,2 --cache ./.cache-test --output ./dist-test
-
-# WebP（互換性優先）へ一時的に切り替えて生成
-npm run generate:webp
-
-# ローカルブラウザでプレビュー (http://127.0.0.1:8788/)
-npm run serve:local
-```
-
-> ネイティブ `cjxl`（`libjxl-tools`）が `PATH` にあれば自動使用します。無い場合はマルチスレッドの `@jsquash/jxl` WASM で並列エンコードします。
-
----
-
-## 2. Cloudflare Workers + R2 へのデプロイ
-
-1. R2 バケット作成：
-   ```bash
-   npx wrangler r2 bucket create rail-map-tiles
-   ```
-2. `worker/wrangler.toml` の `AUTH_MODE` / `DISCORD_GUILD_ID` を設定し、シークレットを登録：
-   ```bash
-   # セッション署名キー（32バイト以上のランダム文字列）
-   npx wrangler secret put SESSION_SECRET --config worker/wrangler.toml
-
-   # AUTH_MODE = "discord" の場合
-   npx wrangler secret put DISCORD_CLIENT_ID --config worker/wrangler.toml
-   npx wrangler secret put DISCORD_CLIENT_SECRET --config worker/wrangler.toml
-
-   # AUTH_MODE = "password" の場合
-   npx wrangler secret put MAP_PASSWORD --config worker/wrangler.toml
-   ```
-3. Worker デプロイ：
-   ```bash
-   npm run worker:deploy
-   ```
-4. タイル＆オーバーレイを R2 へ差分アップロード：
-   ```bash
-   export R2_ACCOUNT_ID="your-cloudflare-account-id"
-   export R2_ACCESS_KEY_ID="your-r2-access-key"
-   export R2_SECRET_ACCESS_KEY="your-r2-secret-key"
-   npm run sync:r2
-   ```
-   - `sync:r2` は内容ハッシュ版付きキー（`v/<version>/...`）と旧クライアント互換キーをアップロードし、`_manifests/<manifestVersion>.json` の後に `manifest.json` を最後にカットオーバーします。未変更データは再アップロードしません。
-   - 既定で現行＋直前1世代の versioned データを保持します（`config.json` の `r2.versionRetentionGenerations`）。旧 manifest へのロールバックは `node generator/sync_r2.mjs --rollback-to <manifestVersion>` です。詳細・容量影響・移行手順は [docs/phase8-map-cache.md](./docs/phase8-map-cache.md) を参照してください。
-5. **（任意）本番環境でリアルタイム列車・プレイヤーを有効化**
-   - **方式 A（Cloudflare Tunnel・R2 書き込みゼロ・推奨）**:
-     1. サーバ側で専用の軽量中継オリジンを起動（`LIVE_UPSTREAM_SECRET` は必須・未設定時は起動拒否）：
-        ```bash
-        LIVE_UPSTREAM_SECRET="your-random-secret" npm run serve:live
-        # -> http://127.0.0.1:8789/api/live で待受
-        ```
-     2. Cloudflare Tunnel（`cloudflared`）で `http://127.0.0.1:8789` を公開ホスト名（例: `railmap-live.example.com`）へ接続。
-     3. Worker 側に `LIVE_UPSTREAM_URL="https://railmap-live.example.com/api/live"` と同じ `LIVE_UPSTREAM_SECRET` を登録すると、Edge Cache 付きで中継します（クライアントへは常に `Cache-Control: private, no-store`）。
-   - **方式 B（R2 プッシュ・独自ドメイン不要）**:
-     - サーバ側で `npm run push:live` を常駐（デフォルト 20 秒ごと、`LIVE_PUSH_INTERVAL_SEC` で変更可）して `live.json` を R2 へ更新。Worker は自動的に R2 の `live.json` を配信します（90 秒以上更新が止まると自動でオフライン表示）。
-   - **（任意）車両実座標 API（Phase 5）**:
-     - 同じ `serve:live` に `MTR_UTILITIES_API_URL`（MOD 側 External API v1 の基底 URL）と必要なら `MTR_UTILITIES_API_TOKEN` を設定すると `/api/vehicles` が有効になります。既定の公開範囲は `LIVE_VEHICLES_VISIBILITY=public`（MTR 標準 Map API の公開路線のみ、`MTR_API_URL` で判定）で、全対象車両を配信する場合のみ運用判断で `all` を設定します（Worker / origin 認証は必須のまま）。Worker には `LIVE_VEHICLES_UPSTREAM_URL`（Tunnel 経由の `/api/vehicles`）と既存の `LIVE_UPSTREAM_SECRET` を設定します。未設定時は従来の推定表示のみで動作します。詳細・設定例・診断モード（`?vehicleDiag=1`）・ロールバックは [docs/vehicle-live-api.md](./docs/vehicle-live-api.md)、検証記録は [docs/vehicle-live-api-verification.md](./docs/vehicle-live-api-verification.md) を参照。
-
-> **補足**: 現在の抽出・描画パイプラインは Overworld（`minecraft:overworld`）を対象としています。`worker/wrangler.toml` の Discord 認証では安全のため `DISCORD_GUILD_ID` の設定が必須です（ロール制限 `DISCORD_ROLE_ID` は OAuth2 の `guilds.members.read` スコープを使用するため Bot Token は不要です）。本番用の個人設定は `.gitignore` 対象の `worker/wrangler.local.toml` に分離して `npx wrangler deploy --config worker/wrangler.local.toml` でデプロイできます。
-
----
-
-## 3. 定期自動更新（systemd user timer 例）
-
-`~/.config/systemd/user/rail-map-update.service`:
-```ini
-[Unit]
-Description=Update rail-map tiles and sync to Cloudflare R2
-
-[Service]
-Type=oneshot
-WorkingDirectory=%h/src/rail-map
-Environment=PATH=%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
-EnvironmentFile=%h/.config/rail-map/r2.env
-ExecStart=/usr/bin/env npm run generate -- --workers 4
-ExecStart=/usr/bin/env npm run sync:r2
-```
-
-`run_pipeline.mjs` は生成物確定後に manifest の層別バージョンを最終化するため、未変更データでは `sync_r2.mjs` のアップロードは発生しません。
-
-`~/.config/systemd/user/rail-map-update.timer`:
-```ini
-[Unit]
-Description=Run rail-map update daily at 04:15 JST
-
-[Timer]
-OnCalendar=*-*-* 04:15:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
----
+| 文書 | 内容 |
+| --- | --- |
+| [docs/architecture.md](docs/architecture.md) | 地図生成、R2、Worker、Node origin、MTR/MOD API の構成とデータフロー |
+| [docs/setup.md](docs/setup.md) | 初期構築、設定項目、認証、ビルド、ローカル検証 |
+| [docs/operations.md](docs/operations.md) | 定期更新、配信、監視、バックアップ、復旧 |
+| [docs/vehicle-position-estimation.md](docs/vehicle-position-estimation.md) | Hybrid 推定、観測補正、鮮度、Estimate / Measured 各モード |
+| [docs/communication-spec.md](docs/communication-spec.md) | SSE、HTTP fallback、共有取得、停止時抑制 |
+| [docs/map-delivery-spec.md](docs/map-delivery-spec.md) | manifest バージョン管理、キャッシュ、更新・ロールバック、タイル取得 |
+| [docs/sdk.md](docs/sdk.md) | クライアント SDK の利用方法・API 仕様・会社サイト配信 |
+| [docs/network-api.md](docs/network-api.md) | 物理配線グラフ・番線・系統別走行経路 `/data/network.json` の仕様 |
+| [docs/vehicle-live-api.md](docs/vehicle-live-api.md) | `/api/vehicles` リレー API と公開範囲・エラー仕様 |
+| [docs/release-guide.md](docs/release-guide.md) | 正式リリース時の手順・成果物・CI・バージョン方針 |
+| [CHANGELOG.md](CHANGELOG.md) | リリース単位の変更内容 |
+| [docs/verification-history.md](docs/verification-history.md) | 過去の検証記録・移行記録・実装指示書の分類索引 |
 
 ## ライセンス
 
-- 本プロジェクトのソースコードは **MIT License** の下で公開されています（詳細は [LICENSE](./LICENSE) を参照）。
-- 参照アルゴリズム（Minecraft Transit Railway `RailMath` 等）およびオフライン生成ツールのサードパーティライセンスについては [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) を参照してください。
+- 本プロジェクトのソースコードは **MIT License** です（[LICENSE](LICENSE)）。
+- 参照アルゴリズム・サードパーティライブラリ・アイコンの帰属表示は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。

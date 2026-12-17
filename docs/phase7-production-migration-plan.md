@@ -1,5 +1,7 @@
 # Phase 7 H6 本番移行計画（承認・実行済み）
 
+> **履歴文書（実行済み移行計画・現行手順ではない）**: 当時の本番移行計画です。現行の運用・縮退・ロールバックは [operations.md](operations.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 > 対象リポジトリ: `~/src/rail-map`（`feature/vehicle-live-api`）。対象コードコミット: **`85d89d1`**。作成日: 2026-12-17 JST。
 > **2026-12-17 に運用者承認後に実行済み**。実行結果・監視・バックアップ・ロールバック・未検証事項は [phase7-production-migration-execution-record.md](./phase7-production-migration-execution-record.md) を参照してください。本書は移行手順・縮退/ロールバック手順の基準文書として維持します。
 

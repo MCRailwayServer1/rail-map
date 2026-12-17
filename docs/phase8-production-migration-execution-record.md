@@ -1,5 +1,7 @@
 # Phase 8 本番移行 実行記録（2026-12-17）
 
+> **履歴文書（実行記録・現行手順ではない）**: 地図キャッシュ本番移行時のバックアップ・全件検証・監視・ロールバック・未検証項目の記録です。現行の運用・復旧手順は [operations.md](operations.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 > 実行日: 2026-12-17（JST）。対象リポジトリ: `~/src/rail-map`、ブランチ `feature/phase8-map-cache`、対象コードコミット **`8d6c13c56c0b17059209934dac8edcdcbaecf779`**。
 > 秘密値・認証クッキー・OAuth state・本番非公開の生データは本書・ログ・コミットへ含めていません。結果・バックアップ・スクリプトはローカル `~/minecraft/phase8-prod-20261217/`（ディレクトリ mode 0700）に保存しています。
 > 承認済み範囲のみを実行し、Node origin・Minecraft/MOD/mcww・自動停止設定・Tunnel・DNS・有料プラン・main マージ・正式リリース・staging 環境・試験 R2 バケットは変更していません。

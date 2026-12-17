@@ -1,5 +1,7 @@
 # 列車一覧ソースアイコン変更・本番 Worker 反映記録（2026-12-17 UTC）
 
+> **履歴文書（実行記録・現行手順ではない）**: 列車一覧ソースアイコン変更時の検証・本番デプロイ記録です。現行の UI 仕様は [vehicle-position-estimation.md](vehicle-position-estimation.md)、分類は [verification-history.md](verification-history.md) を参照してください。
+
 > 対象コード: **`e7b88d53eb2f4dad9e4f54a9edbcffdce8543977`**（`feature/vehicle-live-api`）。本番はコード変更のみを反映し、Node origin・Tunnel・DNS・Minecraft/MOD・Quadlet・R2・認証設定は変更していません。秘密値・認証クッキー・実車両 ID・非公開路線情報・生座標は記録に含めていません。結果 JSON / ログはローカル `~/minecraft/phase7-h6-20261217/source-icon-deploy/`（mode 0700）に保存しています。
 
 ## 1. 変更内容
