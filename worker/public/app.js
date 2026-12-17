@@ -554,7 +554,13 @@ function scheduleTileRetry() {
 
 function noteViewportInteraction(now = performance.now()) {
   lastViewportInputPerf = now;
-  if (viewportSettleTimer) clearTimeout(viewportSettleTimer);
+  if (viewportSettleTimer) {
+    clearTimeout(viewportSettleTimer);
+    viewportSettleTimer = 0;
+  }
+  // While a pointer is captured, endPointer schedules the single settle render;
+  // avoiding a timer per move also prevents extra renders on slow devices.
+  if (typeof pointers !== 'undefined' && pointers.size > 0) return;
   viewportSettleTimer = setTimeout(() => {
     viewportSettleTimer = 0;
     if (!document.hidden && (!view3d || !view3d.active)) scheduleRender();
@@ -562,6 +568,9 @@ function noteViewportInteraction(now = performance.now()) {
 }
 
 function isViewportInteracting(now = performance.now()) {
+  // Keep suppressing while a pointer is captured even if frames/pointermove
+  // events are slow on a software-rendered or low-end device.
+  if (typeof pointers !== 'undefined' && pointers.size > 0) return true;
   return now - lastViewportInputPerf < VIEWPORT_SETTLE_MS;
 }
 
@@ -5366,6 +5375,7 @@ function endPointer(e) {
   pointers.delete(e.pointerId);
   if (pointers.size === 0) {
     canvas.classList.remove('dragging');
+    noteViewportInteraction();
     if (!dragMoved) {
       const st = findStationAtScreen(e.clientX, e.clientY);
       if (mapPickTarget) {

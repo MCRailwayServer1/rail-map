@@ -222,6 +222,7 @@ export class RailMap3D {
     this._dataUrls = null;
     this._lastCameraInputAt = -Infinity;
     this._cameraSettleTimer = 0;
+    this._cameraPointerActive = false;
     this.terrainCache = new Map(); // "rx,rz" -> { state, vbo, tex, hm, ts, retryAt, abort }
     this.maxTerrainRegions = 72;
     this._inflightSet = new Set();
@@ -591,7 +592,7 @@ export class RailMap3D {
 
     // During active camera drag/zoom, reuse cached terrain only; the settle timer
     // schedules a render that fetches the final visible region rings.
-    if (Number.isFinite(this._lastCameraInputAt) && now - this._lastCameraInputAt < 100) return null;
+    if (this._cameraPointerActive || (Number.isFinite(this._lastCameraInputAt) && now - this._lastCameraInputAt < 100)) return null;
 
     // Throttle concurrent fetches so fast panning doesn't saturate network/GPU
     if (this._inflightSet.size >= 8) return null;
@@ -929,7 +930,7 @@ export class RailMap3D {
         return entry;
       }
     }
-    if (Number.isFinite(this._lastCameraInputAt) && now - this._lastCameraInputAt < 100) return null;
+    if (this._cameraPointerActive || (Number.isFinite(this._lastCameraInputAt) && now - this._lastCameraInputAt < 100)) return null;
     if (this._bldgInflight.size >= 4) return null;
 
     // Evict strictly farther regions before fetching; never thrash closer visible regions!
@@ -1092,6 +1093,7 @@ export class RailMap3D {
       this._cameraSettleTimer = 0;
     }
     this._lastCameraInputAt = -Infinity;
+    this._cameraPointerActive = false;
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this._onVisChange);
     }
@@ -2132,7 +2134,12 @@ export class RailMap3D {
   _noteCameraInput() {
     try {
       this._lastCameraInputAt = performance.now();
-      if (this._cameraSettleTimer) clearTimeout(this._cameraSettleTimer);
+      if (this._cameraSettleTimer) {
+        clearTimeout(this._cameraSettleTimer);
+        this._cameraSettleTimer = 0;
+      }
+      // While a pointer is captured, endPtr schedules the single settle render.
+      if (this._cameraPointerActive) return;
       this._cameraSettleTimer = setTimeout(() => {
         this._cameraSettleTimer = 0;
         if (this.active && !(typeof document !== 'undefined' && document.hidden)) this.scheduleRender();
@@ -2156,6 +2163,7 @@ export class RailMap3D {
     el.addEventListener('pointerdown', (e) => {
       el.setPointerCapture(e.pointerId);
       ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      this._cameraPointerActive = true;
       panMode = e.button === 2 || e.button === 1 || e.shiftKey;
       if (ptrs.size === 1) {
         downPos = { x: e.clientX, y: e.clientY };
@@ -2230,6 +2238,10 @@ export class RailMap3D {
         }
       }
       if (ptrs.size < 2) { prevPinch = 0; prevMid = null; }
+      if (ptrs.size === 0) {
+        this._cameraPointerActive = false;
+        this._noteCameraInput();
+      }
     };
     el.addEventListener('pointerup', endPtr);
     el.addEventListener('pointercancel', endPtr);

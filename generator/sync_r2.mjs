@@ -311,13 +311,123 @@ async function bodyToText(body) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function verifyVersionLayerPresent(s3, bucket, keyPrefix) {
-  const res = await s3.send(new ListObjectsV2Command({
-    Bucket: bucket,
-    Prefix: keyPrefix,
-    MaxKeys: 1,
-  }));
-  return Boolean(res?.Contents && res.Contents.length > 0);
+async function bodyToBuffer(body) {
+  if (!body) return Buffer.alloc(0);
+  if (Buffer.isBuffer(body)) return body;
+  if (body instanceof Uint8Array) return Buffer.from(body);
+  if (typeof body.transformToByteArray === 'function') {
+    return Buffer.from(await body.transformToByteArray());
+  }
+  const chunks = [];
+  for await (const chunk of body) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+
+async function listAllKeys(s3, bucket, keyPrefix) {
+  const keys = [];
+  let continuationToken;
+  do {
+    const res = await s3.send(new ListObjectsV2Command({
+      Bucket: bucket,
+      Prefix: keyPrefix,
+      ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
+    }));
+    for (const item of (res?.Contents || [])) {
+      if (item && typeof item.Key === 'string') keys.push(item.Key);
+    }
+    continuationToken = res?.IsTruncated && res?.NextContinuationToken ? res.NextContinuationToken : null;
+  } while (continuationToken);
+  return keys;
+}
+
+function layerForRelPath(rel) {
+  if (rel.startsWith('tiles/')) return 'tiles';
+  if (rel.startsWith('hm/')) return 'elevation';
+  if (rel.startsWith('bldg/')) return 'buildings';
+  if (rel.startsWith('ground/')) return 'terrainTextures';
+  if (rel === 'data/overlay.json') return 'overlay';
+  if (rel === 'data/network.json') return 'network';
+  return null;
+}
+
+async function verifyRollbackTargetData(s3, bucket, makeKey, targetManifest, listedByLayer) {
+  const exts = Array.isArray(targetManifest.availableExts) && targetManifest.availableExts.length > 0
+    ? targetManifest.availableExts
+    : [targetManifest.primaryExt || 'jxl'];
+  const expected = {
+    tiles: new Set(),
+    elevation: new Set(),
+    buildings: new Set(),
+    terrainTextures: new Set(),
+    overlay: new Set(),
+    network: new Set(),
+  };
+  for (const [zStr, arr] of Object.entries(targetManifest.tileIndex || {})) {
+    if (!Array.isArray(arr)) continue;
+    for (let i = 0; i + 1 < arr.length; i += 2) {
+      const tx = arr[i], ty = arr[i + 1];
+      for (const ext of exts) expected.tiles.add(makeKey(`v/${targetManifest.versions.tiles}/tiles/${zStr}/${tx}/${ty}.${ext}`));
+      if (zStr === '0') expected.elevation.add(makeKey(`v/${targetManifest.versions.elevation}/hm/${tx}/${ty}.bin`));
+    }
+  }
+  if (targetManifest.versions.overlay) {
+    expected.overlay.add(makeKey(`v/${targetManifest.versions.overlay}/data/overlay.json`));
+  }
+  if (targetManifest.versions.network) {
+    expected.network.add(makeKey(`v/${targetManifest.versions.network}/data/network.json`));
+  }
+  let bldgRegions = null;
+  if (targetManifest.versions.buildings) {
+    const idxRelKey = makeKey(`v/${targetManifest.versions.buildings}/bldg/index.json`);
+    expected.buildings.add(idxRelKey);
+    let idxObj = null;
+    try {
+      const idxRes = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: idxRelKey }));
+      idxObj = JSON.parse(await bodyToText(idxRes.Body));
+    } catch (err) {
+      throw new Error(`Cannot roll back: buildings index is missing or unreadable (${idxRelKey}: ${err?.message || err})`);
+    }
+    if (!idxObj || !Array.isArray(idxObj.regions) || idxObj.regions.length % 2 !== 0) {
+      throw new Error(`Cannot roll back: buildings index is malformed (${idxRelKey})`);
+    }
+    bldgRegions = idxObj.regions;
+    for (let i = 0; i < bldgRegions.length; i += 2) {
+      expected.buildings.add(makeKey(`v/${targetManifest.versions.buildings}/bldg/${bldgRegions[i]}/${bldgRegions[i + 1]}.bin`));
+    }
+  }
+  if (targetManifest.versions.terrainTextures) {
+    if (bldgRegions) {
+      for (let i = 0; i < bldgRegions.length; i += 2) {
+        expected.terrainTextures.add(makeKey(`v/${targetManifest.versions.terrainTextures}/ground/${bldgRegions[i]}/${bldgRegions[i + 1]}.webp`));
+      }
+    }
+    if (expected.terrainTextures.size === 0 && listedByLayer.terrainTextures.length === 0) {
+      throw new Error(`Cannot roll back: terrain texture objects (${targetManifest.versions.terrainTextures}) are missing`);
+    }
+  }
+  for (const layer of LAYER_ORDER) {
+    const version = targetManifest.versions[layer];
+    if (version == null) continue;
+    const listed = listedByLayer[layer];
+    if (!listed.length) {
+      throw new Error(`Cannot roll back: versioned ${layer} objects (${version}) are no longer retained`);
+    }
+    const listedSet = new Set(listed);
+    const exp = expected[layer];
+    if (exp.size === 0) continue;
+    const missing = [];
+    for (const key of exp) {
+      if (!listedSet.has(key)) missing.push(key);
+    }
+    if (missing.length > 0) {
+      throw new Error(
+        `Cannot roll back: versioned ${layer} data is incomplete (${missing.length}/${exp.size} missing, ` +
+        `e.g. ${missing[0]})`
+      );
+    }
+  }
 }
 
 export function validateNetworkData(network) {
@@ -706,6 +816,7 @@ export async function rollbackManifestInR2({
   cacheDir,
   rollbackTo,
   retentionGenerations = 1,
+  concurrency = 16,
 }) {
   const pfx = String(prefix || '').replace(/^\/+|\/+$/g, '');
   const makeKey = (rel) => (pfx ? `${pfx}/${rel}` : rel);
@@ -718,7 +829,12 @@ export async function rollbackManifestInR2({
     throw new Error(`Invalid manifest version for rollback: ${rollbackTo}`);
   }
   const archiveKey = makeKey(`_manifests/${rollbackTo}.json`);
-  const archiveRes = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: archiveKey }));
+  let archiveRes;
+  try {
+    archiveRes = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: archiveKey }));
+  } catch (err) {
+    throw new Error(`Cannot roll back: archived manifest ${archiveKey} is missing or unreadable (${err?.message || err})`);
+  }
   const archiveText = await bodyToText(archiveRes.Body);
   let targetManifest;
   try {
@@ -738,11 +854,85 @@ export async function rollbackManifestInR2({
     if (!VERSION_PATTERN.test(String(version))) {
       throw new Error(`Archived manifest has invalid ${layer} version`);
     }
-    const exists = await verifyVersionLayerPresent(s3, bucket, makeKey(`v/${version}/`));
-    if (!exists) {
-      throw new Error(`Cannot roll back: versioned ${layer} objects (${version}) are no longer retained`);
+  }
+
+  // Enumerate and verify every expected versioned object before changing anything.
+  const listedByLayer = {};
+  const versionPrefixes = {};
+  for (const layer of LAYER_ORDER) {
+    const version = targetManifest.versions[layer];
+    if (version == null) {
+      listedByLayer[layer] = [];
+      continue;
+    }
+    const layerPrefix = makeKey(`v/${version}/`);
+    const keys = await listAllKeys(s3, bucket, layerPrefix);
+    listedByLayer[layer] = keys;
+    versionPrefixes[layer] = { version, layerPrefix };
+  }
+  await verifyRollbackTargetData(s3, bucket, makeKey, targetManifest, listedByLayer);
+
+  // Restore legacy compatibility keys to the rolled-back content so unversioned
+  // endpoints (old clients / SDK) cannot serve newer data with the old manifest.
+  const nextScope = { ...prevScope };
+  const legacyCopyJobs = [];
+  let skippedLegacyKeys = 0;
+  const seenRels = new Set();
+  for (const layer of LAYER_ORDER) {
+    const prefixInfo = versionPrefixes[layer];
+    if (!prefixInfo) continue;
+    for (const sourceKey of listedByLayer[layer]) {
+      if (!sourceKey.startsWith(prefixInfo.layerPrefix)) continue;
+      const rel = sourceKey.slice(prefixInfo.layerPrefix.length);
+      if (!rel || seenRels.has(rel)) continue;
+      seenRels.add(rel);
+      const actualLayer = layerForRelPath(rel);
+      if (actualLayer !== layer) {
+        throw new Error(`Cannot roll back: unexpected object ${sourceKey} for layer ${layer}`);
+      }
+      const destKey = makeKey(rel);
+      const srcRec = prevScope[sourceKey];
+      const dstRec = prevScope[destKey];
+      if (srcRec?.hash && dstRec?.hash && srcRec.hash === dstRec.hash) {
+        skippedLegacyKeys++;
+        continue;
+      }
+      legacyCopyJobs.push({ sourceKey, destKey, rel, layer });
     }
   }
+
+  let restoredLegacyKeys = 0;
+  if (legacyCopyJobs.length > 0) {
+    let idx = 0;
+    const workerCount = Math.min(Math.max(1, Number(concurrency) || 16), legacyCopyJobs.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (idx < legacyCopyJobs.length) {
+        const job = legacyCopyJobs[idx++];
+        const res = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: job.sourceKey }));
+        const buf = await bodyToBuffer(res.Body);
+        const hash = crypto.createHash('sha256').update(buf).digest('hex');
+        await s3.send(new PutObjectCommand({
+          Bucket: bucket,
+          Key: job.destKey,
+          Body: buf,
+          ContentType: contentTypeFor(job.rel),
+          CacheControl: cacheControlFor(job.rel, { versioned: false }),
+        }));
+        const rec = { hash, mtimeMs: 0, size: buf.length };
+        const meta = prevScope[job.destKey]?.meta || prevScope[job.sourceKey]?.meta;
+        if (job.rel === 'data/network.json' && meta) rec.meta = meta;
+        nextScope[job.destKey] = rec;
+        restoredLegacyKeys++;
+      }
+    });
+    const settled = await Promise.allSettled(workers);
+    const failed = settled.find((r) => r.status === 'rejected');
+    if (failed) {
+      throw new Error(`Cannot roll back: failed to restore legacy compatibility keys (${failed.reason?.message || failed.reason})`);
+    }
+  }
+
+  // Cut over manifest.json only after versioned verification and legacy restoration succeed.
   await s3.send(new PutObjectCommand({
     Bucket: bucket,
     Key: makeKey('manifest.json'),
@@ -781,7 +971,6 @@ export async function rollbackManifestInR2({
     manifestHistory: manifestHistory.slice(0, retention),
     updatedAt: new Date().toISOString(),
   };
-  const nextScope = { ...prevScope };
   const manifestHash = crypto.createHash('sha256').update(archiveText).digest('hex');
   nextScope[makeKey('manifest.json')] = {
     hash: manifestHash,
@@ -794,8 +983,11 @@ export async function rollbackManifestInR2({
   allState[targetScope] = nextScope;
   allMeta[targetScope] = nextMeta;
   writeAtomicJson(statePath, { version: 3, scopes: allState, meta: allMeta });
-  console.log(`[sync_r2] Rolled back manifest.json to ${rollbackTo} (versioned data retained; no data deleted).`);
-  return { manifestVersion: rollbackTo };
+  console.log(
+    `[sync_r2] Rolled back manifest.json to ${rollbackTo} ` +
+    `(restoredLegacy=${restoredLegacyKeys}, unchangedLegacy=${skippedLegacyKeys}, versioned data retained).`
+  );
+  return { manifestVersion: rollbackTo, restoredLegacyKeys, skippedLegacyKeys };
 }
 
 export async function syncMapDataToR2({
@@ -1054,7 +1246,7 @@ async function main() {
   const targetScope = `${accountId}/${bucket}/${prefix}`;
   if (rollbackTo) {
     await rollbackManifestInR2({
-      s3, bucket, prefix, targetScope, cacheDir, rollbackTo, retentionGenerations,
+      s3, bucket, prefix, targetScope, cacheDir, rollbackTo, retentionGenerations, concurrency,
     });
     return;
   }

@@ -493,10 +493,12 @@ test('Phase 8 frontend URL builders: manifest versions in path, legacy manifest 
   assert.ok(app.includes("createDataUrls"), 'app uses manifest-driven data URLs');
   assert.ok(app.includes("fetch('/manifest.json', { cache: 'no-cache' })"));
   assert.ok(app.includes('noteViewportInteraction'), '2D viewport fetch debounce wired');
+  assert.ok(app.includes('pointers.size > 0'), '2D pointer-capture suppression wired for slow devices');
   assert.ok(app.includes("entry.state = 'missing'"), '2D negative cache for 404 tiles');
   assert.ok(app.includes('dataUrls.network()'), 'network.json uses versioned URL');
   assert.ok(view3d.includes('createDataUrls'), '3D uses manifest-driven data URLs');
   assert.ok(view3d.includes('_noteCameraInput'), '3D camera interaction debounce wired');
+  assert.ok(view3d.includes('_cameraPointerActive'), '3D pointer-capture suppression wired for slow devices');
   assert.ok(view3d.includes("entry.state = 'missing'"), '3D negative cache for 404 data');
 
   // New helper must also pass a real Node syntax check.
@@ -529,13 +531,18 @@ function makeFakeS3() {
       if (cmd instanceof GetObjectCommand) {
         const it = store.get(cmd.input.Key);
         if (!it) throw new Error('NoSuchKey');
-        return { Body: { transformToString: async () => it.body.toString('utf8') } };
+        return {
+          Body: {
+            transformToString: async () => it.body.toString('utf8'),
+            transformToByteArray: async () => new Uint8Array(it.body),
+          },
+        };
       }
       if (cmd instanceof ListObjectsV2Command) {
         const prefix = cmd.input.Prefix || '';
         const max = cmd.input.MaxKeys || 1000;
         const keys = [...store.keys()].filter((k) => k.startsWith(prefix)).slice(0, max);
-        return { Contents: keys.map((Key) => ({ Key })) };
+        return { Contents: keys.map((Key) => ({ Key })), IsTruncated: false };
       }
       throw new Error(`unexpected S3 command: ${cmd?.constructor?.name}`);
     },
@@ -701,5 +708,127 @@ test('Phase 8 3D negative cache: 404 terrain data is remembered instead of retri
     assert.equal(calls, 2, 'repeated render does not re-request missing data');
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+
+test('Phase 8 rollback consistency: legacy compatibility keys restored, partial old-version data rejected safely, and pruned versions can be republished', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rail-map-phase8-rollback-'));
+  try {
+    const dist = path.join(tmp, 'dist');
+    const cache = path.join(tmp, 'cache');
+    makeDist(dist);
+    const s3 = makeFakeS3();
+    const base = {
+      s3,
+      bucket: 'test-bucket',
+      prefix: 'maps',
+      targetScope: 'acct/test-bucket/maps',
+      outDir: dist,
+      cacheDir: cache,
+      concurrency: 4,
+      retentionGenerations: 1,
+    };
+
+    // m1: overlay revision 1
+    const overlay1 = JSON.stringify({
+      generatedAt: '2026-12-17T00:00:00Z',
+      stations: [], createStations: [], mtrRails: [], routes: [], rev: 1,
+    });
+    writeFile(dist, 'data/overlay.json', overlay1);
+    const r1 = await syncMapDataToR2(base);
+    const mv1 = r1.manifestVersion;
+    assert.equal(s3.store.get(`maps/v/${r1.manifest.versions.overlay}/data/overlay.json`).body.toString('utf8'), overlay1);
+    assert.equal(s3.store.get('maps/data/overlay.json').body.toString('utf8'), overlay1);
+
+    // m2: overlay revision 2 (legacy overlay now differs from m1)
+    const overlay2 = JSON.stringify({
+      generatedAt: '2026-12-18T00:00:00Z',
+      stations: [], createStations: [], mtrRails: [], routes: [], rev: 2,
+    });
+    writeFile(dist, 'data/overlay.json', overlay2);
+    const r2 = await syncMapDataToR2(base);
+    const mv2 = r2.manifestVersion;
+    assert.equal(s3.store.get('maps/data/overlay.json').body.toString('utf8'), overlay2);
+
+    // Rollback m2 -> m1 must restore legacy unversioned overlay to m1 content too.
+    const rb = await rollbackManifestInR2({
+      s3, bucket: base.bucket, prefix: base.prefix, targetScope: base.targetScope,
+      cacheDir: cache, rollbackTo: mv1, retentionGenerations: 1, concurrency: 4,
+    });
+    assert.equal(rb.manifestVersion, mv1);
+    assert.equal(rb.restoredLegacyKeys, 1, 'only changed overlay legacy key is restored');
+    assert.ok(rb.skippedLegacyKeys > 0, 'unchanged legacy keys are skipped by hash');
+    assert.equal(s3.store.get('maps/data/overlay.json').body.toString('utf8'), overlay1, 'legacy overlay rolled back consistently');
+    assert.equal(s3.store.get('maps/v/' + r1.manifest.versions.overlay + '/data/overlay.json').body.toString('utf8'), overlay1);
+    assert.equal(s3.store.get('maps/v/' + r2.manifest.versions.overlay + '/data/overlay.json').body.toString('utf8'), overlay2);
+    assert.equal(s3.store.get('maps/manifest.json').body.toString('utf8'), s3.store.get(`maps/_manifests/${mv1}.json`).body.toString('utf8'));
+    assert.equal(s3.store.get('maps/tiles/0/0/0.webp').body.toString('utf8'), 'tile-webp-00-0');
+
+    // Publish m2 again (recovery from rollback), then m3 (overlay revision 3) so m1 leaves retention.
+    await syncMapDataToR2(base);
+    const overlay3 = JSON.stringify({
+      generatedAt: '2026-12-19T00:00:00Z',
+      stations: [], createStations: [], mtrRails: [], routes: [], rev: 3,
+    });
+    writeFile(dist, 'data/overlay.json', overlay3);
+    const r3 = await syncMapDataToR2(base);
+    const mv3 = r3.manifestVersion;
+    assert.equal(s3.store.has(`maps/v/${r1.manifest.versions.overlay}/data/overlay.json`), false, 'old versioned overlay pruned');
+    assert.equal(s3.store.has(`maps/_manifests/${mv1}.json`), false, 'old manifest archive pruned');
+
+    // Rollback to a pruned manifest fails without changing current manifest.json.
+    const beforePrunedRollback = s3.store.get('maps/manifest.json').body.toString('utf8');
+    await assert.rejects(() => rollbackManifestInR2({
+      s3, bucket: base.bucket, prefix: base.prefix, targetScope: base.targetScope,
+      cacheDir: cache, rollbackTo: mv1, retentionGenerations: 1,
+    }), /Cannot roll back: archived manifest .* is missing/);
+    assert.equal(s3.store.get('maps/manifest.json').body.toString('utf8'), beforePrunedRollback);
+
+    // Recovery: recreate old data locally (overlay1) and sync again re-uploads pruned versioned keys.
+    writeFile(dist, 'data/overlay.json', overlay1);
+    const recovered = await syncMapDataToR2(base);
+    assert.equal(recovered.manifestVersion, mv1, 'same content content-address resumes the same manifestVersion');
+    assert.equal(s3.store.has(`maps/v/${r1.manifest.versions.overlay}/data/overlay.json`), true, 'pruned versioned object re-uploaded');
+    assert.equal(s3.store.get('maps/data/overlay.json').body.toString('utf8'), overlay1);
+
+    // Partial old-version corruption: deleting one versioned tile must block rollback.
+    const targetManifest = JSON.parse(s3.store.get(`maps/_manifests/${mv2}.json`)?.body?.toString('utf8') || 'null');
+    assert.equal(targetManifest, null, 'mv2 archive is not retained after later generations');
+    // Create a fresh retained previous generation with a known manifest archive.
+    writeFile(dist, 'data/overlay.json', overlay2);
+    const r4 = await syncMapDataToR2(base);
+    const mv4 = r4.manifestVersion; // overlay2 again -> different manifest version/archive? versions same as mv2, generatedAt differs excluded -> same mv2 if deterministic
+    // Ensure previous archive exists (mv1 or mv4 depending content hash); pick an archived target that exists.
+    const archived = [...s3.store.keys()].filter((k) => k.startsWith('maps/_manifests/') && k.endsWith('.json'));
+    assert.ok(archived.length > 0);
+    // Use the current manifest as target source by re-publishing overlay1 to have previous archive.
+    writeFile(dist, 'data/overlay.json', overlay1);
+    await syncMapDataToR2(base);
+    const targetArchiveKey = [...s3.store.keys()].find((k) => k.startsWith('maps/_manifests/') && k.endsWith('.json')
+      && k !== `maps/_manifests/${mv3}.json` && k !== `maps/_manifests/${recovered.manifestVersion}.json`);
+    assert.ok(targetArchiveKey, 'retained archive exists for corruption test');
+    const targetMv = targetArchiveKey.match(/_manifests\/([0-9a-f]+)\.json$/)[1];
+    const archiveObj = JSON.parse(s3.store.get(targetArchiveKey).body.toString('utf8'));
+    const tileKey = `maps/v/${archiveObj.versions.tiles}/tiles/0/0/0.webp`;
+    assert.ok(s3.store.has(tileKey), 'target tile object exists before simulated corruption');
+    const savedTile = s3.store.get(tileKey);
+    s3.store.delete(tileKey);
+    const beforeCorruptRollback = s3.store.get('maps/manifest.json').body.toString('utf8');
+    await assert.rejects(() => rollbackManifestInR2({
+      s3, bucket: base.bucket, prefix: base.prefix, targetScope: base.targetScope,
+      cacheDir: cache, rollbackTo: targetMv, retentionGenerations: 1, concurrency: 4,
+    }), /incomplete/);
+    assert.equal(s3.store.get('maps/manifest.json').body.toString('utf8'), beforeCorruptRollback, 'corrupt rollback leaves manifest unchanged');
+    // Restoring the missing object allows rollback recovery.
+    s3.store.set(tileKey, savedTile);
+    const rb2 = await rollbackManifestInR2({
+      s3, bucket: base.bucket, prefix: base.prefix, targetScope: base.targetScope,
+      cacheDir: cache, rollbackTo: targetMv, retentionGenerations: 1, concurrency: 4,
+    });
+    assert.equal(rb2.manifestVersion, targetMv);
+    assert.equal(s3.store.get('maps/manifest.json').body.toString('utf8'), s3.store.get(targetArchiveKey).body.toString('utf8'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
