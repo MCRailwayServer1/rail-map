@@ -17,6 +17,30 @@ export interface Env extends AuthEnv {
   DISABLED_TRAIN_MODES?: string; // Optional comma-separated disabled modes (e.g. "hybrid" for rollback)
 }
 
+const FAVICON_ROUTES = new Map<string, string>([
+  ['/favicon.svg', 'image/svg+xml'],
+  ['/favicon.ico', 'image/x-icon'],
+  ['/apple-touch-icon.png', 'image/png'],
+]);
+const FAVICON_CACHE_CONTROL = 'public, max-age=86400';
+
+async function handleFaviconRequest(request: Request, env: Env, contentType: string): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method Not Allowed', {
+      status: 405,
+      headers: { Allow: 'GET, HEAD' },
+    });
+  }
+  const assetRes = await env.ASSETS.fetch(request);
+  if (!assetRes.ok && assetRes.status !== 304) return assetRes;
+  const headers = new Headers(assetRes.headers);
+  headers.set('Content-Type', contentType);
+  headers.set('Cache-Control', FAVICON_CACHE_CONTROL);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  const noBody = request.method === 'HEAD' || assetRes.status === 304;
+  return new Response(noBody ? null : assetRes.body, { status: assetRes.status, headers });
+}
+
 const TILE_RE = /^\/tiles\/(\d+)\/(-?\d+)\/(-?\d+)\.(jxl|webp|auto)$/;
 const HM_RE = /^\/hm\/(-?\d+)\/(-?\d+)\.bin$/;
 const BLDG_RE = /^\/bldg\/(-?\d+)\/(-?\d+)\.bin$/;
@@ -684,6 +708,11 @@ export default {
 
     if (url.pathname.startsWith('/auth/')) {
       return handleAuthRoute(request, env);
+    }
+
+    const faviconContentType = FAVICON_ROUTES.get(url.pathname);
+    if (faviconContentType) {
+      return handleFaviconRequest(request, env, faviconContentType);
     }
 
     const denied = await requireAuth(request, env);
