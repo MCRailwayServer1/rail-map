@@ -852,6 +852,24 @@ html, body {
 .jr-source-badge.actual { border-color: rgba(56,189,248,0.75); background: rgba(14,116,144,0.35); color: #bae6fd; }
 .jr-source-badge.actual.partial { border-color: rgba(250,204,21,0.75); background: rgba(113,63,18,0.42); color: #fde68a; }
 .jr-source-badge.estimate { border-color: rgba(245,158,11,0.55); background: rgba(120,53,15,0.28); color: #fcd34d; }
+.jr-source-badge.badge-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  line-height: 1;
+  vertical-align: middle;
+  flex: 0 0 auto;
+}
+.jr-source-icon {
+  display: block;
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+}
 .jr-delay.source-note { background: rgba(148,163,184,0.12); color: #94a3b8; border: 1px solid rgba(148,163,184,0.30); }
 .jr-car.unknown { opacity: 0.72; border-style: dashed; }
 .vehicle-diag {

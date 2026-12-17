@@ -3386,6 +3386,28 @@ function trainSourceBadgeText(tr) {
   return VEHICLE_BADGE_LABELS.estimate;
 }
 
+function trainSourceIconInfo(tr) {
+  if (tr.source === 'vehicle') {
+    return {
+      id: 'locate-fixed',
+      label: tr.partial ? VEHICLE_BADGE_LABELS.vehiclePartial : VEHICLE_BADGE_LABELS.vehicle,
+    };
+  }
+  if (tr.hybrid) {
+    if (tr.hybridStatus === 'observation_lost') return { id: 'radar', label: '観測途絶中' };
+    if (tr.hybridCorrected) return { id: 'crosshair', label: '観測補正済み推定' };
+  }
+  return { id: 'route', label: '従来推定' };
+}
+
+function trainSourceBadgeIconHtml(tr) {
+  const info = trainSourceIconInfo(tr);
+  const isActual = tr.source === 'vehicle';
+  const cls = `jr-source-badge badge-icon ${isActual ? 'actual' : 'estimate'}${isActual && tr.partial ? ' partial' : ''}`;
+  const label = escHtml(info.label);
+  return `<span class="${cls}" role="img" aria-label="${label}" title="${label}" data-source-icon="${info.id}"><svg class="jr-source-icon" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="/icons.svg#${info.id}"></use></svg></span>`;
+}
+
 function trainCarsLabel(tr) {
   if (tr.source === 'vehicle' && tr.partial) return `取得 ${tr.cars} 両`;
   return `${tr.cars}両`;
@@ -3661,7 +3683,7 @@ function renderTrainTab() {
         const rightTxt = isActual
           ? (t.stopped ? '停止中' : `${formatActualSpeed(t.speedKmh)} km/h`)
           : (t.stopped ? `発${t.etaSec}s` : `着${t.etaSec}s`);
-        const badge = `<span class="jr-source-badge ${isActual ? 'actual' : 'estimate'}${isActual && t.partial ? ' partial' : ''}">${escHtml(trainSourceBadgeText(t))}</span>`;
+        const badge = trainSourceBadgeIconHtml(t);
         return `<div class="jr-list-card" style="border-left-color:${t.color}" data-tuid="${escHtml(t.uid)}">
           <div class="route-main">
             <div class="route-name">${badge} ${escHtml(t.name)} <span style="color:#9ca3af;font-weight:500">→ ${escHtml(t.destName || '不明')}${t.destName ? '行' : ''}</span></div>
