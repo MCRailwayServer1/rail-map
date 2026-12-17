@@ -26,6 +26,7 @@ import {
 import { RailMap3D } from './view3d.js?v=40';
 import { createDataUrls } from './routing/data-urls.js?v=1';
 import { createManifestUpdateChecker } from './routing/data-update.js?v=1';
+import { pickHystereticZoomLevel } from './routing/tile-zoom.js?v=1';
 import {
   VEHICLE_BADGE_LABELS,
   VEHICLE_MAX_JSON_BYTES,
@@ -136,6 +137,8 @@ const tileSets = new Map();
 const tileCache = new Map();
 let tileExt = 'jxl';
 let tileVer = '1';
+let currentTileZoom = null;
+let tileRenderFrame = 0;
 let dataUrls = null;
 let manifestUpdateChecker = null;
 // Debounce new tile fetches while dragging/zooming so intermediate tiles are not requested.
@@ -505,16 +508,27 @@ function s2wZ(sy) { return (sy - viewH * 0.5) / scale + camZ; }
 
 function pickZoomLevel() {
   if (!manifest) return 0;
-  const ideal = Math.floor(Math.log2(Math.max(1e-6, 1 / scale)));
-  return Math.max(manifest.zoomMin, Math.min(manifest.zoomMax, ideal));
+  currentTileZoom = pickHystereticZoomLevel(scale, {
+    zoomMin: manifest.zoomMin,
+    zoomMax: manifest.zoomMax,
+    current: currentTileZoom,
+  });
+  return currentTileZoom;
+}
+
+function isRecentFallbackEntry(entry) {
+  return Number.isFinite(entry?.fallbackLastFrame) && tileRenderFrame - entry.fallbackLastFrame <= 1;
 }
 
 function evictOldTiles() {
   const maxTiles = getMaxCacheTiles();
   if (tileCache.size <= maxTiles) return;
   const entries = Array.from(tileCache.entries()).sort((a, b) => {
-    const aLoad = a[1].state === 'loading' ? 1 : 0;
-    const bLoad = b[1].state === 'loading' ? 1 : 0;
+    // Eviction priority (lowest first): ordinary ready tiles -> recently used
+    // fallback tiles -> in-flight loads. Once a new target tile is ready the
+    // old fallback stops being touched and returns to ordinary LRU eviction.
+    const aLoad = a[1].state === 'loading' ? 2 : (isRecentFallbackEntry(a[1]) ? 1 : 0);
+    const bLoad = b[1].state === 'loading' ? 2 : (isRecentFallbackEntry(b[1]) ? 1 : 0);
     return aLoad - bLoad || a[1].ts - b[1].ts;
   });
   const dropCount = tileCache.size - Math.floor(maxTiles * 0.8);
@@ -683,8 +697,15 @@ function getTile(z, tx, ty) {
   return entry;
 }
 
+function markFallbackUsed(entry, now) {
+  if (!entry) return;
+  entry.ts = now;
+  entry.fallbackLastFrame = tileRenderFrame;
+}
+
 function drawParentFallback(z, tx, ty, sx, sy, sizePx) {
-  if (!manifest) return;
+  if (!manifest) return false;
+  const now = performance.now();
   let pz = z + 1;
   let ptx = Math.floor(tx / 2);
   let pty = Math.floor(ty / 2);
@@ -696,12 +717,46 @@ function drawParentFallback(z, tx, ty, sx, sy, sizePx) {
       const subY = ty - pty * span;
       const srcSize = 512 / span;
       ctx.drawImage(pe.bmp, subX * srcSize, subY * srcSize, srcSize, srcSize, sx, sy, sizePx, sizePx);
-      return;
+      markFallbackUsed(pe, now);
+      return true;
     }
     pz++;
     ptx = Math.floor(ptx / 2);
     pty = Math.floor(pty / 2);
   }
+  return false;
+}
+
+/**
+ * Zoom-out fallback: draw cached finer-level descendant tiles into their exact
+ * world quadrants, recursively filling deeper levels where needed.
+ */
+function drawChildFallback(z, tx, ty, sx, sy, sizePx) {
+  if (!manifest || z <= manifest.zoomMin) return false;
+  const childZ = z - 1;
+  const childSet = tileSets.get(childZ);
+  if (!childSet) return false;
+  const childSize = sizePx * 0.5;
+  const now = performance.now();
+  let drew = false;
+  for (let dx = 0; dx < 2; dx++) {
+    for (let dy = 0; dy < 2; dy++) {
+      const cx = tx * 2 + dx;
+      const cy = ty * 2 + dy;
+      if (!childSet.has(`${cx},${cy}`)) continue;
+      const ce = tileCache.get(`${childZ}/${cx}/${cy}`);
+      const csx = sx + dx * childSize;
+      const csy = sy + dy * childSize;
+      if (ce && ce.state === 'ready' && ce.bmp) {
+        ctx.drawImage(ce.bmp, csx, csy, childSize + 0.5, childSize + 0.5);
+        markFallbackUsed(ce, now);
+        drew = true;
+      } else if (childZ > manifest.zoomMin) {
+        if (drawChildFallback(childZ, cx, cy, csx, csy, childSize)) drew = true;
+      }
+    }
+  }
+  return drew;
 }
 
 function insertRailSegment(x1, z1, x2, z2, yBand, styleCode) {
@@ -2850,6 +2905,7 @@ function frame() {
 
   // 1. Terrain Tile Pyramid
   if (layers.terrain && manifest) {
+    tileRenderFrame++;
     const z = pickZoomLevel();
     const tileBlocks = manifest.tileSize * (1 << z);
     const tx0 = Math.floor(vx0 / tileBlocks);
@@ -2864,11 +2920,12 @@ function frame() {
       for (let ty = ty0; ty <= ty1; ty++) {
         const sy = w2sZ(ty * tileBlocks);
         const entry = getTile(z, tx, ty);
-        if (!entry) continue;
-        if (entry.state === 'ready' && entry.bmp) {
+        if (entry && entry.state === 'ready' && entry.bmp) {
           ctx.drawImage(entry.bmp, sx, sy, sizePx + 0.5, sizePx + 0.5);
-        } else {
-          drawParentFallback(z, tx, ty, sx, sy, sizePx + 0.5);
+        } else if (!drawParentFallback(z, tx, ty, sx, sy, sizePx + 0.5)) {
+          // Zoom-out / partial fallback from already cached finer tiles. Never
+          // triggers network fetches; unavailable regions remain background.
+          drawChildFallback(z, tx, ty, sx, sy, sizePx + 0.5);
         }
       }
     }

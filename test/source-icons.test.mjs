@@ -48,7 +48,7 @@ test('train list renders source icons while detail-card labels stay textual', ()
 test('Lucide license and attribution notices are preserved in app and notices', () => {
   const html = read('worker/public/index.html');
   assert.ok(html.includes('/icons.svg'));
-  assert.ok(html.includes('src="/app.js?v=48"'));
+  assert.ok(html.includes('src="/app.js?v=49"'));
   assert.ok(html.includes('href="/style.css?v=30"'));
   assert.ok(html.includes('Lucide Icons'));
   assert.ok(html.includes('ISC License'));

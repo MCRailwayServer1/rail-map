@@ -920,7 +920,7 @@ test('Phase 8 versioned 404 recovery: distinguish old generation pruning, single
   const css = fs.readFileSync(path.join(ROOT, 'worker/public/style.css'), 'utf8');
   assert.ok(index.includes('id="update-banner"'));
   assert.ok(index.includes('id="btn-update-reload"'));
-  assert.ok(index.includes('src="/app.js?v=48"'));
+  assert.ok(index.includes('src="/app.js?v=49"'));
   assert.ok(css.includes('.update-banner'));
   assert.ok(app.includes('createManifestUpdateChecker'));
   assert.ok(app.includes('reportVersionedDataNotFound(url)'));
