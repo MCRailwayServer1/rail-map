@@ -95,15 +95,21 @@ export class SharedStreamHub {
   addClient(client) {
     if (!client || typeof client.write !== 'function' || typeof client.close !== 'function') return null;
     if (this._clients.size >= this.opts.maxClients) return null;
+    const isFirstClient = this._clients.size === 0;
     const id = this._nextClientId++;
     const entry = {
       id, client, queue: [], queuedBytes: 0, draining: false, closed: false,
     };
     this._clients.set(id, entry);
     this.stats.clientsAdded++;
-    if (!this._statusProbedOnce && !this.statusProbe) {
+    if (!this.statusProbe && !this._statusProbedOnce) {
       this._statusProbedOnce = true;
       this._state = { state: 'running', reason: 'no_status_probe_configured', changedAtMs: this.nowMs(), normalZero: false };
+    }
+    if (isFirstClient && this.statusProbe) {
+      // Status from a previous connection may be stale after the idle/0-client period.
+      // Never advertise or schedule normal polling from that cached state; probe now.
+      this._resetStatusForIdle();
     }
     // Initial status advertisement; probe result (if any) broadcasts an updated status.
     this._sendTo(entry, 'status', {
@@ -141,8 +147,11 @@ export class SharedStreamHub {
         });
       }
     }
-    if (!this._statusProbedOnce && this.statusProbe) this._probeStatus();
-    this._scheduleDueForNewClient();
+    if (isFirstClient) {
+      if (this.statusProbe) this._probeStatus();
+      this._scheduleDueForNewClient();
+    }
+    // Additional clients reuse the active schedules as-is: do not move probe deadlines.
     this._ensureHeartbeat();
     this._ensureTimer();
     this._kick();
@@ -179,10 +188,21 @@ export class SharedStreamHub {
     if (this._clients.size === 0) this._stopAllTimers();
   }
 
+  _resetStatusForIdle() {
+    this._statusProbedOnce = false;
+    this._state = {
+      state: 'unknown', reason: 'not_probed', changedAtMs: 0,
+      normalZero: false,
+    };
+  }
+
   _stopAllTimers() {
     if (this._timerId !== null) { this.clearTimer(this._timerId); this._timerId = null; }
     if (this._heartbeatId !== null) { this.clearTimer(this._heartbeatId); this._heartbeatId = null; }
     this._due = { live: null, vehicles: null, status: null };
+    // With no viewers, the hub stops probing and cannot vouch for the last state.
+    // The next 0→1 connection must perform an immediate probe rather than reuse it.
+    if (this.statusProbe) this._resetStatusForIdle();
   }
 
   _setMinecraftState(state, reason, extra = {}) {
@@ -231,14 +251,38 @@ export class SharedStreamHub {
     const now = this.nowMonoMs();
     if (this._state.state === 'unknown') {
       if (this.statusProbe) {
+        // Wait for the immediate status probe before scheduling normal live/vehicle fetches.
+        this._due.live = null;
+        this._due.vehicles = null;
         if (this._due.status === null) this._due.status = now;
       } else {
-        this._due.live = now;
-        this._due.vehicles = now + Math.min(2000, Math.round(this.opts.intervalMs / 4));
+        if (this._due.live === null) this._due.live = now;
+        if (this._due.vehicles === null) {
+          this._due.vehicles = now + Math.min(2000, Math.round(this.opts.intervalMs / 4));
+        }
       }
-    } else {
-      this._configureDueForState();
+      return;
     }
+    if (this.statusProbe) {
+      if (this._state.state === 'stopped' || this._state.state === 'starting') {
+        this._due.live = null;
+        this._due.vehicles = null;
+        if (this._due.status === null) {
+          this._due.status = now + (this._state.state === 'stopped'
+            ? this.opts.statusProbeStoppedMs
+            : this.opts.statusProbeStartingMs);
+        }
+      } else {
+        if (this._due.live === null) this._due.live = now;
+        if (this._due.vehicles === null) {
+          this._due.vehicles = now + Math.min(2000, Math.round(this.opts.intervalMs / 4));
+        }
+        // Preserve an already scheduled probe deadline; only initialize when missing.
+        if (this._due.status === null) this._due.status = now + this.opts.statusProbeRunningMs;
+      }
+      return;
+    }
+    this._configureDueForState();
   }
 
   _ensureTimer(force = false) {

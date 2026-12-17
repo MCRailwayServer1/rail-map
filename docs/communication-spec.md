@@ -69,9 +69,10 @@ Node origin は読み取り専用の `mcww_status_probe.mjs` から `mcww -s <se
 | `unknown` | statusProbe 未設定・初期状態 | 通常取得 | — |
 
 - `LIVE_STATUS_PROBE_DISABLED=true` はローカル検証用に statusProbe を無効化します。
-- statusProbe の結果は `status` イベントとして接続クライアントへ配信されます。新規接続時の初期表示・再接続・`/api/stream-stats` の状態は hub の現在状態を反映します。
+- statusProbe の結果は `status` イベントとして接続クライアントへ配信されます。追加クライアントには現在確認済みの状態を送りますが、**追加接続で `statusProbe` の期限や `nextDue` を延期しません**（期限は最初の接続と状態遷移で決まり、追加接続時は既存のタイマーと期限をそのまま維持）。
+- クライアント 0 人になると statusProbe を含む全タイマーを停止し、hub の状態は `unknown` / `not_probed` に戻します（0 人期間の古い状態を検証済みとして再利用しない）。**0→1 人目の接続時はその場で statusProbe を直ちに実行**し、新規クライアントにはまず `unknown`（未確認）を送り、確認結果を `status` イベントで通知します。状態確認中は通常の `live` / `vehicles` 取得を開始しません。確認結果が `running` の場合だけ通常取得を再開し、`stopped` / `starting` の場合は抑制を継続します。
 - **重要**: ポート接続失敗だけでは停止と断定せず、信頼できる statusProbe が `stopped` / `starting` を明示した場合のみ通常取得を抑制します。閲覧操作や SSE 接続を理由に Minecraft を起動・停止するコードはありません。
-- クライアント 0 人の間は statusProbe 自体も含めて全タイマーが停止します。停止中の HTTP アクセスは既存のオンデマンド処理となり、statusProbe による状態判定・失敗時 503 等の契約は [vehicle-live-api.md](vehicle-live-api.md) に従います。
+- クライアント 0 人の間は statusProbe 自体も含めて全タイマーが停止します。停止中の HTTP アクセスは既存のオンデマンド処理となり、statusProbe による状態判定・失敗時 503 等の契約は [vehicle-live-api.md](vehicle-live-api.md) に従います。頻繁な再接続時は 0→1 ごとに即時 statusProbe が実行されます（進行中の statusProbe がある場合は重複起動せず、その結果を新しい接続へ反映します）。
 
 ## 6. ヘッダー・年齢・公開判定
 

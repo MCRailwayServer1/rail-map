@@ -286,3 +286,181 @@ test('SSE hub error events carry fixed codes only and upstream error text is not
   // Transition to degraded status broadcast but normal zero remains false.
   assert.ok(c.events.some(e => e.event === 'status' && e.data.state === 'degraded'));
 });
+
+test('SSE hub statusProbe: 0→1 reconnect probes immediately, does not reuse stale state, and waits before normal fetches', async () => {
+  let probeStatus = 'stopped';
+  let deferNext = false;
+  let resolveDeferred = null;
+  const { hub, sched, counters } = makeHub({
+    heartbeatMs: 100000,
+    statusProbe: () => {
+      if (deferNext) {
+        deferNext = false;
+        return new Promise((resolve) => { resolveDeferred = resolve; });
+      }
+      return Promise.resolve({ state: probeStatus, reason: `probe_${probeStatus}` });
+    },
+  });
+  const c1 = fakeClient();
+  const id1 = hub.addClient(c1.client);
+  await flush();
+  assert.equal(hub.getInfo().stats.statusProbes, 1);
+  assert.equal(hub.getInfo().state.state, 'stopped');
+  assert.equal(counters.live, 0);
+  assert.equal(counters.vehicles, 0);
+
+  hub.removeClient(id1);
+  assert.equal(hub.getInfo().clientCount, 0);
+  assert.equal(hub.getInfo().timerActive, false);
+  assert.equal(hub.getInfo().state.state, 'unknown', 'zero-client state is not retained as verified');
+  assert.deepEqual(hub.getInfo().nextDue, { live: null, vehicles: null, status: null });
+
+  // The real state changed while no viewer was connected (stopped -> running).
+  probeStatus = 'running';
+  deferNext = true;
+  const c2 = fakeClient();
+  const beforeLive = counters.live;
+  const beforeVehicles = counters.vehicles;
+  const id2 = hub.addClient(c2.client);
+  assert.equal(hub.getInfo().stats.statusProbes, 2, '0→1 starts an immediate fresh status probe');
+  assert.equal(hub.getInfo().state.state, 'unknown');
+  await flush();
+  assert.equal(resolveDeferred !== null, true);
+  assert.equal(hub.getInfo().state.state, 'unknown');
+  assert.equal(counters.live, beforeLive, 'no live fetch while waiting for the fresh status probe');
+  assert.equal(counters.vehicles, beforeVehicles, 'no vehicle fetch while waiting for the fresh status probe');
+  assert.deepEqual(
+    c2.events.filter(e => e.event === 'status').map(e => e.data.state),
+    ['unknown'],
+    'new client must not receive the stale stopped status'
+  );
+
+  resolveDeferred({ state: 'running', reason: 'minecraft_running' });
+  await flush();
+  assert.equal(hub.getInfo().state.state, 'running');
+  assert.ok(c2.events.some(e => e.event === 'status' && e.data.state === 'running'));
+  assert.ok(counters.live >= 1, 'normal live polling starts after running is confirmed');
+  assert.equal(sched.timers.some(t => !t.cancelled && t.at > sched.now), true);
+  hub.removeClient(id2);
+});
+
+test('SSE hub statusProbe: additional viewers do not postpone stopped or running probe deadlines', async () => {
+  let probeStatus = 'stopped';
+  const { hub, sched } = makeHub({
+    heartbeatMs: 100000,
+    statusProbe: async () => ({ state: probeStatus, reason: `probe_${probeStatus}` }),
+  });
+  const c1 = fakeClient();
+  const id1 = hub.addClient(c1.client);
+  await flush();
+  assert.equal(hub.getInfo().stats.statusProbes, 1);
+  assert.equal(hub.getInfo().state.state, 'stopped');
+
+  // Second viewer joins 30s into the 60s stopped probe interval.
+  await sched.advance(30000);
+  const c2 = fakeClient();
+  const id2 = hub.addClient(c2.client);
+  await flush();
+  assert.equal(hub.getInfo().stats.statusProbes, 1);
+  assert.equal(hub.getInfo().nextDue.status, 60000, 'second viewer must not push the deadline out');
+  assert.ok(c2.events.some(e => e.event === 'status' && e.data.state === 'stopped'));
+
+  // At t=60s the probe must run on the original schedule and observe recovery.
+  probeStatus = 'running';
+  await sched.advance(29999);
+  assert.equal(hub.getInfo().stats.statusProbes, 1);
+  await sched.advance(1);
+  assert.equal(hub.getInfo().stats.statusProbes, 2);
+  assert.equal(hub.getInfo().state.state, 'running');
+  assert.equal(hub.getInfo().nextDue.status, 120000);
+
+  // Third viewer joins 30s into the 60s running probe interval.
+  await sched.advance(30000);
+  const c3 = fakeClient();
+  const id3 = hub.addClient(c3.client);
+  await flush();
+  assert.equal(hub.getInfo().stats.statusProbes, 2);
+  assert.equal(hub.getInfo().nextDue.status, 120000, 'third viewer must not push the running deadline out');
+  await sched.advance(29999);
+  assert.equal(hub.getInfo().stats.statusProbes, 2);
+  await sched.advance(1);
+  assert.equal(hub.getInfo().stats.statusProbes, 3);
+  assert.equal(hub.getInfo().state.state, 'running');
+
+  hub.removeClient(id1);
+  hub.removeClient(id2);
+  hub.removeClient(id3);
+});
+
+test('SSE hub statusProbe: frequent reconnect cycles probe immediately and follow stopped/running/starting transitions', async () => {
+  const states = ['stopped', 'running', 'starting', 'stopped', 'running'];
+  let idx = 0;
+  const { hub } = makeHub({
+    heartbeatMs: 100000,
+    statusProbe: async () => {
+      const state = states[Math.min(idx++, states.length - 1)];
+      return { state, reason: `probe_${state}` };
+    },
+  });
+  for (let i = 0; i < states.length; i++) {
+    const expected = states[i];
+    const before = hub.getInfo().stats.statusProbes;
+    const client = fakeClient();
+    const id = hub.addClient(client.client);
+    assert.equal(hub.getInfo().stats.statusProbes, before + 1, `cycle ${i}: reconnect probes immediately`);
+    await flush();
+    assert.equal(hub.getInfo().state.state, expected);
+    assert.deepEqual(
+      client.events.filter(e => e.event === 'status').map(e => e.data.state),
+      ['unknown', expected],
+      `cycle ${i}: client sees only the fresh transition`
+    );
+    hub.removeClient(id);
+    assert.equal(hub.getInfo().clientCount, 0);
+    assert.equal(hub.getInfo().timerActive, false);
+    assert.equal(hub.getInfo().state.state, 'unknown');
+  }
+});
+
+test('SSE hub statusProbe: reconnect during an in-flight probe reuses the result and next reconnect probes fresh', async () => {
+  const resolvers = [];
+  let calls = 0;
+  const { hub } = makeHub({
+    heartbeatMs: 100000,
+    statusProbe: () => {
+      calls++;
+      return new Promise((resolve) => { resolvers.push(resolve); });
+    },
+  });
+  const c1 = fakeClient();
+  const id1 = hub.addClient(c1.client);
+  await flush();
+  assert.equal(calls, 1);
+  assert.equal(hub.getInfo().stats.statusProbes, 1);
+
+  // Disconnect while the first probe is still pending, then reconnect.
+  hub.removeClient(id1);
+  const c2 = fakeClient();
+  const id2 = hub.addClient(c2.client);
+  await flush();
+  assert.equal(calls, 1, 'do not overlap a second statusProbe while one is in-flight');
+  assert.equal(hub.getInfo().state.state, 'unknown');
+
+  resolvers[0]({ state: 'running', reason: 'minecraft_running' });
+  await flush();
+  assert.equal(hub.getInfo().state.state, 'running');
+  assert.ok(c2.events.some(e => e.event === 'status' && e.data.state === 'running'));
+
+  // After a full zero-client gap the next connection must issue a new immediate probe.
+  hub.removeClient(id2);
+  const c3 = fakeClient();
+  const id3 = hub.addClient(c3.client);
+  await flush();
+  assert.equal(calls, 2);
+  assert.equal(hub.getInfo().stats.statusProbes, 2);
+  resolvers[1]({ state: 'stopped', reason: 'runtime_stopped' });
+  await flush();
+  assert.equal(hub.getInfo().state.state, 'stopped');
+  assert.ok(c3.events.some(e => e.event === 'status' && e.data.state === 'stopped'));
+  hub.removeClient(id3);
+});
